@@ -1,0 +1,684 @@
+use crate::{
+    Config, Result, docker, equal, err, header, id, query, read_json, save_json, unsupported,
+};
+use axum::{
+    Json,
+    extract::Request,
+    http::{Method, StatusCode},
+    response::{IntoResponse, Response},
+};
+use chrono::{DateTime, Utc};
+use flate2::read::MultiGzDecoder;
+use futures_util::StreamExt;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::{self, Read, Seek},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, FileExt},
+    },
+    path::{Component, Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
+use tokio::{
+    io::AsyncWriteExt,
+    process::Command,
+    sync::{Mutex, Semaphore, watch},
+    time::{sleep, timeout},
+};
+
+const MAX_UPLOAD: u64 = 1 << 30;
+const MAX_EXPANDED: u64 = 4 << 30;
+const DEADLINE: Duration = Duration::from_secs(600);
+const MAX_AGE: Duration = Duration::from_secs(900);
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct Template {
+    pub id: String,
+    name: String,
+    state: String,
+    created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub entrypoint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    build_logs: String,
+    #[serde(default, rename = "default_cpu", skip_serializing_if = "is_zero")]
+    pub cpu: u32,
+    #[serde(default, rename = "default_ram_mb", skip_serializing_if = "is_zero")]
+    pub ram: u32,
+    #[serde(default, rename = "default_disk_gb", skip_serializing_if = "is_zero")]
+    pub disk: u32,
+    #[serde(skip)]
+    pub image: String,
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Build {
+    name: String,
+    context_s3_key: String,
+    dockerfile: String,
+    entrypoint: String,
+    default_cpu: u32,
+    default_ram_mb: u32,
+    default_disk_gb: u32,
+    region: String,
+}
+
+#[derive(Deserialize)]
+struct Region {
+    #[serde(default)]
+    region: String,
+}
+
+#[derive(Deserialize)]
+struct PatchFile {
+    s3_key: String,
+}
+
+#[derive(Deserialize)]
+struct Patch {
+    #[serde(default)]
+    files: Vec<PatchFile>,
+}
+
+struct Upload {
+    signature: String,
+    data: Option<File>,
+    // Dropping the sender stops the expiry timer and any PUT still streaming.
+    cancel: watch::Sender<()>,
+}
+
+pub struct Templates {
+    config: Config,
+    dir: PathBuf,
+    rows: Arc<Mutex<HashMap<String, Template>>>,
+    uploads: Arc<Mutex<HashMap<String, Upload>>>,
+    slots: Arc<Semaphore>,
+}
+
+async fn available(image: &str) -> bool {
+    !image.is_empty()
+        && docker(&["image", "inspect", "--format", "{{.Id}}", "--", image])
+            .await
+            .is_ok()
+}
+
+fn image_name(id: &str) -> String {
+    format!("sandport-template:{}", id.trim_start_matches("tpl_"))
+}
+
+impl Templates {
+    pub async fn new(c: &Config) -> Result<Self> {
+        static RECORD: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^tpl_[0-9a-f]{32}\.json$").unwrap());
+        let dir = c.dir.join("templates");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        let mut rows = HashMap::new();
+        if c.backend == "docker" {
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                let Some(file) = path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .filter(|f| RECORD.is_match(f))
+                else {
+                    continue;
+                };
+                let mut row: Template = serde_json::from_slice(&fs::read(&path)?)?;
+                if format!("{}.json", row.id) != file {
+                    return Err(err(500, "storage_error", "Invalid template record"));
+                }
+                row.image = image_name(&row.id);
+                if row.state == "building" {
+                    row.state = "failed".into();
+                    row.build_logs = "[build failed] server restarted during build".into();
+                    save_json(&path, &row)?;
+                }
+                rows.insert(row.id.clone(), row);
+            }
+        }
+        if c.backend == "local" || available(&c.image).await {
+            rows.insert(
+                c.template.clone(),
+                Template {
+                    id: c.template.clone(),
+                    name: c.template.clone(),
+                    state: "ready".into(),
+                    image: c.image.clone(),
+                    created_at: Utc::now(),
+                    ..Template::default()
+                },
+            );
+        }
+        Ok(Self {
+            config: c.clone(),
+            dir,
+            rows: Arc::new(Mutex::new(rows)),
+            uploads: Arc::default(),
+            slots: Arc::new(Semaphore::new(2)),
+        })
+    }
+
+    pub async fn resolve(&self, name: &str) -> Option<Template> {
+        let rows = self.rows.lock().await;
+        rows.get(name)
+            .filter(|r| r.state == "ready")
+            .or_else(|| {
+                rows.values()
+                    .filter(|r| r.state == "ready" && r.name == name)
+                    .max_by_key(|r| r.created_at)
+            })
+            .cloned()
+    }
+
+    pub async fn handle(&self, req: Request) -> Result<Response> {
+        let uri = req.uri().clone();
+        let params = query(&req);
+        let param = |key: &str| params.get(key).map(String::as_str).unwrap_or_default();
+        let method = req.method().clone();
+        let path: Vec<_> = uri.path().split('/').collect();
+        let missing = || err(404, "template_not_found", "Template not found");
+        match (method, path.as_slice()) {
+            (Method::GET, ["", "v1", "templates"]) => {
+                let name = param("name");
+                let limit = param("limit")
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .unwrap_or(50)
+                    .min(200);
+                let offset = param("offset").parse::<usize>().unwrap_or(0);
+                let records = self.rows.lock().await;
+                let mut rows: Vec<_> = records
+                    .values()
+                    .filter(|r| name.is_empty() || r.name == name)
+                    .collect();
+                rows.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+                let mut page: Vec<_> = rows.into_iter().skip(offset).take(limit).cloned().collect();
+                drop(records);
+                for row in &mut page {
+                    row.build_logs.clear();
+                }
+                Ok(Json(page).into_response())
+            }
+            (Method::GET, ["", "v1", "templates", key]) => {
+                let rows = self.rows.lock().await;
+                Ok(Json(rows.get(*key).ok_or_else(missing)?).into_response())
+            }
+            _ if self.config.backend != "docker" => Err(unsupported()),
+            (Method::PUT, ["", "upload", key]) => self.upload(req, key, param("signature")).await,
+            (Method::POST, ["", "v1", "templates", "from-patch"]) => {
+                let body: Patch = read_json(req, true).await?;
+                let mut uploads = self.uploads.lock().await;
+                for f in body.files {
+                    uploads.remove(&f.s3_key);
+                }
+                Err(err(
+                    501,
+                    "not_supported",
+                    "Template patching is unavailable. Use a full build.",
+                ))
+            }
+            (Method::POST, ["", "v1", "templates", "from-build", tail @ ..]) => {
+                if !self.config.builds {
+                    return Err(err(
+                        501,
+                        "builds_disabled",
+                        "Docker template builds are disabled",
+                    ));
+                }
+                match tail {
+                    ["presign"] => self.presign(req).await,
+                    [] => self.start_build(req).await,
+                    _ => Err(unsupported()),
+                }
+            }
+            (Method::POST, ["", "v1", "templates", key, "prepare"]) => {
+                let row = self
+                    .rows
+                    .lock()
+                    .await
+                    .get(*key)
+                    .cloned()
+                    .ok_or_else(missing)?;
+                if read_json::<Region>(req, false).await?.region != "local" {
+                    return Err(err(
+                        400,
+                        "invalid_region",
+                        "Only the local region is available",
+                    ));
+                }
+                if row.state != "ready" || !available(&row.image).await {
+                    return Err(err(
+                        409,
+                        "template_not_ready",
+                        "Template is not available on this host",
+                    ));
+                }
+                Ok(Json(json!({"template_id": key, "region": "local", "state":"ready", "status":"ready"})).into_response())
+            }
+            (Method::DELETE, ["", "v1", "templates", key]) => {
+                let mut rows = self.rows.lock().await;
+                let row = rows.get(*key).ok_or_else(missing)?;
+                if row.id == self.config.template {
+                    return Err(err(
+                        409,
+                        "template_in_use",
+                        "The configured template belongs to the operator",
+                    ));
+                }
+                if row.state == "ready" {
+                    let filter = format!("ancestor={}", row.image);
+                    let uses = docker(&["ps", "-aq", "--filter", &filter])
+                        .await
+                        .map_err(|_| err(502, "docker_error", "Cannot check template usage"))?
+                        .split_whitespace()
+                        .count();
+                    if uses > 0 {
+                        return Ok((
+                            StatusCode::CONFLICT,
+                            Json(json!({
+                                "code":"template_in_use", "error":"Template in use", "in_use": uses
+                            })),
+                        )
+                            .into_response());
+                    }
+                    docker(&["image", "rm", "--no-prune", &row.image])
+                        .await
+                        .map_err(|_| err(502, "docker_error", "Cannot remove template image"))?;
+                } else if row.state != "failed" {
+                    return Err(err(409, "build_in_progress", "Template is busy"));
+                }
+                fs::remove_file(self.dir.join(format!("{key}.json")))?;
+                rows.remove(*key);
+                Ok(Json(json!({"id": key, "ok": true})).into_response())
+            }
+            _ => Err(unsupported()),
+        }
+    }
+
+    async fn presign(&self, req: Request) -> Result<Response> {
+        if !matches!(
+            read_json::<Region>(req, true).await?.region.as_str(),
+            "" | "local"
+        ) {
+            return Err(err(
+                400,
+                "invalid_region",
+                "Only the local region is available",
+            ));
+        }
+        let mut uploads = self.uploads.lock().await;
+        if uploads.len() >= 4 {
+            return Err(err(429, "rate_limited", "Too many pending uploads"));
+        }
+        let (key, signature) = (id(), id());
+        let url = format!("{}/upload/{key}?signature={signature}", self.config.origin);
+        let (cancel, mut done) = watch::channel(());
+        uploads.insert(
+            key.clone(),
+            Upload {
+                signature,
+                data: None,
+                cancel,
+            },
+        );
+        let expiry = Arc::downgrade(&self.uploads);
+        let response = Json(json!({"upload_url":url, "context_s3_key":key})).into_response();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = done.changed() => {},
+                _ = sleep(MAX_AGE) => {
+                    if let Some(uploads) = expiry.upgrade() {
+                        uploads.lock().await.remove(&key);
+                    }
+                }
+            }
+        });
+        Ok(response)
+    }
+
+    async fn upload(&self, req: Request, key: &str, signature: &str) -> Result<Response> {
+        let invalid = || {
+            err(
+                403,
+                "invalid_upload",
+                "Missing, expired or consumed upload signature",
+            )
+        };
+        let mut cancelled = {
+            let mut uploads = self.uploads.lock().await;
+            let upload = uploads.get_mut(key).ok_or_else(invalid)?;
+            if upload.signature.is_empty() || !equal(&upload.signature, signature) {
+                return Err(invalid());
+            }
+            upload.signature.clear();
+            upload.cancel.subscribe()
+        };
+        let data = tokio::select! {
+            _ = cancelled.changed() => return Err(invalid()),
+            result = timeout(DEADLINE, receive(req, &self.dir)) => result
+                .unwrap_or_else(|_| Err(err(400, "upload_error", "Upload deadline exceeded"))),
+        };
+        let mut uploads = self.uploads.lock().await;
+        match data {
+            Ok(data) => {
+                uploads.get_mut(key).ok_or_else(invalid)?.data = Some(data);
+                Ok(StatusCode::OK.into_response())
+            }
+            Err(error) => {
+                uploads.remove(key);
+                Err(error)
+            }
+        }
+    }
+
+    async fn start_build(&self, req: Request) -> Result<Response> {
+        static NAME: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new("^[a-z0-9][a-z0-9._-]{0,127}$").unwrap());
+        static FILE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new("^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,254}$").unwrap());
+        let mut body: Build = read_json(req, false).await?;
+        if body.default_cpu > 8 || body.default_ram_mb > 16384 {
+            return Err(err(
+                400,
+                "invalid_resources",
+                "Unsupported template resources",
+            ));
+        }
+        if !matches!(body.region.as_str(), "" | "local") {
+            return Err(err(
+                400,
+                "invalid_region",
+                "Only the local region is available",
+            ));
+        }
+        if body.dockerfile.is_empty() {
+            body.dockerfile = "Dockerfile".into();
+        }
+        if !NAME.is_match(&body.name)
+            || body.name == self.config.template
+            || !FILE.is_match(&body.dockerfile)
+            || matches!(body.dockerfile.as_str(), "." | "..")
+            || body.entrypoint.len() > 4096
+            || body.entrypoint.contains('\0')
+        {
+            return Err(err(
+                400,
+                "invalid_template",
+                "Invalid template name, Dockerfile basename or entrypoint",
+            ));
+        }
+        let permit = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| err(429, "rate_limited", "Too many concurrent builds"))?;
+        let file = {
+            let mut uploads = self.uploads.lock().await;
+            let file = uploads
+                .get_mut(&body.context_s3_key)
+                .and_then(|u| u.data.take())
+                .ok_or_else(|| err(400, "invalid_context", "Upload a fresh build context first"))?;
+            uploads.remove(&body.context_s3_key);
+            file
+        };
+        let id = format!("tpl_{}", id());
+        let mut row = Template {
+            image: image_name(&id),
+            id,
+            name: body.name,
+            state: "building".into(),
+            created_at: Utc::now(),
+            entrypoint: body.entrypoint,
+            build_logs: String::new(),
+            cpu: body.default_cpu,
+            ram: body.default_ram_mb,
+            disk: body.default_disk_gb,
+        };
+        let path = self.dir.join(format!("{}.json", row.id));
+        let rows = self.rows.clone();
+        let dir = self.dir.clone();
+        let mut records = rows.lock().await;
+        save_json(&path, &row)?;
+        records.insert(row.id.clone(), row.clone());
+        drop(records);
+        let response = Json(&row).into_response();
+        tokio::spawn(async move {
+            let _slot = permit;
+            let result = timeout(DEADLINE, build(&dir, &row, file, body.dockerfile)).await;
+            match result.unwrap_or(Err("Docker build deadline exceeded")) {
+                Ok(()) => row.state = "ready".into(),
+                Err(reason) => {
+                    row.state = "failed".into();
+                    row.build_logs = format!("[build failed] {reason}");
+                }
+            }
+            if save_json(&path, &row).is_err() {
+                row.state = "failed".into();
+                row.build_logs = "[build failed] cannot persist template".into();
+            }
+            rows.lock().await.insert(row.id.clone(), row);
+        });
+        Ok(response)
+    }
+}
+
+async fn receive(req: Request, dir: &Path) -> Result<File> {
+    let large = || err(413, "upload_too_large", "Maximum upload size is 1 GiB");
+    if header(&req, "content-length")
+        .parse::<u64>()
+        .is_ok_and(|n| n > MAX_UPLOAD)
+    {
+        return Err(large());
+    }
+    let mut stream = req.into_body().into_data_stream();
+    let mut file = tokio::fs::File::from_std(tempfile::tempfile_in(dir)?);
+    let mut size = 0u64;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| err(400, "upload_error", "Could not read upload"))?;
+        size += chunk.len() as u64;
+        if size > MAX_UPLOAD {
+            return Err(large());
+        }
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    let file = file.into_std().await;
+    let mut magic = [0; 2];
+    if file.read_exact_at(&mut magic, 0).is_err() || magic != [0x1f, 0x8b] {
+        return Err(err(400, "invalid_context", "Expected a gzip upload"));
+    }
+    Ok(file)
+}
+
+async fn build(
+    dir: &Path,
+    row: &Template,
+    file: File,
+    dockerfile: String,
+) -> std::result::Result<(), &'static str> {
+    let (context, name) = tokio::task::spawn_blocking(move || {
+        validate(file, &dockerfile, MAX_EXPANDED).map(|file| (file, dockerfile))
+    })
+    .await
+    .ok()
+    .and_then(|f| f.ok())
+    .ok_or("invalid or oversized tar.gz context, or missing Dockerfile")?;
+    let cwd = tempfile::tempdir_in(dir).map_err(|_| "Cannot create isolated directory")?;
+    // Keep Docker's relative file lookups isolated and avoid logging credentials from RUN.
+    let status = Command::new("docker")
+        .args([
+            "build",
+            "--load",
+            "--tag",
+            &row.image,
+            "--label",
+            &format!("sandport.template={}", row.id),
+            "--file",
+            &name,
+            "-",
+        ])
+        .current_dir(cwd.path())
+        .stdin(context)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await;
+    if status.is_ok_and(|s| s.success()) {
+        Ok(())
+    } else {
+        Err("Docker build failed. Check the Dockerfile and Docker daemon.")
+    }
+}
+
+fn validate(mut file: File, dockerfile: &str, limit: u64) -> io::Result<File> {
+    let invalid = || io::Error::other("Invalid template context");
+    file.rewind()?;
+    let mut data = MultiGzDecoder::new(&file).take(limit + 1);
+    let mut found = false;
+    let mut extended: Option<PathBuf> = None;
+    // Inspect raw metadata entries to cap their allocations before the tar crate reads them.
+    for entry in tar::Archive::new(&mut data).entries()?.raw(true) {
+        let mut entry = entry?;
+        let kind = entry.header().entry_type();
+        if entry.size() > limit || kind.is_gnu_sparse() {
+            return Err(invalid());
+        }
+        if kind.is_gnu_longname()
+            || kind.is_gnu_longlink()
+            || kind.is_pax_local_extensions()
+            || kind.is_pax_global_extensions()
+        {
+            if entry.size() > 1 << 20 {
+                return Err(invalid());
+            }
+            if kind.is_gnu_longname() {
+                let mut name = Vec::new();
+                entry.read_to_end(&mut name)?;
+                let bytes = name.strip_suffix(&[0]).unwrap_or(&name);
+                extended = Some(std::ffi::OsStr::from_bytes(bytes).into());
+            } else if let Some(fields) = entry.pax_extensions()? {
+                for field in fields {
+                    let field = field?;
+                    match field.key_bytes() {
+                        b"path" if kind.is_pax_local_extensions() => {
+                            extended =
+                                Some(std::ffi::OsStr::from_bytes(field.value_bytes()).into());
+                        }
+                        b"path" | b"size" => return Err(invalid()),
+                        _ => {}
+                    }
+                }
+            }
+            continue;
+        }
+        let path = extended.take().unwrap_or(entry.path()?.into_owned());
+        if path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+            return Err(invalid());
+        }
+        if path.strip_prefix(".").unwrap_or(&path) == Path::new(dockerfile) {
+            found = kind.is_file();
+        }
+    }
+    io::copy(&mut data, &mut io::sink())?;
+    if data.limit() == 0 || !found || extended.is_some() {
+        return Err(invalid());
+    }
+    file.rewind()?;
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use flate2::{Compression, write::GzEncoder};
+
+    fn archive(extra_path: Option<&str>) -> File {
+        let out = GzEncoder::new(tempfile::tempfile().unwrap(), Compression::fast());
+        let mut tar = tar::Builder::new(out);
+        let mut header = tar::Header::new_ustar();
+        let body = b"FROM scratch\n";
+        header.set_size(body.len() as u64);
+        tar.append_data(&mut header, "Dockerfile", body.as_slice())
+            .unwrap();
+        if let Some(path) = extra_path {
+            tar.append_pax_extensions([("path", path.as_bytes())])
+                .unwrap();
+            tar.append_data(&mut header, "extra", body.as_slice())
+                .unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn contexts_are_bounded_and_do_not_escape() {
+        let mut file = validate(archive(Some("dir/note")), "Dockerfile", 4096).unwrap();
+        assert_eq!(file.stream_position().unwrap(), 0);
+        assert!(validate(archive(None), "Dockerfile", 1800).is_err());
+        assert!(validate(archive(None), "Other", MAX_EXPANDED).is_err());
+        for invalid in ["/absolute", "sub/../../escape"] {
+            assert!(validate(archive(Some(invalid)), "Dockerfile", MAX_EXPANDED).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_upload_is_single_use_and_patch_discards_it() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            dir: root.path().to_owned(),
+            key: id(),
+            backend: "docker".into(),
+            template: "default".into(),
+            image: String::new(),
+            origin: "https://builder.example".into(),
+            builds: true,
+            internet: false,
+        };
+        let store = Templates::new(&config).await.unwrap();
+        let post = |path: &str, data: String| Request::post(path).body(Body::from(data)).unwrap();
+        let req = post("/v1/templates/from-build/presign", "{}".into());
+        let res = store.handle(req).await.unwrap();
+        let bytes = to_bytes(res.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let url = body["upload_url"].as_str().unwrap();
+        let put = |uri: &str| {
+            Request::put(uri)
+                .body(Body::from(vec![0x1f, 0x8b]))
+                .unwrap()
+        };
+        assert!(
+            store
+                .handle(put(url.split('?').next().unwrap()))
+                .await
+                .is_err()
+        );
+        assert!(store.handle(put(url)).await.is_ok());
+        assert!(store.handle(put(url)).await.is_err());
+        assert_eq!(fs::read_dir(&store.dir).unwrap().count(), 0);
+        let patch = json!({"files":[{"s3_key":body["context_s3_key"]}]});
+        assert!(
+            store
+                .handle(post("/v1/templates/from-patch", patch.to_string()))
+                .await
+                .is_err()
+        );
+        assert!(store.uploads.lock().await.is_empty());
+    }
+}

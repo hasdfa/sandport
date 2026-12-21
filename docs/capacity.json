@@ -1,0 +1,844 @@
+{
+  "metadata": {
+    "startedAt": "2026-12-21T16:39:17.738Z",
+    "backend": "local",
+    "clientBun": "1.5.0",
+    "capacity": 64,
+    "go": {
+      "bytes": 7925922,
+      "sha256": "ba021f75eb82585f8e2c04a2848eb3334651a26b9f92fe44bed9ea59b126c120"
+    },
+    "bun": {
+      "bytes": 163785232,
+      "sha256": "8773836bc6181bc420ea7c6d2aa18aa7a375199f02e86078b373d5c1e6951891"
+    },
+    "bytecode": {
+      "bytes": 166918672,
+      "sha256": "23f8c6958ced0bbc8de8bb5f34047ba6e0cfa5e63ff15a8d062f4d2a97a7c665"
+    },
+    "aot": {
+      "bytes": 85085136,
+      "sha256": "ec5f40e5e6aa6321076ab4a58bdf4c877b8a823f5db6c34faeb8f651f85c2cff"
+    },
+    "trim": {
+      "bytes": 66656336,
+      "sha256": "bce51c1ee8da3fdd2f2afa86a090fd488f08c3af1a5247989ab9ffba41a682b2"
+    },
+    "rust": {
+      "bytes": 10390504,
+      "sha256": "b1eb7b4fe44c803e0df4a7916f0afc8900b66f3ebb4255a4967ebefe47ea5137"
+    }
+  },
+  "runs": [
+    {
+      "implementation": "go",
+      "phases": [
+        {
+          "name": "fill",
+          "count": 80,
+          "concurrency": 16,
+          "elapsedMs": 1129.1832450000002,
+          "httpStatuses": {
+            "201": 64,
+            "409": 16
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "full",
+          "count": 4,
+          "concurrency": 1,
+          "elapsedMs": 10.41826100000003,
+          "httpStatuses": {
+            "200": 4
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "retry_full",
+          "count": 32,
+          "concurrency": 32,
+          "elapsedMs": 15.598717000000079,
+          "httpStatuses": {
+            "200": 32
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "after_retries",
+          "count": 4,
+          "concurrency": 1,
+          "elapsedMs": 9.602930000000015,
+          "httpStatuses": {
+            "200": 4
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "delete",
+          "count": 64,
+          "concurrency": 16,
+          "elapsedMs": 78.32364399999983,
+          "httpStatuses": {
+            "200": 64
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "delete_empty",
+          "count": 1,
+          "concurrency": 1,
+          "elapsedMs": 0.48561400000016874,
+          "httpStatuses": {
+            "200": 1
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "refill",
+          "count": 64,
+          "concurrency": 16,
+          "elapsedMs": 1012.9523909999998,
+          "httpStatuses": {
+            "201": 64
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "refilled",
+          "count": 4,
+          "concurrency": 1,
+          "elapsedMs": 4.559976000000006,
+          "httpStatuses": {
+            "200": 4
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "cleanup",
+          "count": 64,
+          "concurrency": 16,
+          "elapsedMs": 48.459495999999945,
+          "httpStatuses": {
+            "200": 64
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "cleanup_empty",
+          "count": 1,
+          "concurrency": 1,
+          "elapsedMs": 0.54075899999998,
+          "httpStatuses": {
+            "200": 1
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "deleted_ids",
+          "count": 128,
+          "concurrency": 16,
+          "elapsedMs": 12.06077600000026,
+          "httpStatuses": {
+            "404": 128
+          },
+          "errors": 0,
+          "failures": {}
+        }
+      ],
+      "accepted": 64,
+      "rejected": 16,
+      "replays": 32,
+      "refilled": 64,
+      "clean": true,
+      "peakRssKiB": 15492,
+      "failures": [],
+      "errors": 0
+    },
+    {
+      "implementation": "bun",
+      "phases": [
+        {
+          "name": "fill",
+          "count": 80,
+          "concurrency": 16,
+          "elapsedMs": 1164.7968300000002,
+          "httpStatuses": {
+            "201": 64,
+            "409": 16
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "full",
+          "count": 4,
+          "concurrency": 1,
+          "elapsedMs": 4.416463000000476,
+          "httpStatuses": {
+            "200": 4
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "retry_full",
+          "count": 32,
+          "concurrency": 32,
+          "elapsedMs": 7.8863439999995535,
+          "httpStatuses": {
+            "200": 32
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "after_retries",
+          "count": 4,
+          "concurrency": 1,
+          "elapsedMs": 3.1248149999992165,
+          "httpStatuses": {
+            "200": 4
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "delete",
+          "count": 64,
+          "concurrency": 16,
+          "elapsedMs": 49.956325000000106,
+          "httpStatuses": {
+            "200": 64
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "delete_empty",
+          "count": 1,
+          "concurrency": 1,
+          "elapsedMs": 2.7919520000004923,
+          "httpStatuses": {
+            "200": 1
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "refill",
+          "count": 64,
+          "concurrency": 16,
+          "elapsedMs": 1056.8360109999994,
+          "httpStatuses": {
+            "201": 64
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "refilled",
+          "count": 4,
+          "concurrency": 1,
+          "elapsedMs": 3.875713999999789,
+          "httpStatuses": {
+            "200": 4
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "cleanup",
+          "count": 64,
+          "concurrency": 16,
+          "elapsedMs": 65.35460899999998,
+          "httpStatuses": {
+            "200": 64
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "cleanup_empty",
+          "count": 1,
+          "concurrency": 1,
+          "elapsedMs": 0.5474219999996421,
+          "httpStatuses": {
+            "200": 1
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "deleted_ids",
+          "count": 128,
+          "concurrency": 16,
+          "elapsedMs": 13.622858000000633,
+          "httpStatuses": {
+            "404": 128
+          },
+          "errors": 0,
+          "failures": {}
+        }
+      ],
+      "accepted": 64,
+      "rejected": 16,
+      "replays": 32,
+      "refilled": 64,
+      "clean": true,
+      "peakRssKiB": 44664,
+      "failures": [],
+      "errors": 0
+    },
+    {
+      "implementation": "bytecode",
+      "phases": [
+        {
+          "name": "fill",
+          "count": 80,
+          "concurrency": 16,
+          "elapsedMs": 969.6903739999998,
+          "httpStatuses": {
+            "201": 64,
+            "409": 16
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "full",
+          "count": 4,
+          "concurrency": 1,
+          "elapsedMs": 5.600895999999921,
+          "httpStatuses": {
+            "200": 4
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "retry_full",
+          "count": 32,
+          "concurrency": 32,
+          "elapsedMs": 15.747450000000754,
+          "httpStatuses": {
+            "200": 32
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "after_retries",
+          "count": 4,
+          "concurrency": 1,
+          "elapsedMs": 2.747667999999976,
+          "httpStatuses": {
+            "200": 4
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "delete",
+          "count": 64,
+          "concurrency": 16,
+          "elapsedMs": 55.18247700000029,
+          "httpStatuses": {
+            "200": 64
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "delete_empty",
+          "count": 1,
+          "concurrency": 1,
+          "elapsedMs": 1.2133480000002237,
+          "httpStatuses": {
+            "200": 1
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "refill",
+          "count": 64,
+          "concurrency": 16,
+          "elapsedMs": 972.3549030000004,
+          "httpStatuses": {
+            "201": 64
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "refilled",
+          "count": 4,
+          "concurrency": 1,
+          "elapsedMs": 4.475344000000405,
+          "httpStatuses": {
+            "200": 4
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "cleanup",
+          "count": 64,
+          "concurrency": 16,
+          "elapsedMs": 55.616251999999804,
+          "httpStatuses": {
+            "200": 64
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "cleanup_empty",
+          "count": 1,
+          "concurrency": 1,
+          "elapsedMs": 0.7026969999997164,
+          "httpStatuses": {
+            "200": 1
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "deleted_ids",
+          "count": 128,
+          "concurrency": 16,
+          "elapsedMs": 14.469748000000436,
+          "httpStatuses": {
+            "404": 128
+          },
+          "errors": 0,
+          "failures": {}
+        }
+      ],
+      "accepted": 64,
+      "rejected": 16,
+      "replays": 32,
+      "refilled": 64,
+      "clean": true,
+      "peakRssKiB": 44632,
+      "failures": [],
+      "errors": 0
+    },
+    {
+      "implementation": "aot",
+      "phases": [
+        {
+          "name": "fill",
+          "count": 80,
+          "concurrency": 16,
+          "elapsedMs": 1085.5295809999998,
+          "httpStatuses": {
+            "201": 64,
+            "409": 16
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "full",
+          "count": 4,
+          "concurrency": 1,
+          "elapsedMs": 3.9364299999997456,
+          "httpStatuses": {
+            "200": 4
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "retry_full",
+          "count": 32,
+          "concurrency": 32,
+          "elapsedMs": 4.668612999999823,
+          "httpStatuses": {
+            "200": 32
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "after_retries",
+          "count": 4,
+          "concurrency": 1,
+          "elapsedMs": 2.8018099999990227,
+          "httpStatuses": {
+            "200": 4
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "delete",
+          "count": 64,
+          "concurrency": 16,
+          "elapsedMs": 63.00277500000084,
+          "httpStatuses": {
+            "200": 64
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "delete_empty",
+          "count": 1,
+          "concurrency": 1,
+          "elapsedMs": 1.6012570000002597,
+          "httpStatuses": {
+            "200": 1
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "refill",
+          "count": 64,
+          "concurrency": 16,
+          "elapsedMs": 1007.9087049999998,
+          "httpStatuses": {
+            "201": 64
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "refilled",
+          "count": 4,
+          "concurrency": 1,
+          "elapsedMs": 3.395289000000048,
+          "httpStatuses": {
+            "200": 4
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "cleanup",
+          "count": 64,
+          "concurrency": 16,
+          "elapsedMs": 73.36655299999984,
+          "httpStatuses": {
+            "200": 64
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "cleanup_empty",
+          "count": 1,
+          "concurrency": 1,
+          "elapsedMs": 0.7702860000008513,
+          "httpStatuses": {
+            "200": 1
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "deleted_ids",
+          "count": 128,
+          "concurrency": 16,
+          "elapsedMs": 11.220217000000048,
+          "httpStatuses": {
+            "404": 128
+          },
+          "errors": 0,
+          "failures": {}
+        }
+      ],
+      "accepted": 64,
+      "rejected": 16,
+      "replays": 32,
+      "refilled": 64,
+      "clean": true,
+      "peakRssKiB": 38784,
+      "failures": [],
+      "errors": 0
+    },
+    {
+      "implementation": "trim",
+      "phases": [
+        {
+          "name": "fill",
+          "count": 80,
+          "concurrency": 16,
+          "elapsedMs": 1038.8516149999996,
+          "httpStatuses": {
+            "201": 64,
+            "409": 16
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "full",
+          "count": 4,
+          "concurrency": 1,
+          "elapsedMs": 5.1565800000007584,
+          "httpStatuses": {
+            "200": 4
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "retry_full",
+          "count": 32,
+          "concurrency": 32,
+          "elapsedMs": 9.089583000000857,
+          "httpStatuses": {
+            "200": 32
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "after_retries",
+          "count": 4,
+          "concurrency": 1,
+          "elapsedMs": 7.629705000001195,
+          "httpStatuses": {
+            "200": 4
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "delete",
+          "count": 64,
+          "concurrency": 16,
+          "elapsedMs": 46.382172999999966,
+          "httpStatuses": {
+            "200": 64
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "delete_empty",
+          "count": 1,
+          "concurrency": 1,
+          "elapsedMs": 0.4835299999995186,
+          "httpStatuses": {
+            "200": 1
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "refill",
+          "count": 64,
+          "concurrency": 16,
+          "elapsedMs": 1098.3717429999997,
+          "httpStatuses": {
+            "201": 64
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "refilled",
+          "count": 4,
+          "concurrency": 1,
+          "elapsedMs": 3.8316500000000815,
+          "httpStatuses": {
+            "200": 4
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "cleanup",
+          "count": 64,
+          "concurrency": 16,
+          "elapsedMs": 52.4751469999992,
+          "httpStatuses": {
+            "200": 64
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "cleanup_empty",
+          "count": 1,
+          "concurrency": 1,
+          "elapsedMs": 0.5708360000007815,
+          "httpStatuses": {
+            "200": 1
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "deleted_ids",
+          "count": 128,
+          "concurrency": 16,
+          "elapsedMs": 7.943271999998615,
+          "httpStatuses": {
+            "404": 128
+          },
+          "errors": 0,
+          "failures": {}
+        }
+      ],
+      "accepted": 64,
+      "rejected": 16,
+      "replays": 32,
+      "refilled": 64,
+      "clean": true,
+      "peakRssKiB": 38152,
+      "failures": [],
+      "errors": 0
+    },
+    {
+      "implementation": "rust",
+      "phases": [
+        {
+          "name": "fill",
+          "count": 80,
+          "concurrency": 16,
+          "elapsedMs": 987.185829,
+          "httpStatuses": {
+            "201": 64,
+            "409": 16
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "full",
+          "count": 4,
+          "concurrency": 1,
+          "elapsedMs": 2.864069000001109,
+          "httpStatuses": {
+            "200": 4
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "retry_full",
+          "count": 32,
+          "concurrency": 32,
+          "elapsedMs": 2.380318999999872,
+          "httpStatuses": {
+            "200": 32
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "after_retries",
+          "count": 4,
+          "concurrency": 1,
+          "elapsedMs": 7.2674280000010185,
+          "httpStatuses": {
+            "200": 4
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "delete",
+          "count": 64,
+          "concurrency": 16,
+          "elapsedMs": 67.1485819999998,
+          "httpStatuses": {
+            "200": 64
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "delete_empty",
+          "count": 1,
+          "concurrency": 1,
+          "elapsedMs": 0.5536140000003797,
+          "httpStatuses": {
+            "200": 1
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "refill",
+          "count": 64,
+          "concurrency": 16,
+          "elapsedMs": 989.745148,
+          "httpStatuses": {
+            "201": 64
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "refilled",
+          "count": 4,
+          "concurrency": 1,
+          "elapsedMs": 2.7172200000004523,
+          "httpStatuses": {
+            "200": 4
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "cleanup",
+          "count": 64,
+          "concurrency": 16,
+          "elapsedMs": 51.08303800000067,
+          "httpStatuses": {
+            "200": 64
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "cleanup_empty",
+          "count": 1,
+          "concurrency": 1,
+          "elapsedMs": 0.620770999999877,
+          "httpStatuses": {
+            "200": 1
+          },
+          "errors": 0,
+          "failures": {}
+        },
+        {
+          "name": "deleted_ids",
+          "count": 128,
+          "concurrency": 16,
+          "elapsedMs": 8.489150999999765,
+          "httpStatuses": {
+            "404": 128
+          },
+          "errors": 0,
+          "failures": {}
+        }
+      ],
+      "accepted": 64,
+      "rejected": 16,
+      "replays": 32,
+      "refilled": 64,
+      "clean": true,
+      "peakRssKiB": 12532,
+      "failures": [],
+      "errors": 0
+    }
+  ]
+}

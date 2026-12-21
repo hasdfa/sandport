@@ -1,0 +1,293 @@
+use crate::{Config, Result, Sandbox, equal, err, id};
+use axum::{
+    body::Body,
+    extract::Request,
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
+    response::Response,
+};
+use chrono::Utc;
+use hmac::{Hmac, Mac};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::Sha256;
+use std::{net::SocketAddr, sync::LazyLock, time::Duration};
+use url::form_urlencoded;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Exposure {
+    pub port: u16,
+    public: bool,
+    direct: bool,
+    protocol: String,
+    ttl_seconds: u32,
+}
+
+impl Exposure {
+    pub fn valid(&self) -> bool {
+        self.port > 0
+            && !self.public
+            && !self.direct
+            && matches!(self.protocol.as_str(), "" | "http")
+            && self.ttl_seconds <= 31_536_000
+    }
+}
+
+fn sign(key: &str, sandbox: &str, marker: &str, port: u16, expiry: i64, nonce: &str) -> String {
+    let payload = format!("{port}.{expiry}.{nonce}");
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(format!("preview/{sandbox}/{marker}/{payload}").as_bytes());
+    format!("{payload}.{}", hex::encode(mac.finalize().into_bytes()))
+}
+
+pub fn expose(config: &Config, b: &mut Sandbox, p: &Exposure) -> Value {
+    let port = p.port;
+    let marker = b.ports.entry(port).or_insert_with(id);
+    let ttl = if p.ttl_seconds == 0 {
+        86_400
+    } else {
+        i64::from(p.ttl_seconds)
+    };
+    let expiry = Utc::now().timestamp() + ttl;
+    let token = sign(&config.key, &b.id, marker, port, expiry, &id());
+    let url = format!("{}/preview/{}/{port}?t={token}", config.origin, b.id);
+    json!({"port": port, "url": url, "token": token, "public": false, "protocol": "http"})
+}
+
+fn verify<'a>(config: &Config, b: &Sandbox, token: &'a str) -> Option<(u16, i64, &'a str)> {
+    if token.len() > 120 {
+        return None;
+    }
+    let mut fields = token.split('.');
+    let port = fields.next()?.parse().ok()?;
+    let expiry = fields.next()?.parse().ok()?;
+    let nonce = fields.next()?;
+    let marker = b.ports.get(&port)?;
+    if marker.is_empty()
+        || expiry <= Utc::now().timestamp()
+        || nonce.is_empty()
+        || b.revoked.contains_key(nonce)
+    {
+        return None;
+    }
+    let expected = sign(&config.key, &b.id, marker, port, expiry, nonce);
+    equal(token, &expected).then_some((port, expiry, nonce))
+}
+
+pub fn valid_preview(config: &Config, b: &Sandbox, port: u16, token: &str) -> bool {
+    verify(config, b, token).is_some_and(|(signed, _, _)| signed == port)
+}
+
+pub fn revoke(config: &Config, b: &mut Sandbox, token: &str) -> Result<()> {
+    let (_, expiry, nonce) = verify(config, b, token).ok_or_else(|| {
+        err(
+            400,
+            "invalid_preview_token",
+            "Expected a current preview token for this sandbox",
+        )
+    })?;
+    let now = Utc::now().timestamp();
+    b.revoked.retain(|_, until| *until > now);
+    b.revoked.insert(nonce.to_owned(), expiry);
+    Ok(())
+}
+
+static CLIENT: LazyLock<Client<HttpConnector, Body>> = LazyLock::new(|| {
+    let mut connector = HttpConnector::new();
+    connector.set_connect_timeout(Some(Duration::from_secs(5)));
+    Client::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(Duration::from_secs(30))
+        .build(connector)
+});
+
+fn target(uri: &Uri, ip: &str, port: u16) -> Option<Uri> {
+    let address = SocketAddr::new(ip.parse().ok()?, port);
+    let rest = uri.path().splitn(5, '/').nth(4).unwrap_or_default();
+    let mut dest = format!("http://{address}/{rest}");
+    let query = form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes());
+    let filtered = form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(query.filter(|(key, _)| key != "t"))
+        .finish();
+    if !filtered.is_empty() {
+        dest.push('?');
+        dest.push_str(&filtered);
+    }
+    dest.parse().ok()
+}
+
+fn websocket(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::UPGRADE)
+        .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(b"websocket"))
+        && headers
+            .get_all(header::CONNECTION)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|v| v.trim().eq_ignore_ascii_case("upgrade"))
+}
+
+fn strip_hop_headers(headers: &mut HeaderMap, upgrade: bool) {
+    let named: Vec<_> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|value| value.trim().parse::<header::HeaderName>().ok())
+        .collect();
+    for name in named {
+        headers.remove(name);
+    }
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(name);
+    }
+    if upgrade {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    }
+}
+
+fn strip_credentials(headers: &mut HeaderMap, key: &str) {
+    for name in [
+        "x-pt-token",
+        "x-pt-preview-token",
+        "referer",
+        "host",
+        "forwarded",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-forwarded-for",
+    ] {
+        headers.remove(name);
+    }
+    // The guest needs its own bearer token. Never pass the management key to it.
+    if headers
+        .get_all(header::AUTHORIZATION)
+        .iter()
+        .filter_map(|h| h.to_str().ok())
+        .any(|value| {
+            value.split_once(' ').is_some_and(|(scheme, token)| {
+                scheme.eq_ignore_ascii_case("bearer") && equal(token.trim(), key)
+            })
+        })
+    {
+        headers.remove(header::AUTHORIZATION);
+    }
+}
+
+pub async fn forward(config: &Config, ip: &str, port: u16, mut req: Request) -> Result<Response> {
+    let unavailable = || err(502, "unavailable", "Preview upstream unreachable");
+    if req.method() == Method::CONNECT {
+        return Err(err(501, "unsupported", "Raw TCP previews are unavailable"));
+    }
+    *req.uri_mut() = target(req.uri(), ip, port).ok_or_else(unavailable)?;
+    let upgrade = req.method() == Method::GET && websocket(req.headers());
+    let downstream = upgrade.then(|| hyper::upgrade::on(&mut req));
+    strip_hop_headers(req.headers_mut(), upgrade);
+    strip_credentials(req.headers_mut(), &config.key);
+    let mut response = tokio::time::timeout(Duration::from_secs(120), CLIENT.request(req))
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?;
+    let switching = response.status() == StatusCode::SWITCHING_PROTOCOLS;
+    if switching {
+        let downstream = downstream
+            .filter(|_| websocket(response.headers()))
+            .ok_or_else(unavailable)?;
+        let upstream = hyper::upgrade::on(&mut response);
+        tokio::spawn(async move {
+            if let Ok((guest, client)) = tokio::try_join!(upstream, downstream) {
+                let _ = tokio::io::copy_bidirectional(
+                    &mut TokioIo::new(guest),
+                    &mut TokioIo::new(client),
+                )
+                .await;
+            }
+        });
+    }
+    let headers = response.headers_mut();
+    strip_hop_headers(headers, switching);
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response.map(Body::new))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_http_only() {
+        let exposure = |data| serde_json::from_value::<Exposure>(data).unwrap().valid();
+        assert!(exposure(json!({"port": 8000, "ttl_seconds": 86400})));
+        assert!(!exposure(json!({"port": 8000, "public": true})));
+        assert!(!exposure(json!({"port": 8000, "protocol": "tcp"})));
+        assert!(!exposure(json!({"port": 8000, "ttl_seconds": 31536001})));
+        assert_eq!(
+            sign(
+                "test-key",
+                "sbx_demo",
+                "marker",
+                8000,
+                2_000_000_000,
+                "nonce"
+            ),
+            "8000.2000000000.nonce.2e759fac8d1d393c1a30f6c4bab120b1997ea51a6ee93c1577bafb596e673672"
+        );
+    }
+
+    #[test]
+    fn remove_all_tokens_and_preserve_guest_path() {
+        let uri = "/preview/sbx_demo/8000/a%2Fb?t=secret&z=3&%74=other"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            target(&uri, "127.0.0.1", 8000).unwrap(),
+            "http://127.0.0.1:8000/a%2Fb?z=3"
+        );
+        let root = "/preview/sbx_demo/8000?t=token".parse().unwrap();
+        assert_eq!(target(&root, "::1", 8000).unwrap(), "http://[::1]:8000/");
+    }
+
+    #[test]
+    fn headers_keep_guest_authorization_and_websocket_upgrade() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "connection",
+            "keep-alive, Upgrade, x-other".parse().unwrap(),
+        );
+        headers.insert("upgrade", "WebSocket".parse().unwrap());
+        headers.insert("x-other", "private".parse().unwrap());
+        headers.insert("x-pt-token", "secret".parse().unwrap());
+        headers.insert("authorization", "Bearer agent".parse().unwrap());
+        assert!(websocket(&headers));
+        strip_hop_headers(&mut headers, true);
+        strip_credentials(&mut headers, "api-key");
+        assert_eq!(headers["authorization"], "Bearer agent");
+        assert!(!headers.contains_key("x-pt-token"));
+        assert!(!headers.contains_key("x-other"));
+        assert!(websocket(&headers));
+        headers.append("authorization", "Bearer api-key".parse().unwrap());
+        strip_credentials(&mut headers, "api-key");
+        assert!(!headers.contains_key("authorization"));
+    }
+}

@@ -1,0 +1,68 @@
+.report h1 { font-size: clamp(2.35rem, 5vw, 3.65rem); padding: 0 }
+.report .kicker { font: 600 .8rem/1.6 var(--mono); color: var(--accent); letter-spacing: .075em; text-transform: uppercase }
+.report .lede { max-width: 70ch; font-size: 1.08rem; line-height: 1.65 }
+.report .summary { border-left: 3px solid var(--accent); padding: 12px 18px; background: var(--tint) }
+.report .scroller { overflow-x: auto; overscroll-behavior-x: contain }
+.report table { font-variant-numeric: tabular-nums; white-space: nowrap; margin: 0; font-size: .9rem }
+.report th, .report td { width: auto; padding: 11px 12px; text-align: right }
+.report th:first-child { text-align: left; position: sticky; left: 0; background: var(--surface) }
+.report thead th:first-child { background: var(--panel) }
+.report caption { text-align: left; font-weight: 600; padding-block: 0 9px; color: var(--ink) }
+#comparison { padding-top: 32px }
+.interactive { margin-top: 24px }
+.interactive form { display: flex; gap: 12px; flex-wrap: wrap }
+.interactive label { flex: 1; font-size: .84rem; font-weight: 550 }
+.interactive label:nth-child(2) { flex: 1.65 }
+.interactive select {
+  display: block; color: var(--ink); width: 100%; margin-top: 5px;
+  padding: 9px 10px; min-height: 42px; border: 1px solid var(--border);
+  border-radius: 7px; background: var(--panel); font: inherit; font-size: .91rem; cursor: pointer;
+}
+.chart-head, .build-row {
+  display: grid; align-items: center; grid-template-columns: 134px minmax(50px, 1fr) 138px 80px;
+  gap: 15px; border-bottom: 1px solid var(--border);
+}
+.chart-head { margin-top: 22px; color: var(--muted); font-size: .8rem; padding: 8px 0 }
+.chart-head span:nth-last-child(-n+2), .value, .delta { text-align: right }
+.build-row { padding-block: 12px; font-size: .92rem; font-variant-numeric: tabular-nums }
+.build-row > strong { font-weight: 560 }
+.value { line-height: 1.4 }
+.value b { display: block; font-size: 1rem; color: var(--ink) }
+.value small, .chart-caption, .delta { color: var(--muted) }
+.value small { white-space: nowrap; font-size: .8rem }
+.track { position: relative; height: 10px; border-radius: 3px; background: var(--panel) }
+.fill { position: absolute; inset: 0 auto 0 0; background: var(--purple); border-radius: inherit }
+.track[data-build=go] .fill { background: var(--accent) }
+.track[data-build=rust] .fill { background: var(--green) }
+.extent { position: absolute; top: 17px; height: 1px; background: var(--muted) }
+.extent::before, .extent::after { position: absolute; top: -2px; content: ""; height: 5px; width: 1px; background: inherit }
+.extent::after { right: 0 }
+.chart-caption { font-size: .87rem; margin-top: 14px }
+.report li + li { margin-top: 10px }
+.report ul { padding-left: 22px }
+.report .files { display: flex; flex-wrap: wrap; column-gap: 22px; row-gap: 8px }
+@media (max-width: 1040px) {
+  .chart-head, .build-row { grid-template-columns: 124px 1fr 132px 76px; gap: 9px }
+}
+@media (max-width: 700px) {
+  .interactive form { gap: 8px }
+  .interactive label:nth-child(2) { order: 3; flex-basis: 100% }
+  .interactive select { font-size: .86rem; padding-inline: 5px }
+  .chart-head, .build-row { grid-template-columns: 1fr 118px 64px; gap: 6px }
+  .chart-head span:nth-child(2) { display: none }
+  .build-row { padding-block: 11px 19px; font-size: .84rem }
+  .track { order: 4; grid-column: 1 / -1; height: 7px }
+  .extent { top: 12px }
+  .value b { font-size: .94rem }
+  .value small { font-size: .72rem }
+  .report td, .report th { padding: 10px 8px }
+}
+@media (max-width: 380px) {
+  .chart-head, .build-row { grid-template-columns: 1fr 110px 54px }
+  .build-row, .chart-head { font-size: .76rem }
+}
+@media print {
+  .report .scroller { overflow: visible }
+  .report th, .report td, .report table { font-size: 8pt; padding: 5px }
+  .track { print-color-adjust: exact }
+}

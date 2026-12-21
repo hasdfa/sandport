@@ -1,0 +1,312 @@
+use crate::{ApiError, Result, err, query, read_json, unsupported};
+use axum::{
+    Json,
+    body::to_bytes,
+    extract::Request,
+    http::{HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    io,
+    path::{Component, Path},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
+use tokio_util::sync::CancellationToken;
+
+const FILE_LIMIT: usize = 16 << 20;
+const WIRE_LIMIT: usize = 24 << 20;
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Operation {
+    op: &'static str,
+    cmd: Vec<String>,
+    #[serde(rename = "TimeoutMS")]
+    timeout_ms: u64,
+    path: String,
+    mode: u16,
+    recurse: bool,
+    data: Option<String>,
+    offset: u64,
+    limit: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Arguments {
+    Script(String),
+    Argv(Vec<String>),
+}
+
+#[derive(Deserialize)]
+struct Exec {
+    cmd: Arguments,
+    #[serde(default)]
+    timeout_ms: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Reply<'a> {
+    status: u16,
+    body: Value,
+    #[serde(borrow)]
+    data: Option<&'a str>,
+    total: u64,
+}
+
+async fn execute(req: Request) -> Result<Operation> {
+    let input: Exec = read_json(req, false).await?;
+    let cmd = match input.cmd {
+        Arguments::Script(script) => vec!["/bin/sh".into(), "-c".into(), script],
+        Arguments::Argv(args) => args,
+    };
+    if cmd.first().is_none_or(String::is_empty) || cmd.iter().any(|arg| arg.contains('\0')) {
+        return Err(err(
+            400,
+            "invalid_command",
+            "Expected a command string or argv",
+        ));
+    }
+    let timeout_ms = match input.timeout_ms {
+        0 => 30_000,
+        100..=300_000 => input.timeout_ms as u64,
+        _ => return Err(err(400, "invalid_timeout", "Use 100–300000 ms")),
+    };
+    Ok(Operation {
+        op: "exec",
+        cmd,
+        timeout_ms,
+        ..Default::default()
+    })
+}
+
+fn is_root(path: &str) -> bool {
+    let mut depth = 0usize;
+    for component in Path::new(path).components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+pub async fn operation(req: Request, action: &str) -> Result<Operation> {
+    let op = match (req.method().as_str(), action) {
+        ("POST", "exec") => return execute(req).await,
+        ("GET", "files") => "get",
+        ("GET", "files/stat") => "stat",
+        ("GET", "files/list") => "list",
+        ("POST", "files/mkdir") => "mkdir",
+        ("PUT", "files") => "put",
+        ("PUT", "files/atomic") => "atomic",
+        ("DELETE", "files") => "delete",
+        _ => return Err(unsupported()),
+    };
+    let mut q = query(&req);
+    let path = q.remove("path").unwrap_or_default();
+    if op == "delete" && is_root(&path) {
+        return Err(err(400, "invalid_path", "Cannot remove the guest root"));
+    }
+    let mode = if let Some(raw) = q.get("mode") {
+        if !(1..=4).contains(&raw.len()) || !raw.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return Err(err(400, "invalid_mode", "Expected octal permissions"));
+        }
+        // The helper uses bit 12 to distinguish an explicit mode of 0000 from omission.
+        u16::from_str_radix(raw, 8).unwrap() | 0o10000
+    } else {
+        0
+    };
+    let range = |name| -> Result<u64> {
+        let Some(raw) = q.get(name) else { return Ok(0) };
+        raw.parse()
+            .ok()
+            .filter(|n: &u64| *n <= i64::MAX as u64 && raw.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(|| err(400, "invalid_range", "Invalid file range"))
+    };
+    let offset = range("offset")?;
+    let limit = range("limit")?;
+    let recurse = matches!(q.get("recurse").map(String::as_str), Some("1" | "true"));
+    let data = if matches!(op, "put" | "atomic") {
+        let bytes = to_bytes(req.into_body(), FILE_LIMIT).await.map_err(|_| {
+            err(
+                413,
+                "payload_too_large",
+                "Maximum file size per request is 16 MiB",
+            )
+        })?;
+        Some(STANDARD.encode(bytes))
+    } else {
+        None
+    };
+    Ok(Operation {
+        op,
+        path,
+        mode,
+        recurse,
+        data,
+        offset,
+        limit,
+        ..Default::default()
+    })
+}
+
+fn failed() -> ApiError {
+    err(502, "guest_failed", "Guest helper failed")
+}
+
+fn response(op: &Operation, output: &[u8]) -> Result<Response> {
+    let reply: Reply<'_> = serde_json::from_slice(output).map_err(|_| failed())?;
+    if !(200..=599).contains(&reply.status) {
+        return Err(failed());
+    }
+    if op.op == "get" && reply.status == 200 {
+        let encoded = reply.data.ok_or_else(failed)?;
+        let bytes = STANDARD.decode(encoded).map_err(|_| failed())?;
+        let len = bytes.len() as u64;
+        if bytes.len() > FILE_LIMIT || (op.limit != 0 && len > op.limit) {
+            return Err(failed());
+        }
+        let eof = op.offset + len >= reply.total;
+        let mut res = bytes.into_response();
+        let headers = res.headers_mut();
+        headers.insert("x-total-bytes", HeaderValue::from(reply.total));
+        headers.insert(
+            "x-pt-eof",
+            HeaderValue::from_static(if eof { "true" } else { "false" }),
+        );
+        return Ok(res);
+    }
+    let status = StatusCode::from_u16(reply.status).map_err(|_| failed())?;
+    Ok((status, Json(reply.body)).into_response())
+}
+
+pub async fn run(
+    mut cmd: Command,
+    token: CancellationToken,
+    mut op: Operation,
+) -> Result<Response> {
+    if token.is_cancelled() {
+        return Err(err(409, "sandbox_not_running", "Operation canceled"));
+    }
+    let input = serde_json::to_vec(&op)?;
+    op.data = None;
+    if input.len() > WIRE_LIMIT {
+        return Err(err(413, "payload_too_large", "Guest request too large"));
+    }
+    let mut child = cmd
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| err(503, "unavailable", "Cannot start guest helper"))?;
+    let mut stdin = child.stdin.take().ok_or_else(failed)?;
+    let stdout = child.stdout.take().ok_or_else(failed)?;
+    let mut output = Vec::new();
+    let write = async move { stdin.write_all(&input).await };
+    let read = async {
+        let n = stdout
+            .take(WIRE_LIMIT as u64)
+            .read_to_end(&mut output)
+            .await?;
+        if n == WIRE_LIMIT {
+            return Err(io::Error::other("Guest reply too large"));
+        }
+        Ok(())
+    };
+    let timeout = Duration::from_millis(op.timeout_ms.max(30_000) + 5000);
+    let interrupted = || err(504, "timeout", "Guest operation did not complete");
+    // Dropping the child also terminates it if the HTTP request is canceled.
+    let status = tokio::select! {
+        biased;
+        _ = token.cancelled() => return Err(interrupted()),
+        _ = tokio::time::sleep(timeout) => return Err(interrupted()),
+        result = async { tokio::try_join!(write, read, child.wait()) } => result.map_err(|_| failed())?.2,
+    };
+    if !status.success() {
+        return Err(failed());
+    }
+    response(&op, &output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+
+    fn request(method: &str, path: &str, body: impl Into<Body>) -> Request {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .body(body.into())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn command_and_file_protocol() {
+        let exec = operation(request("POST", "/", r#"{"cmd":"echo ok"}"#), "exec")
+            .await
+            .unwrap();
+        let wire = serde_json::to_value(&exec).unwrap();
+        assert_eq!(wire["TimeoutMS"], 30_000);
+        assert_eq!(wire["Cmd"], serde_json::json!(["/bin/sh", "-c", "echo ok"]));
+        let file = request("PUT", "/?path=/workspace/a&mode=0000", vec![0, 255, 1]);
+        let op = operation(file, "files/atomic").await.unwrap();
+        assert_eq!(op.op, "atomic");
+        assert_eq!(op.mode, 0o10000);
+        assert_eq!(op.data.unwrap(), "AP8B");
+        for path in ["/?path=/", "/?path=/workspace/..", "/?path=."] {
+            assert_eq!(
+                operation(request("DELETE", path, ""), "files")
+                    .await
+                    .unwrap_err()
+                    .status,
+                400
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn range_reply_is_strict_binary() {
+        let op = operation(request("GET", "/?path=test&offset=2&limit=2", ""), "files")
+            .await
+            .unwrap();
+        let output = br#"{"Status":200,"Body":null,"Data":"AP8=","Total":5}"#;
+        let res = response(&op, output).unwrap();
+        assert_eq!(res.headers()["content-type"], "application/octet-stream");
+        assert_eq!(res.headers()["x-total-bytes"], "5");
+        assert_eq!(res.headers()["x-pt-eof"], "false");
+        assert_eq!(
+            to_bytes(res.into_body(), 2).await.unwrap().as_ref(),
+            &[0, 255]
+        );
+        let bad = br#"{"Status":200,"Body":null,"Data":"bad!","Total":5}"#;
+        assert_eq!(response(&op, bad).unwrap_err().status, 502);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_cancels_running_helper() {
+        let token = CancellationToken::new();
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("15");
+        let task = tokio::spawn(run(cmd, token.clone(), Operation::default()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        token.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.unwrap_err().status, 504);
+    }
+}

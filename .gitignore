@@ -1,0 +1,9 @@
+/sandport
+/sandport-data*/
+/dist/
+/rust/target/
+node_modules/
+__pycache__/
+.env*
+*.key
+*.pem
