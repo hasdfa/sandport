@@ -108,6 +108,16 @@ require_refusal() {
   grep -F 'Host listener was reachable or the forward filter did not reply' "$root/server-refusal.log"
 }
 
+# Runner-provided resolvers can use cloud addresses that the filter blocks.
+daemon_config=/etc/docker/daemon.json
+if sudo test -f "$daemon_config"; then
+  sudo cat "$daemon_config"
+else
+  echo '{}'
+fi | jq '.dns = ["1.1.1.1", "8.8.8.8"]' > "$root/daemon.json"
+sudo install -m 644 "$root/daemon.json" "$daemon_config"
+sudo systemctl restart docker
+
 docker build -t "$image" - <<'DOCKERFILE'
 FROM alpine:3.22
 RUN apk add --no-cache ca-certificates curl python3
@@ -190,9 +200,11 @@ assert_private_targets blocked
 probe "$client" blocked 'host IPv6 listener' 'http://[fd96:247::1]:18081/'
 probe "$client" allowed 'routed private endpoint at the allowlisted port' "http://$private:8081/"
 probe "$client" allowed 'direct route to the public-address DNAT target' "http://$public_peer:8080/"
-guest "$client" "nslookup $private_name 127.0.0.11 | grep -F '$private'" | jq -e '.exit_code==0' >/dev/null
+guest "$client" "nslookup -type=A '$private_name' 127.0.0.11" \
+  | jq -e --arg ip "$private" 'if .exit_code==0 and (.stdout | contains($ip)) then true else error(.stdout + .stderr) end' >/dev/null
 probe "$client" blocked 'public name resolving to the routed private endpoint' "http://$private_name:8080/"
-guest "$client" 'nslookup example.com 127.0.0.11' | jq -e '.exit_code==0' >/dev/null
+guest "$client" 'nslookup -type=A example.com 127.0.0.11' \
+  | jq -e 'if .exit_code==0 then true else error(.stdout + .stderr) end' >/dev/null
 echo 'allowed | Docker embedded DNS'
 probe "$client" allowed 'public HTTPS' 'https://example.com/'
 preview "$peer"
