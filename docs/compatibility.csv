@@ -1,7 +1,7 @@
 method,Platinum path,Docker,Local,Scope or limit
 GET,/v1/regions,Subset,Subset,Local region and configured runtime only
 GET,/v1/runtimes,Subset,Subset,Local region and configured runtime only
-POST,/v1/sandboxes,Subset,Subset,"Synchronous creation, idempotency, local region, single operator. Docker for resource limits and mounts."
+POST,/v1/sandboxes,Subset,Subset,"Synchronous creation, idempotency, local region, single operator. Docker, gVisor and Kata support CPU and memory settings and whole-volume or subfolder mounts at creation. Kata rejects --disk-quota-gb. Its disk_gb field is metadata."
 GET,/v1/sandboxes,Subset,Subset,"Filters by state, runtime and name. Optional limit/offset pagination."
 POST,/v1/sandboxes/from-snapshot,No,No,No handler implementing this operation
 GET,/v1/sandboxes/snapshots/{snapId},No,No,No handler implementing this operation
@@ -20,9 +20,9 @@ POST,/v1/sandboxes/{id}/egress-policy,No,No,No handler implementing this operati
 PATCH,/v1/sandboxes/{id}/env,Subset,Subset,SDK 0.13.7 env map with null removals. Applies to new commands only.
 GET,/v1/sandboxes/{id}/events,No,No,No handler implementing this operation
 POST,/v1/sandboxes/{id}/exec,Subset,Subset,Synchronous shell or argv with bounded output
-POST,/v1/sandboxes/{id}/expose,Subset,No,"Private HTTP, event streams and WebSocket previews"
-POST,/v1/sandboxes/{id}/expose/revoke,Subset,No,"Private HTTP, event streams and WebSocket previews"
-DELETE,/v1/sandboxes/{id}/expose/{port},Subset,No,"Private HTTP, event streams and WebSocket previews"
+POST,/v1/sandboxes/{id}/expose,Subset,No,"Private HTTP, event streams and WebSocket previews. The preview routes are also available on gVisor and Kata."
+POST,/v1/sandboxes/{id}/expose/revoke,Subset,No,"Private HTTP, event streams and WebSocket previews. The preview routes are also available on gVisor and Kata."
+DELETE,/v1/sandboxes/{id}/expose/{port},Subset,No,"Private HTTP, event streams and WebSocket previews. The preview routes are also available on gVisor and Kata."
 GET,/v1/sandboxes/{id}/files,Subset,Subset,"Guest files, 16 MiB per transfer and up to 10000 entries"
 PUT,/v1/sandboxes/{id}/files,Subset,Subset,"Guest files, 16 MiB per transfer and up to 10000 entries"
 DELETE,/v1/sandboxes/{id}/files,Subset,Subset,"Guest files, 16 MiB per transfer and up to 10000 entries"
@@ -79,16 +79,16 @@ GET,/v1/sandboxes/{id}/terminal,Subset,Subset,Bearer-authenticated WebSocket she
 GET,/v1/sandboxes/{id}/usage,No,No,No handler implementing this operation
 GET,/v1/sandboxes/{id}/volumes,Subset,Subset,Lists sandbox mounts. Local always returns an empty list.
 GET,/v1/sandboxes/{id}/volumes/{mount},Subset,No,Inspect one mount by URL-encoded target.
-POST,/v1/sandboxes/{id}/volumes/{mount},Subset,No,Attach under /drives/<name> with --live-mounts and host mount privileges on a dedicated Linux Docker host.
-DELETE,/v1/sandboxes/{id}/volumes/{mount},Subset,No,Detach a dynamic /drives/<name> mount with --live-mounts. Other create-time targets are fixed.
+POST,/v1/sandboxes/{id}/volumes/{mount},Subset,No,Attach under /drives/<name> with --live-mounts and host mount privileges. Requires --backend docker.
+DELETE,/v1/sandboxes/{id}/volumes/{mount},Subset,No,Detach a dynamic /drives/<name> mount with --live-mounts and --backend docker. Create-time targets are fixed.
 POST,/v1/sandboxes/{id}/volumes/{mount}/commit,No,No,No handler implementing this operation
 POST,/v1/sandboxes/{id}/volumes/{mount}/pull,No,No,No handler implementing this operation
 GET,/v1/templates,Subset,Subset,Local exposes the configured template only
 POST,/v1/templates,No,No,No handler implementing this operation
-POST,/v1/templates/from-build,Subset,No,"Requires builds enabled, signed gzip uploads and local Docker"
-POST,/v1/templates/from-build/presign,Subset,No,"Requires builds enabled, signed gzip uploads and local Docker"
+POST,/v1/templates/from-build,Subset,No,"Requires builds enabled and signed gzip uploads. gVisor uses the Docker builder outside runsc. Kata refuses builds."
+POST,/v1/templates/from-build/presign,Subset,No,"Requires builds enabled and signed gzip uploads. gVisor uses the Docker builder outside runsc. Kata refuses builds."
 POST,/v1/templates/from-image,No,No,No handler implementing this operation
-POST,/v1/templates/from-patch,Subset,No,Requires builds enabled and an owned ready image. Add 1 to 4 signed gzip files.
+POST,/v1/templates/from-patch,Subset,No,Requires builds enabled and an owned ready image. Add 1 to 4 signed gzip files. Kata refuses builds.
 POST,/v1/templates/from-snapshot,No,No,No handler implementing this operation
 POST,/v1/templates/from-spec,No,No,No handler implementing this operation
 GET,/v1/templates/{id},Subset,Subset,Local exposes the configured template only

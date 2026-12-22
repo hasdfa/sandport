@@ -4,22 +4,22 @@ Use a dedicated Linux host for trusted projects. Run one Sandport process per da
 
 ## Choose one backend
 
-The service selects `--backend` at startup. Each backend needs its own data directory. Use Docker for Kortix. Local mode is for offline development.
+The service selects `--backend` at startup. Each backend needs its own data directory. Use Docker for the documented Kortix setup and local mode for trusted offline development. Choose gVisor for a userspace kernel without KVM or Kata for a separate Linux guest kernel with KVM. Use a source build to try Kata. The v1.1.0 release predates `--backend kata`. [Backend setup and verification](https://hasdfa.github.io/sandport/backends/)
 
 | Backend | Status | Requirements and network | Named volumes | Private previews | Template builds |
 | --- | --- | --- | --- | --- | --- |
 | `docker` | Supported | Local Docker Engine and CLI. Internal bridge by default | Whole volumes, subfolders and optional live mounts | Yes | Opt in |
 | `local` | Supported | Linux 5.11+, non-root user, unprivileged user namespaces, merged `/usr` and devpts. Offline | No | No | No |
-| `gvisor` | Experimental | Local Docker with the `runsc` runtime. Internal bridge by default | Whole volumes and subfolders | Yes | Opt in |
+| `gvisor` | Experimental | Local Docker with the `runsc` userspace kernel. Internal bridge by default | Whole volumes and subfolders | Yes | Opt in |
 | `kata` | Experimental, ARM64 unverified | Local Docker, Kata Containers with QEMU and KVM. Internal bridge by default | Whole volumes and subfolders | Yes | No |
 | `podman` | Experimental | Local rootless Podman with an init helper and delegated cgroup v2 CPU, memory and PID controllers. Offline by default | Whole volumes only | No | Opt in |
 | `docker-remote` | Experimental | Docker CLI, SSH and a trusted remote Linux Docker daemon. Internal bridge on that host by default | No | No | No |
 
 Validate experimental backends on the intended host before relying on them. Sandport never falls back to another backend.
 
-- Container backends bind the executable read-only at `/.sandport`. Use the static Linux release at a stable absolute path. Preload the image on the selected engine. The default `alpine:3.22` template runs an idle process. A different `--template` name uses the configured image's entrypoint.
-- For Docker, gVisor and Kata use the default Docker context or an explicit Unix socket in `DOCKER_HOST`. In gVisor mode, Sandport checks that Docker's `runsc` runtime points to an executable named `runsc` and verifies the container runtime before starting it.
-- Kata uses Docker’s fully qualified `io.containerd.kata.v2` runtime. Install the `kata-go-static` package for Kata Containers 4.5.0 with QEMU and make `containerd-shim-kata-v2` available on containerd’s `PATH`. Sandport boots the preloaded template image at startup and checks that the guest kernel release differs from the host’s. It also checks the runtime before starting each sandbox. Kata refuses `--live-mounts`, `--warm-pool`, `--disk-quota-gb` and `--builds`. Docker builds would execute outside the guest VM. [Docker runtime configuration](https://docs.docker.com/engine/daemon/alternative-runtimes/)
+- Container backends bind the executable read-only at `/.sandport`. Use a static Linux executable at a stable absolute path. Preload the image on the selected engine. The default `alpine:3.22` template runs an idle process. A different `--template` name uses the configured image's entrypoint.
+- For Docker, gVisor and Kata, use the default Docker context or an explicit Unix socket in `DOCKER_HOST`. In gVisor mode, Sandport checks that Docker's `runsc` runtime points to an executable named `runsc` and verifies the container runtime before starting it. Keep the release’s `gvisor-bin` sidecars beside the executable.
+- Kata uses Docker’s fully qualified `io.containerd.kata.v2` runtime. Install the `kata-go-static` package for Kata Containers 4.5.0 with QEMU and make `containerd-shim-kata-v2` available on containerd’s `PATH`. Sandport boots the preloaded template image at startup and checks that the guest kernel release differs from the host’s. It also checks the runtime before starting each sandbox. Kata refuses `--live-mounts`, `--warm-pool`, `--disk-quota-gb` and `--builds`. Docker builds would execute outside the guest VM. gVisor and Kata use the Docker CLI for sandbox operations. Live mounts, warm pools and custom subnet pools require `--backend docker`. [Docker runtime configuration](https://docs.docker.com/engine/daemon/alternative-runtimes/)
 - With `--internet` on gVisor or Kata, Sandport puts the host’s non-loopback IPv4 nameservers in a read-only `/etc/resolv.conf` in the guest. The resolver must be reachable over the bridge. Sandport reads `/run/systemd/resolve/resolv.conf` if the host’s `/etc/resolv.conf` contains no usable addresses. The guest cannot use Docker’s embedded loopback DNS. With a containerized controller, mount the upstream resolver file at the same path inside the controller if it uses systemd-resolved’s loopback stub.
 - For remote Docker, supply `--docker-context NAME` with a trusted `ssh://user@host` endpoint and working noninteractive SSH host verification. Install the same binary at the identical absolute path on both hosts. Start with an empty directory. Sandport records the endpoint and daemon identity and refuses a mismatch on restart.
 - Local mode creates fresh namespaces per invocation and exposes selected host binaries and libraries read-only. Only `/workspace` persists. Local commands have no cgroup limits.
@@ -45,13 +45,13 @@ sandport doctor &&
 sandport list --limit 200 --offset 0
 ```
 
-Health reports the selected backend even if the image is unavailable. Use the [workspace check](examples/quickstart.sh) with the default template to verify execution and files. For Kortix, also check the agent's `/kortix/health` for `runtimeReady`.
+Health reports the selected backend. Kata checks that the configured image can boot in a guest before the server listens. Use the [workspace check](examples/quickstart.sh) with the default template to verify execution and files. For Kortix, also check the agent's `/kortix/health` for `runtimeReady`.
 
 | Symptom | Check |
 | --- | --- |
 | Startup refuses data | Check ownership, mode, competing writers, original backend, database and daemon. Keep `--live-mounts` enabled while any sandbox requires it. Preserve identity files. |
 | 409 capacity | Check `sandport doctor`. The default limit is 64 sandboxes. Stopped and archived entries count toward admission limits, including `--max-cpu` and `--max-memory-mb`. |
-| 503 during creation | Check namespaces or the selected runtime, cached image, bind paths and bridge capacity. `--disk-quota-gb` requires Docker overlay2 on XFS with project quotas. Without it, disk requests are metadata. |
+| 503 during creation | Check namespaces or the selected runtime, cached image, bind paths and bridge capacity. `--disk-quota-gb` requires Docker overlay2 on XFS with project quotas. Without it, disk requests are metadata. [Runtime startup and DNS errors](https://hasdfa.github.io/sandport/troubleshooting/#gvisor-or-kata-will-not-start) |
 | 502 preview or failed command | Use `sandport inspect "$SID"`, `sandport metrics "$SID"` and, for containers, `sandport logs "$SID" --tail 100`. Check the guest listens on its container interface. Missing counters appear as null. |
 
 Internal bridges can reach host services. Filter host access, private networks and cloud metadata before enabling `--internet`. Podman uses pasta for egress. Enable `--builds` only for trusted inputs. Builds use the builder's own network and isolation settings, including under gVisor. Monitor disk space independently. [Volume quotas](volumes.md) cover API writes and exclude guest writes, staging and history.

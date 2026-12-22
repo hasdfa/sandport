@@ -4,7 +4,7 @@
 
 Sandport runs Linux sandboxes for self-hosted Kortix. A single Rust executable serves a [subset of the Platinum API](https://hasdfa.github.io/sandport/compatibility.csv), runs commands, manages files and proxies private previews. Sandbox records use embedded SQLite by default, with PostgreSQL available by configuration. Workspaces, volumes and template files stay on the host.
 
-**Use Docker for Kortix.** Choose local mode for trusted, offline development. Keep the API private and use a dedicated host for trusted projects. Both backends share the host kernel.
+**Use Docker for the documented Kortix setup.** Docker and local mode share the host kernel. For an additional boundary, Sandport can use gVisor’s userspace kernel or a separate guest kernel with experimental Kata. Keep the API private.
 
 [Quick start](#quick-start) · [Docker image](#run-sandport-as-a-docker-image) · [Dashboard](dashboard/README.md) · [Developer API examples](docs/developer-tools.md) · [Operations, upgrades and rollback](docs/operations.md)
 
@@ -135,13 +135,18 @@ The server also accepts the original flag-only syntax. Use `./sandport --help` f
 | Network access | Internal bridge by default. `--internet` opts into egress | Offline |
 | Stop and start | Cold boot from disk. Explicit pause keeps RAM while Docker lives | Ends active commands, keeps the workspace |
 
-Choose the backend at startup. The [operations guide](docs/operations.md) covers the experimental `podman`, `gvisor`, `kata` and `docker-remote` backends, their host requirements and feature limits. Experimental Kata uses a separate guest kernel and requires KVM. ARM64 is unverified. Requests cannot change the backend or supply a host filesystem path.
+Choose one backend at startup and keep a separate data directory for it. API requests cannot switch backends or supply host mount paths.
+
+- **gVisor (`--backend gvisor`)** runs each sandbox through Docker’s `runsc` userspace kernel. It needs no KVM. Opt-in builds use Docker’s builder outside runsc.
+- **Kata (`--backend kata`)** runs each sandbox in a QEMU VM with its own Linux guest kernel. It requires KVM and a preloaded image. ARM64 is unverified. Kata refuses submitted builds, live mounts, warm pools and writable-layer quotas. Build from source to try Kata. The v1.1.0 release predates this backend.
+
+Both backends are experimental. x86-64 CI covers create-time named volumes and subfolders, private previews and Internet access with DNS when enabled. The operations guide also covers experimental Podman and Docker over SSH. [Backend setup and verification](https://hasdfa.github.io/sandport/backends/) · [Operations guide](docs/operations.md#choose-one-backend)
 
 The same executable runs on the host and in the sandbox. Docker mounts it read-only at `/.sandport`. Keep it at a stable path visible to the local daemon. Local mode starts a new process in namespaces for every command or file operation. Run `./sandport --help` to see all options.
 
 **Upgrading from Rust v0.3.0?** Stop all writers and back up the data first. Keep the same backend and absolute paths for the data directory and executable so existing Docker bindings still work. Sandport imports valid sandbox JSON records into SQLite once, leaves the old files in place and logs invalid entries. A backend mismatch stops startup. Keep an untouched copy for rollback. Use a fresh directory for earlier prototypes.
 
-For the Platinum SDK, set `PT_API_URL` to the Sandport origin without `/v1` and `PT_TOKEN` to the same service key. `GET /healthz` reports the selected backend. Authenticated `GET /v1/templates` lists the available templates. The default Docker template uses the preloaded `--image` with an idle process. To use the image's own entrypoint instead, set `--template` to a different name, for example `--template kortix-computer --image my-kortix:tested`. The default Alpine image cannot run a Kortix session.
+For the Platinum SDK, set `PT_API_URL` to the Sandport origin without `/v1` and `PT_TOKEN` to the same service key. `GET /healthz` reports the selected backend. Authenticated `GET /v1/templates` lists the available templates. The default Docker, gVisor and Kata templates use the preloaded `--image` with an idle process. To use the image's own entrypoint instead, set `--template` to a different name, for example `--template kortix-computer --image my-kortix:tested`. The default Alpine image cannot run a Kortix session.
 
 ## Choose a database
 
@@ -244,7 +249,7 @@ On a dedicated Linux 5.12+ Docker host with mount privileges, `--live-mounts` en
 ### Security and operations
 
 - This is a single-operator service for trusted projects. Its bearer key grants full control of all managed workloads. Use a dedicated machine, protect the data directory and Docker daemon, and avoid logging signed URLs. Local environment values and environment patches are stored in the database. Keep backups private. Docker administrators can inspect container environment values.
-- Docker and local mode share the host kernel. Neither provides a hostile multi-tenant boundary. Docker builds execute supplied Dockerfiles with the builder's normal network access. The Docker daemon is highly privileged. Do not expose this service to the public internet.
+- Docker and local mode share the host kernel. Opt-in Docker builds, including under gVisor, execute supplied Dockerfiles with the builder's own isolation and network settings. Kata rejects `--builds`. The Docker daemon is highly privileged. Do not expose this service to the public internet.
 - A Docker bridge can reach services on the host. `--internet` additionally allows routed destinations. The preview URLs share one origin and are intended for a trusted server-side proxy. Do not use that origin for browser login or privileged cookies.
 - Run one process per data directory. Lifecycle operations serialize per sandbox. `--max-sandboxes` defaults to 64, subject to Docker bridge pools and host capacity. Keep the binary at its installed path. Sandport reopens its state on restart. Stopping Sandport leaves Docker workloads running and suspends the idle and TTL sweeps until restart.
 - Sandport listens for local Docker events and checks state on startup and every ten seconds. Check the metrics timestamp (`ts`) for sample freshness. It retries interrupted provisioning cleanup and deletions using label-checked resource IDs. SIGTERM and SIGINT allow up to 30 seconds for HTTP requests and 15 seconds for builds. Authenticated `GET /v1/diagnostics` returns the database, backend, state counts, reservations and limits. It omits environment values and keys.
@@ -310,7 +315,16 @@ cargo test --locked --no-run
 
 For each executable printed by the last command, run `unshare --user --map-root-user --mount --propagation private <test-executable> --ignored isolated_mount_lifecycle` for the binary unit tests or replace the filter with `isolated_live_mounts` for the API suite.
 
-On a dedicated host with the required runtime installed, run `cargo test --locked --release --target "$target" --test api -- --ignored optional_runtime_gvisor` or use the `optional_runtime_kata` or `optional_runtime_podman` filters. The [Isolation workflow](.github/workflows/isolation.yml) exercises gVisor and Kata on x86-64. The Docker SSH transport test uses a real Docker daemon and a local stand-in for SSH.
+On a dedicated x86-64 test host with the required runtime installed, preload `python:3.13-alpine` for the gVisor or Kata API tests. Set `backend=kata` to test Kata.
+
+```bash
+backend=gvisor
+target=x86_64-unknown-linux-musl
+docker pull python:3.13-alpine &&
+cargo test --locked --release --target "$target" --test api -- --ignored "isolation::optional_runtime_$backend" --exact --nocapture
+```
+
+The `optional_runtime_podman` filter uses `alpine:3.22` and rootless Podman. The Docker SSH transport test uses a real Docker daemon and a local stand-in for SSH. [Isolation workflow](.github/workflows/isolation.yml)
 
 ### SDK and release checks
 
