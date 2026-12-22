@@ -19,7 +19,7 @@ export default defineConfig({
         },
         {
           label: 'Run Sandport',
-          items: ['backends', 'networking', 'storage', 'volumes', { slug: 'operations', label: 'Operations' }, 'troubleshooting'],
+          items: ['isolation', 'backends', 'networking', 'storage', 'volumes', { slug: 'operations', label: 'Operations' }, 'troubleshooting'],
         },
         {
           label: 'Connect Kortix',

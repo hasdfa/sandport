@@ -5,6 +5,8 @@ description: Restrict egress for Docker, gVisor and Kata sandboxes with the Sand
 
 Sandport creates a separate Docker bridge for each Docker, gVisor or Kata sandbox. By default it is an internal bridge with no external route. It can still reach services listening on the bridge gateway. With `--internet`, Sandport can use a bridge that routes through the Docker host. Without an egress filter, that includes routes to private networks and cloud metadata. A create request with `{"allow_internet_access":false}` still gets an internal bridge.
 
+The filter covers network traffic only. For untrusted code, combine it with Kata or gVisor as described in the [isolation guide](/sandport/isolation/).
+
 The [Network workflow](https://github.com/hasdfa/sandport/actions/workflows/network.yml) runs a reachability matrix for Docker, gVisor and Kata with test listeners and routes in place. A dash means CI does not exercise that combination. The default internal bridge prevents routed access. A refusal on that bridge alone does not verify the filter. Docker can impose additional restrictions, including isolation between bridges.
 
 | Connection | Default bridge, no filter | `--internet`, no filter | Filter, default bridge | Filter and `--internet` |

@@ -242,7 +242,7 @@ Both of these options are off by default and use the local Engine API. See [Dock
 - `--warm-pool 1` keeps a single-use default sandbox ready under `--backend docker` when capacity allows. It reserves a sandbox slot, 2 CPUs, 4 GiB of memory and a bridge.
 - `--docker-subnet` allocates a separate /29 bridge per new sandbox on Docker, gVisor or Kata. Choose a private range that avoids existing networks and routes.
 
-For untrusted workloads, pair Kata or gVisor with the [host firewall](https://hasdfa.github.io/sandport/networking/) and check it at startup with `--require-egress-filter`. Guarded online sandboxes also require explicit `--sandbox-dns` entries.
+For untrusted workloads, follow the [isolation guide](https://hasdfa.github.io/sandport/isolation/). Pair Kata or gVisor with the [host firewall](https://hasdfa.github.io/sandport/networking/) and check it at startup with `--require-egress-filter`. Guarded online sandboxes also require explicit `--sandbox-dns` entries.
 
 ### Live mounts
 
