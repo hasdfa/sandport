@@ -34,13 +34,14 @@ Stopping Sandport suspends these checks and leaves Docker workloads running.
 
 Use `archive` to stop a sandbox and mark it as archived. You can still start it by ID. Stopped and archived sandboxes keep their capacity reservations and private volume attachments.
 
-Send `DELETE /v1/sandboxes/{id}` to release those reservations and remove the sandbox and its writable files. Named volumes remain until you delete them separately. Use [offline backups](/sandport/storage/#verify-a-backup-before-restore) to keep an independent copy of the volume data.
+Send `DELETE /v1/sandboxes/{id}` to release those reservations and remove the sandbox, its writable layer and anonymous Docker volumes. Sandport-managed named volumes remain until you delete them separately. Use [offline backups](/sandport/storage/#verify-a-backup-before-restore) to keep an independent copy of named volume data.
 
 ## Replace a sandbox to apply a new profile
 
 Sandport sets the profile at container creation. Existing containers keep their profile after a server upgrade, a change to `--allow-setuid` or a container restart.
 
 1. Pause application writes. Record the template and creation settings. Use `GET /v1/sandboxes/{id}/volumes` to record volume names, mount paths, sharing modes, subdirectories and read-only settings.
-2. Export any files you need from the container's writable layer, including any `/workspace` files stored there. The offline backup excludes that layer. Back up the named volumes and start Sandport with the intended version and settings before proceeding. [Backup procedure](/sandport/storage/#verify-a-backup-before-restore)
-3. Send `DELETE /v1/sandboxes/{id}` and wait for success. This releases the sandbox's volume claims. Stopped and archived sandboxes still hold private volumes.
-4. Send `POST /v1/sandboxes` with the desired template and the same named volume mounts. For example, attach an existing private workspace with `{"volumes":{"/workspace":{"volume":"session-a","share":"private"}}}`. Restore exported files, check the volume contents, and use the new sandbox ID in clients. [Volume mount walkthrough](/sandport/volumes/)
+2. With `SID` set to the old sandbox ID, run `docker inspect --type container --format '{{json .Mounts}}' "sandport-$SID"` on the Docker daemon that owns it. Check any `volume` mount absent from the Sandport API list. Dockerfile `VOLUME` mounts can create anonymous volumes. Copy their data out through the sandbox, for example with `GET /v1/sandboxes/{id}/files?path=/image-data/marker`. **Deleting the sandbox destroys those anonymous volumes.**
+3. Export files you need from the writable layer, including any `/workspace` files stored there. The offline backup excludes this layer and anonymous Docker volumes. Back up the named volumes and start Sandport with the intended version and settings. [Backup procedure](/sandport/storage/#verify-a-backup-before-restore)
+4. Send `DELETE /v1/sandboxes/{id}` and wait for success. This releases the sandbox's volume claims. Stopped and archived sandboxes still hold private volumes.
+5. Send `POST /v1/sandboxes` with the desired template and the same named volume mounts. For example, attach an existing private workspace with `{"volumes":{"/workspace":{"volume":"session-a","share":"private"}}}`. Restore exported files, check the volume contents, and use the new sandbox ID in clients. [Volume mount walkthrough](/sandport/volumes/)

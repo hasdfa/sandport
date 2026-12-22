@@ -1,8 +1,9 @@
 use super::{Server, command};
 use futures_util::FutureExt;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
-    fs, os::unix::fs::PermissionsExt, panic::AssertUnwindSafe, process::Command, time::Duration,
+    collections::BTreeSet, fs, os::unix::fs::PermissionsExt, panic::AssertUnwindSafe,
+    process::Command, time::Duration,
 };
 use tempfile::TempDir;
 use tokio::time::timeout;
@@ -285,62 +286,84 @@ async fn cli_backends_apply_the_image_template_profile() {
             .lines()
             .find(|line| line.starts_with("create "))
             .unwrap();
-        assert!(create.contains("--cap-drop=ALL"));
         assert!(create.contains("--security-opt no-new-privileges"));
         assert!(!create.contains("unconfined"));
-        let caps: Vec<_> = create
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .windows(2)
-            .filter_map(|pair| (pair[0] == "--cap-add").then_some(pair[1]))
-            .collect();
-        assert_eq!(
-            caps,
-            [
-                "CHOWN",
-                "DAC_OVERRIDE",
-                "FOWNER",
-                "FSETID",
-                "KILL",
-                "SETGID",
-                "SETUID",
-                "NET_BIND_SERVICE"
-            ]
-        );
+        let args: Vec<_> = create.split_whitespace().collect();
+        let caps = |flag| {
+            args.windows(2)
+                .filter_map(|pair| (pair[0] == flag).then_some(pair[1]))
+                .collect::<BTreeSet<_>>()
+        };
+        let allowed = BTreeSet::from([
+            "CHOWN",
+            "DAC_OVERRIDE",
+            "FOWNER",
+            "FSETID",
+            "KILL",
+            "SETGID",
+            "SETUID",
+            "NET_BIND_SERVICE",
+        ]);
+        if backend == "podman" {
+            assert!(!create.contains("--cap-add") && !create.contains("--cap-drop=ALL"));
+            let dropped = caps("--cap-drop");
+            let last: usize = fs::read_to_string("/proc/sys/kernel/cap_last_cap")
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(dropped.len(), last + 1 - allowed.len());
+            assert!(dropped.is_disjoint(&allowed));
+            for cap in [
+                "NET_RAW",
+                "MKNOD",
+                "SYS_CHROOT",
+                "AUDIT_WRITE",
+                "SETFCAP",
+                "SETPCAP",
+                "SYS_ADMIN",
+            ] {
+                assert!(dropped.contains(cap), "{cap} missing from {create}");
+            }
+        } else {
+            assert!(create.contains("--cap-drop=ALL"));
+            assert_eq!(caps("--cap-add"), allowed);
+        }
     }
 }
 
 pub(super) const IMAGE_CAP_MASK: &str = "00000000000004fb";
+const NO_CAPS: &str = "0000000000000000";
 pub(super) const PROFILE_STATUS: &str =
-    "awk '/^(CapEff|CapBnd|NoNewPrivs):/ {print $1, $2}' /proc/self/status";
+    "awk '/^(CapEff|CapBnd|CapAmb|NoNewPrivs):/ {print $1, $2}' /proc/self/status";
 
-pub(super) fn assert_profile(output: &str, mask: &str, nnp: &str) {
+pub(super) fn assert_profile(output: &str, effective: &str, bounding: &str, nnp: &str) {
     assert_eq!(
-        output,
-        format!("CapEff: {mask}\nCapBnd: {mask}\nNoNewPrivs: {nnp}\n")
+        output.replace('\r', ""),
+        format!("CapEff: {effective}\nCapBnd: {bounding}\nCapAmb: {NO_CAPS}\nNoNewPrivs: {nnp}\n")
     );
 }
 
-async fn verify_profile(server: &Server, id: &str, custom: bool, allow_setuid: bool) {
-    let mask = if custom {
-        IMAGE_CAP_MASK
-    } else {
-        "0000000000000000"
-    };
-    let nnp = if custom && allow_setuid { "0" } else { "1" };
-    let exec = format!("/{id}/exec");
+async fn verify_profile(server: &Server, id: &str, effective: &str, bounding: &str, nnp: &str) {
     let result = server
         .api(
             "POST",
-            &exec,
+            &format!("/{id}/exec"),
             &json!({"cmd": PROFILE_STATUS}).to_string(),
             200,
         )
         .await;
     assert_eq!(result["result"]["exit_code"], 0, "{result}");
-    assert_profile(result["result"]["stdout"].as_str().unwrap(), mask, nnp);
-    if custom {
-        let cmd = json!({"cmd": ["sh", "-ec", r#"
+    assert_profile(
+        result["result"]["stdout"].as_str().unwrap(),
+        effective,
+        bounding,
+        nnp,
+    );
+}
+
+async fn verify_root_work(server: &Server, id: &str) {
+    let cmd = json!({"cmd": ["sh", "-ec", r#"
             test "$(id -u)" = 0
             addgroup -g 1234 worker
             adduser -D -H -u 1234 -G worker worker
@@ -351,29 +374,42 @@ async fn verify_profile(server: &Server, id: &str, custom: bool, allow_setuid: b
                 /usr/local/bin/busybox touch /tmp/work/ready' worker
             test "$(stat -c '%u:%g' /tmp/work/ready)" = 1234:1234
         "#]});
-        let result = server.api("POST", &exec, &cmd.to_string(), 200).await;
-        assert_eq!(result["result"]["exit_code"], 0, "{result}");
-    }
+    let result = server
+        .api("POST", &format!("/{id}/exec"), &cmd.to_string(), 200)
+        .await;
+    assert_eq!(result["result"]["exit_code"], 0, "{result}");
 }
 
-#[tokio::test]
-#[ignore = "requires a static binary, Docker BuildKit and cached alpine:3.22"]
-async fn docker_template_security() {
+fn test_engine(backend: &str, dir: &TempDir) -> Command {
+    let mut cmd = Command::new(backend);
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir.path());
+    if backend == "podman" {
+        podman_environment(&mut cmd);
+        cmd.arg("--remote=false");
+    }
+    cmd
+}
+
+async fn with_test_image(
+    backend: &str,
+    image_config: &str,
+    check: impl AsyncFnOnce(&str, &TempDir),
+) {
     let dir = TempDir::new().unwrap();
-    let image = format!("sandport-security-test:{}", Uuid::new_v4().simple());
-    let docker = || {
-        let mut cmd = Command::new("docker");
-        cmd.env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", dir.path());
-        cmd
-    };
+    let image = format!(
+        "localhost/sandport-security-test:{}",
+        Uuid::new_v4().simple()
+    );
     fs::write(
         dir.path().join("Dockerfile"),
-        "FROM alpine:3.22\nCMD [\"sleep\",\"infinity\"]\n",
+        format!(
+            "FROM docker.io/library/alpine:3.22\n{image_config}\nCMD [\"sleep\",\"infinity\"]\n"
+        ),
     )
     .unwrap();
-    let build = docker()
+    let build = test_engine(backend, &dir)
         .current_dir(&dir)
         .args(["build", "--network=none", "-t", &image, "."])
         .output()
@@ -383,36 +419,8 @@ async fn docker_template_security() {
         "{}",
         String::from_utf8_lossy(&build.stderr)
     );
-    let result = AssertUnwindSafe(async {
-        for cli in [false, true] {
-            for (custom, allow_setuid) in [(true, false), (true, true), (false, true)] {
-                let state = TempDir::new().unwrap();
-                let server = Server::start_with(&state, "docker", |cmd| {
-                    if cli {
-                        cmd.env("SANDPORT_DOCKER_CLI", "1");
-                    }
-                    if custom {
-                        cmd.args(["--template", "custom", "--image", &image]);
-                    }
-                    if allow_setuid {
-                        cmd.arg("--allow-setuid");
-                    }
-                })
-                .await;
-                server
-                    .api("POST", "", r#"{"allow_setuid":true}"#, 400)
-                    .await;
-                server
-                    .with_sandbox(async |id| {
-                        verify_profile(&server, id, custom, allow_setuid).await;
-                    })
-                    .await;
-            }
-        }
-    })
-    .catch_unwind()
-    .await;
-    let remove = docker()
+    let result = AssertUnwindSafe(check(&image, &dir)).catch_unwind().await;
+    let remove = test_engine(backend, &dir)
         .args(["image", "rm", "--no-prune", &image])
         .output()
         .unwrap();
@@ -424,6 +432,152 @@ async fn docker_template_security() {
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }
+}
+
+#[tokio::test]
+#[ignore = "requires a static binary, Docker BuildKit and cached alpine:3.22"]
+async fn docker_template_security() {
+    with_test_image("docker", "", async |image, _| {
+        for cli in [false, true] {
+            for (custom, allow_setuid) in [(true, false), (true, true), (false, true)] {
+                let state = TempDir::new().unwrap();
+                let server = Server::start_with(&state, "docker", |cmd| {
+                    if cli {
+                        cmd.env("SANDPORT_DOCKER_CLI", "1");
+                    }
+                    if custom {
+                        cmd.args(["--template", "custom", "--image", image]);
+                    }
+                    if allow_setuid {
+                        cmd.arg("--allow-setuid");
+                    }
+                })
+                .await;
+                server
+                    .api("POST", "", r#"{"allow_setuid":true}"#, 400)
+                    .await;
+                server
+                    .with_sandbox(async |id| {
+                        let mask = if custom { IMAGE_CAP_MASK } else { NO_CAPS };
+                        let nnp = if custom && allow_setuid { "0" } else { "1" };
+                        verify_profile(&server, id, mask, mask, nnp).await;
+                        if custom {
+                            verify_root_work(&server, id).await;
+                            if !allow_setuid {
+                                super::processes::verify_process_profile(&server, id).await;
+                            }
+                        }
+                    })
+                    .await;
+            }
+        }
+    })
+    .await;
+
+    with_test_image("docker", "USER 1234:1234", async |image, _| {
+        for cli in [false, true] {
+            let state = TempDir::new().unwrap();
+            let server = Server::start_with(&state, "docker", |cmd| {
+                if cli {
+                    cmd.env("SANDPORT_DOCKER_CLI", "1");
+                }
+                cmd.args(["--template", "custom", "--image", image]);
+            })
+            .await;
+            server
+                .with_sandbox(async |id| {
+                    verify_profile(&server, id, NO_CAPS, IMAGE_CAP_MASK, "1").await;
+                })
+                .await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a static binary, Docker BuildKit and cached alpine:3.22"]
+async fn docker_replacement_preserves_exported_anonymous_volume_files() {
+    with_test_image("docker", r#"VOLUME ["/image-data"]"#, async |image, dir| {
+        let state = TempDir::new().unwrap();
+        let server = Server::start_with(&state, "docker", |cmd| {
+            cmd.args(["--template", "custom", "--image", image]);
+        })
+        .await;
+        let mut volume = String::new();
+        let mut exported = String::new();
+        server
+            .with_sandbox(async |id| {
+                let mounts = server.api("GET", &format!("/{id}/volumes"), "", 200).await;
+                assert_eq!(mounts["mounts"], json!([]));
+                let inspect = test_engine("docker", dir)
+                    .args([
+                        "inspect",
+                        "--type",
+                        "container",
+                        "--format",
+                        "{{json .Mounts}}",
+                        &format!("sandport-{id}"),
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(inspect.status.success());
+                let mounts: Vec<Value> = serde_json::from_slice(&inspect.stdout).unwrap();
+                let mount = mounts
+                    .iter()
+                    .find(|m| m["Type"] == "volume" && m["Destination"] == "/image-data")
+                    .unwrap();
+                volume = mount["Name"].as_str().unwrap().to_owned();
+                let result = server
+                    .api(
+                        "POST",
+                        &format!("/{id}/exec"),
+                        r#"{"cmd":"printf retained > /image-data/marker"}"#,
+                        200,
+                    )
+                    .await;
+                assert_eq!(result["result"]["exit_code"], 0);
+                let result = server
+                    .send(
+                        server.request("GET", &format!("/{id}/files?path=/image-data/marker")),
+                        "",
+                    )
+                    .await;
+                assert_eq!(result.status(), 200);
+                exported = String::from_utf8(result.body().to_vec()).unwrap();
+            })
+            .await;
+        assert_eq!(exported, "retained");
+        let inspect = test_engine("docker", dir)
+            .args(["volume", "inspect", &volume])
+            .output()
+            .unwrap();
+        assert!(!inspect.status.success());
+        assert!(String::from_utf8_lossy(&inspect.stderr).contains("no such volume"));
+        server
+            .with_sandbox(async |id| {
+                let result = server
+                    .send(
+                        server.request(
+                            "PUT",
+                            &format!("/{id}/files/atomic?path=/image-data/marker"),
+                        ),
+                        exported,
+                    )
+                    .await;
+                assert_eq!(result.status(), 200);
+                let result = server
+                    .api(
+                        "POST",
+                        &format!("/{id}/exec"),
+                        r#"{"cmd":"cat /image-data/marker"}"#,
+                        200,
+                    )
+                    .await;
+                assert_eq!(result["result"]["stdout"], "retained");
+            })
+            .await;
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -478,21 +632,42 @@ async fn optional_runtime_gvisor() {
 #[ignore = "requires a static binary, rootless Podman with delegated cgroups and alpine:3.22"]
 async fn optional_runtime_podman() {
     let dir = TempDir::new().unwrap();
-    let server = Server::start_with(&dir, "podman", |cmd| {
-        for key in [
-            "HOME",
-            "XDG_RUNTIME_DIR",
-            "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME",
-            "DBUS_SESSION_BUS_ADDRESS",
-        ] {
-            if let Some(value) = std::env::var_os(key) {
-                cmd.env(key, value);
-            }
-        }
-    })
-    .await;
+    let server = Server::start_with(&dir, "podman", podman_environment).await;
     verify_workspace(&server).await;
+}
+
+fn podman_environment(cmd: &mut Command) {
+    for key in [
+        "HOME",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "DBUS_SESSION_BUS_ADDRESS",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a static binary, rootless Podman with delegated cgroups and alpine:3.22"]
+async fn optional_runtime_podman_template_security() {
+    for (user, effective) in [("", IMAGE_CAP_MASK), ("USER 1234:1234", NO_CAPS)] {
+        with_test_image("podman", user, async |image, dir| {
+            let server = Server::start_with(dir, "podman", |cmd| {
+                podman_environment(cmd);
+                cmd.args(["--template", "custom", "--image", image]);
+            })
+            .await;
+            server
+                .with_sandbox(async |id| {
+                    verify_profile(&server, id, effective, IMAGE_CAP_MASK, "1").await;
+                })
+                .await;
+        })
+        .await;
+    }
 }
 
 async fn verify_workspace(server: &Server) {

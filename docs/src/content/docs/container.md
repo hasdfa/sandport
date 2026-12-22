@@ -45,7 +45,7 @@ Keep the bind mount and working directory at the same absolute path inside and o
 
 ## Sandbox container privileges
 
-The pinned v1.1.0 image predates the policy below. It applies to new sandboxes on server builds with `--allow-setuid` support. The flags in the controller's `docker run` command govern the controller. Sandport sets the guest profile when it creates each sandbox.
+The pinned v1.1.0 image predates this policy, which applies to new sandboxes in v1.2.0 and later. The flags in the controller's `docker run` command govern the controller. Sandport sets the guest profile when it creates each sandbox.
 
 New sandboxes use no-new-privileges and drop all default capabilities. The built-in `default` template keeps zero. Preloaded non-default, built and patched templates receive [eight capabilities for ordinary root operations](/sandport/operations/#sandbox-container-privileges). Docker uses its default seccomp and AppArmor profiles where supported.
 

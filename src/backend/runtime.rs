@@ -175,7 +175,7 @@ pub(super) async fn create(
     let mut payload = json!({
         "Image":image, "Labels":{"sandport.id":b.id}, "Env":vars,
         "HostConfig":{
-            "Init":true, "NetworkMode":network, "CapDrop":["ALL"], "CapAdd":profile.cap_add,
+            "Init":true, "NetworkMode":network, "CapDrop":["ALL"], "CapAdd":profile.capabilities,
             "NanoCpus":u64::from(b.cpu)*1_000_000_000,"Memory":u64::from(b.ram)<<20,
             "PidsLimit":512,"LogConfig":{"Config":{"max-size":"10m","max-file":"2"}},
             "Mounts":binds

@@ -27,7 +27,7 @@ Try the [restart example](/sandport/examples/#keep-a-file-across-a-restart) to s
 
 ## Container creation
 
-Server builds with `--allow-setuid` support apply the same guest privilege policy through the Docker Engine API and the container CLI. The built-in `default` template starts the idle helper with no capabilities. Image templates get a limited capability set for root operations. Both use no-new-privileges by default. Docker uses its default seccomp and AppArmor profiles where supported. [Sandbox container privileges](/sandport/operations/#sandbox-container-privileges)
+In v1.2.0 and later, the Docker Engine API and the container CLI enforce the guest privilege policy. The built-in `default` template starts the idle helper with no capabilities. Image templates get a limited capability set for root operations. Both use no-new-privileges by default. Docker uses its default seccomp and AppArmor profiles where supported. [Sandbox container privileges](/sandport/operations/#sandbox-container-privileges)
 
 Sandport sets the profile at creation and reuses the container across restarts. The restrictions reduce attack surface. Docker still shares the host kernel and provides no boundary for hostile tenants. [Replace an existing sandbox](/sandport/lifecycle/#replace-a-sandbox-to-apply-a-new-profile)
 

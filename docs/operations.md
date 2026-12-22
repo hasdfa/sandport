@@ -24,7 +24,7 @@ Validate experimental backends on the intended host before relying on them. Sand
 
 ## Sandbox container privileges
 
-Server builds with `--allow-setuid` support drop all capabilities before applying the template's profile. The built-in `default` template keeps zero. Preloaded non-default, built and patched templates get this list of capabilities for root processes.
+In v1.2.0 and later, the built-in `default` template keeps zero capabilities. Preloaded non-default, built and patched templates use the following capability list for root processes. Docker drops all capabilities before adding back this list. Rootless Podman only keeps capabilities from the list that are already in its configured defaults and assigns no capabilities to non-root users.
 
 | Capabilities | Purpose |
 | --- | --- |
@@ -49,9 +49,17 @@ For an image that must use setuid, an operator can start Sandport with `--allow-
 
 ### Replace containers without losing volume data
 
-Existing containers keep their original profile through upgrades and restarts. Pause writers and export required files from the writable layer, including any `/workspace` files stored there. The offline backup excludes the writable layer. Back up named volumes and start the upgraded server before deleting any old sandboxes. [Offline backup procedure](#back-up-and-restore-offline)
+Existing containers keep their original profile through upgrades and restarts. Pause writers and export required files from the writable layer, including any `/workspace` files stored there. The offline backup excludes this layer and Docker's anonymous volumes. Back up named volumes and start the upgraded server before deleting any old sandboxes. [Offline backup procedure](#back-up-and-restore-offline)
 
-Record the template and creation settings, and use `GET /v1/sandboxes/{id}/volumes` to record the mounts. Delete the old sandbox with `DELETE /v1/sandboxes/{id}` to release its private volume claims. Named volumes remain. Create a replacement with `POST /v1/sandboxes` using the same volume names, paths, sharing modes, subdirectories and read-only settings. Restore exported files and check the volume contents before resuming work. [Volume walkthrough](volumes.md)
+Record the template and creation settings. Use `GET /v1/sandboxes/{id}/volumes` to record Sandport-managed mounts. On the Docker daemon that owns the sandbox, inspect the container's mounts with `SID` set to the old sandbox ID.
+
+```bash
+docker inspect --type container --format '{{json .Mounts}}' "sandport-$SID"
+```
+
+A Dockerfile `VOLUME` can create anonymous volume mounts that are missing from the Sandport API. Check the `Destination` of any `volume` mount absent from the API list. Copy files you need from those paths through the sandbox before deleting it. For example, save a regular file with `GET /v1/sandboxes/{id}/files?path=/image-data/marker`. **Sandbox deletion destroys those anonymous volumes.**
+
+Delete the old sandbox with `DELETE /v1/sandboxes/{id}` to release its private volume claims. Sandport-managed named volumes remain. Create a replacement with `POST /v1/sandboxes` using the same volume names, paths, sharing modes, subdirectories and read-only settings. To restore the example file, send its saved bytes to `PUT /v1/sandboxes/{new-id}/files/atomic?path=/image-data/marker`. Check the volume contents before resuming work. [Volume walkthrough](volumes.md)
 
 ## Start and monitor
 

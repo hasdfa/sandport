@@ -248,6 +248,6 @@ async fn docker_incremental_template() {
         let status = stdout
             .strip_prefix(expected)
             .unwrap_or_else(|| panic!("{stdout}"));
-        assert_profile(status, IMAGE_CAP_MASK, "1");
+        assert_profile(status, IMAGE_CAP_MASK, IMAGE_CAP_MASK, "1");
     }
 }
