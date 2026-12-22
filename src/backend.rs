@@ -86,6 +86,16 @@ struct ContainerProfile {
     security_opt: Option<&'static str>,
 }
 
+impl ContainerProfile {
+    fn idle() -> Self {
+        Self {
+            idle: true,
+            capabilities: &[],
+            security_opt: Some("no-new-privileges"),
+        }
+    }
+}
+
 fn podman_capabilities() -> Result<&'static [&'static str]> {
     let last = std::fs::read_to_string("/proc/sys/kernel/cap_last_cap")?
         .trim()
@@ -182,11 +192,13 @@ pub async fn check_quota_driver() -> Result<()> {
 
 impl Sandbox {
     fn container_profile(&self, c: &Config, entry: &str) -> ContainerProfile {
-        let idle = entry.is_empty() && self.template == "default" && c.template == "default";
+        if entry.is_empty() && self.template == "default" && c.template == "default" {
+            return ContainerProfile::idle();
+        }
         ContainerProfile {
-            idle,
-            capabilities: if idle { &[] } else { IMAGE_CAPABILITIES },
-            security_opt: (idle || !c.allow_setuid).then_some("no-new-privileges"),
+            idle: false,
+            capabilities: IMAGE_CAPABILITIES,
+            security_opt: (!c.allow_setuid).then_some("no-new-privileges"),
         }
     }
 

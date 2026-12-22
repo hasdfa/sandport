@@ -1,7 +1,6 @@
-use super::{http, runtime, unavailable};
+use super::{ContainerProfile, engine, http, runtime, unavailable};
 use crate::{Config, Result, Sandbox, err};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::{
     fmt, io,
     net::{Ipv4Addr, SocketAddrV4, UdpSocket},
@@ -166,8 +165,8 @@ pub(super) async fn create(b: &Sandbox, internet: bool) -> Result<String> {
 
 pub(crate) async fn probe(c: &Config, subnet: DockerSubnet) -> io::Result<()> {
     let mut b = Sandbox::default();
-    let identity = Sha256::digest(c.dir.as_os_str().as_encoded_bytes());
-    b.id = format!("egress-probe-{}", hex::encode(&identity[..16]));
+    let marker = engine::probe_marker(&c.dir);
+    b.id = format!("egress-probe-{}", &marker[..32]);
     let cleanup_error = |e: crate::ApiError| {
         io::Error::other(format!(
             "Egress probe cleanup for {} failed: {}",
@@ -207,6 +206,7 @@ async fn run_probe(c: &Config, b: &Sandbox, target: SocketAddrV4) -> Result<()> 
     })?;
     let host = SocketAddrV4::new(gateway, listener.local_addr()?.port()).to_string();
     let path = format!("/containers/create?name={}", b.container());
+    let profile = ContainerProfile::idle();
     let request = json!({
         "Image": c.image,
         "Labels": {"sandport.id": b.id},
@@ -216,7 +216,8 @@ async fn run_probe(c: &Config, b: &Sandbox, target: SocketAddrV4) -> Result<()> 
         "HostConfig": {
             "NetworkMode": network,
             "CapDrop": ["ALL"],
-            "SecurityOpt": ["no-new-privileges"],
+            "CapAdd": profile.capabilities,
+            "SecurityOpt": profile.security_opt.as_slice(),
             "Mounts": [{"Type":"bind","Source":c.executable,"Target":"/.sandport","ReadOnly":true}]
         }
     });
