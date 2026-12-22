@@ -366,6 +366,8 @@ impl Sandbox {
             &cpu,
             "--memory",
             &ram,
+            "--pids-limit",
+            "512",
             "--log-opt",
             "max-size=10m",
             "--env-file",
@@ -373,9 +375,6 @@ impl Sandbox {
             "--mount",
             &guest,
         ];
-        if self.backend != "kata" {
-            args.extend(["--pids-limit", "512"]);
-        }
         if podman {
             args.extend(["--http-proxy=false", "--log-driver=k8s-file"]);
         } else {

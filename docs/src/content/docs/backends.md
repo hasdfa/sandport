@@ -130,7 +130,7 @@ Run `kill "$server_pid"` when finished. The CI suite also tests stop/start with 
 | Private HTTP previews | Yes | Yes |
 | Internet access | Opt in with `--internet` | Opt in with `--internet` |
 | Template builds | Opt in with `--builds` for trusted inputs | Preloaded images only |
-| Guest PID limit | 512 processes | No per-sandbox guest PID limit. The VM bounds memory and CPU use. |
+| PID limits | Docker receives `--pids-limit=512` | No per-sandbox guest PID limit. The VM bounds memory and CPU use. |
 | Writable-layer disk quota | Requires Docker overlay2 on XFS with project quotas. Outside the isolation CI checks. | Refuses `--disk-quota-gb` |
 | Live mounts, warm pools and custom bridge subnet pools | Require `--backend docker` | Require `--backend docker` |
 
