@@ -4,14 +4,25 @@ mod network;
 mod runtime;
 
 use crate::{Config, Result, Sandbox, err};
-pub use engine::{configure, engine, engine_command};
+pub(crate) use engine::usable_resolver;
+pub use engine::{check_kata, configure, engine, engine_command};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::Permissions,
     net::IpAddr,
+    os::unix::fs::PermissionsExt,
     process::{Output, Stdio},
     time::Duration,
 };
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+
+fn container_runtime(backend: &str) -> Option<&'static str> {
+    match backend {
+        "gvisor" => Some("runsc"),
+        "kata" => Some("io.containerd.kata.v2"),
+        _ => None,
+    }
+}
 
 const IMAGE_CAPABILITIES: &[&str] = &[
     "CHOWN",
@@ -238,7 +249,7 @@ impl Sandbox {
         }
         let format = match self.backend.as_str() {
             "podman" => r#"{{index .Config.Labels "sandport.id"}} {{.State.Status}}"#,
-            "gvisor" => {
+            backend if container_runtime(backend).is_some() => {
                 r#"{{index .Config.Labels "sandport.id"}} {{.State.Status}} {{.HostConfig.Runtime}} {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}"#
             }
             _ => {
@@ -273,12 +284,10 @@ impl Sandbox {
             return Err(unavailable());
         }
         let state = values.next().ok_or_else(unavailable)?;
-        if self.backend == "gvisor" && values.next() != Some("runsc") {
-            return Err(err(
-                503,
-                "unavailable",
-                "Container is not configured for runsc",
-            ));
+        if let Some(runtime) = container_runtime(&self.backend)
+            && values.next() != Some(runtime)
+        {
+            return Err(wrong_runtime(runtime));
         }
         self.paused = state == "paused";
         if state == "running" {
@@ -308,12 +317,27 @@ impl Sandbox {
     pub async fn transition(&mut self, action: &str) -> Result<()> {
         let name = self.container();
         for attempt in 1..=2 {
+            let target = if matches!(action, "start" | "unpause")
+                && let Some(runtime) = container_runtime(&self.backend)
+            {
+                let format =
+                    r#"{{index .Config.Labels "sandport.id"}} {{.Id}} {{.HostConfig.Runtime}}"#;
+                let data =
+                    docker(&["inspect", "--type", "container", "--format", format, &name]).await?;
+                let (owner_and_id, actual) = data.rsplit_once(' ').ok_or_else(unavailable)?;
+                if actual != runtime {
+                    return Err(wrong_runtime(runtime));
+                }
+                owned_object(owner_and_id.as_bytes(), &self.id)?.to_owned()
+            } else {
+                name.clone()
+            };
             let result = if http::enabled() {
                 runtime::transition(self, action).await
             } else if action == "stop" {
                 docker(&["stop", "-t", "5", &name]).await.map(drop)
             } else {
-                docker(&[action, &name]).await.map(drop)
+                docker(&[action, &target]).await.map(drop)
             };
             // A lost response can hide a completed transition. Consult Docker before retrying.
             for delay in [0, 100, 300] {
@@ -379,6 +403,19 @@ impl Sandbox {
             runtime::create(self, c, image, entry, env, mounts, internet).await?;
             return self.start_container().await;
         }
+        let resolver = if internet && container_runtime(&self.backend).is_some() {
+            let contents = engine::sandbox_resolv_conf(&c.sandbox_dns)?;
+            let path = self.path(c).join("resolv.conf");
+            tokio::fs::write(&path, contents).await?;
+            // The data directory is private and the guest UID can differ from the service UID.
+            tokio::fs::set_permissions(&path, Permissions::from_mode(0o666)).await?;
+            Some(format!(
+                "type=bind,src={},target=/etc/resolv.conf",
+                path.display()
+            ))
+        } else {
+            None
+        };
         let name = self.container();
         let label = format!("sandport.id={}", self.id);
         let podman = self.backend == "podman";
@@ -444,8 +481,13 @@ impl Sandbox {
         } else {
             args.extend(["--log-opt", "max-file=2"]);
         }
-        if self.backend == "gvisor" {
-            args.push("--runtime=runsc");
+        let runtime_arg;
+        if let Some(runtime) = container_runtime(&self.backend) {
+            runtime_arg = format!("--runtime={runtime}");
+            args.push(&runtime_arg);
+        }
+        if let Some(mount) = &resolver {
+            args.extend(["--mount", mount]);
         }
         let quota = format!("size={}G", self.disk);
         if c.limits.disk_quota_gb > 0 {
@@ -500,12 +542,6 @@ impl Sandbox {
             }
             return Err(unavailable());
         }
-        if self.backend == "gvisor" {
-            self.inspect().await?;
-            if self.state != "stopped" {
-                return Err(unavailable());
-            }
-        }
         self.start_container().await
     }
 
@@ -550,6 +586,14 @@ impl Sandbox {
         }
         Ok(())
     }
+}
+
+fn wrong_runtime(runtime: &str) -> crate::ApiError {
+    err(
+        503,
+        "unavailable",
+        &format!("Container is not configured for {runtime}"),
+    )
 }
 
 fn owned_object<'a>(output: &'a [u8], sid: &str) -> Result<&'a str> {

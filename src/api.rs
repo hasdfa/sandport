@@ -34,7 +34,7 @@ impl App {
             return Ok(Json(json!({"status":"ok","backend":c.backend})).into_response());
         }
         let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
-        let volumes = matches!(c.backend.as_str(), "docker" | "gvisor" | "podman");
+        let volumes = matches!(c.backend.as_str(), "docker" | "gvisor" | "kata" | "podman");
         if volumes {
             if let ["preview", sid, p, ..] = parts.as_slice()
                 && c.backend != "podman"

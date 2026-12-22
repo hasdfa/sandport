@@ -32,4 +32,20 @@ Check that the guest process is listening on its container interface at the expo
 
 ## 503 during provisioning
 
-For Docker, check the local daemon, preloaded image, [bridge capacity](/sandport/storage/#reserve-docker-capacity) and Sandport executable path. In local mode, verify that the user can create unprivileged namespaces and the host has a merged `/usr`.
+For Docker, gVisor or Kata, check the local daemon, the preloaded image, available Docker bridge subnets and the Sandport executable path. The [custom subnet pool](/sandport/storage/#reserve-docker-capacity) requires `--backend docker`. In local mode, verify that the user can create unprivileged namespaces and the host has a merged `/usr`.
+
+## gVisor or Kata will not start
+
+| Message | What to check |
+| --- | --- |
+| `gVisor requires the runsc runtime registered with Docker` | Check `docker info --format '{{json .Runtimes}}'` on the same socket Sandport uses. Register `runsc` with a path ending in `runsc`. Keep its `gvisor-bin` sidecars beside that executable. [gVisor setup](/sandport/backends/#install-and-verify-runsc) |
+| `Docker has an unverified runtime override for io.containerd.kata.v2` | Remove the override and make `containerd-shim-kata-v2` available on containerd’s `PATH`. Docker 28 and 29 list the override but omit its shim type. Restart Sandport after changing Docker runtimes. |
+| `Kata requires a working io.containerd.kata.v2 shim, KVM and a preloaded --image; could not boot and verify the guest kernel` | Check `/dev/kvm`, the shim on containerd’s `PATH`, and that the configured image is preloaded. Try the guest and host kernel check and inspect Docker and containerd logs if the VM fails to boot. Use a static Sandport binary at a Docker-visible path. [Kata setup](/sandport/backends/#install-and-verify-kata) |
+| `Container is not configured for runsc` or `Container is not configured for io.containerd.kata.v2` | Sandport refused to start a container whose runtime does not match the backend. Check the daemon and the container’s `HostConfig.Runtime`. Use the original backend for existing state or provision a fresh sandbox with the intended runtime. |
+| `Kata does not support --builds: Docker builds run outside the Kata guest VM` | Remove `--builds` and preload a trusted image on Docker. Build API requests with Kata return `501 builds_disabled`. |
+| `Live mounts require --backend docker` or `Warm pools require Docker, the default template and no live mounts` | Remove `--live-mounts` or `--warm-pool` for gVisor or Kata. Supply named volume mounts at sandbox creation. |
+| `Kata does not support --disk-quota-gb` | Remove `--disk-quota-gb`. Kata still accepts CPU and memory settings. |
+
+## Outbound IP works but hostnames fail
+
+On gVisor or Kata, check the guest’s `/etc/resolv.conf`. If online creation returns `503 resolver_unavailable`, set `--sandbox-dns IP` to an upstream IPv4 resolver reachable under the host’s egress policy, or correct the host’s resolver configuration. Restart with the updated flags and create a new sandbox. Offline sandboxes remain available. Docker’s `127.0.0.11` embedded resolver cannot serve these guests. [Networking requirements](/sandport/backends/#start-and-verify-gvisor-or-kata)

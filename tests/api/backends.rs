@@ -43,24 +43,63 @@ case "$1" in
         case "$MODE" in
             podman) echo '{"host":{"security":{"rootless":true},"serviceIsRemote":false,"cgroupVersion":"v2","cgroupControllers":["cpu","memory","pids"]}}' ;;
             gvisor) echo '{"runsc":{"path":"/usr/local/bin/runsc"}}' ;;
+            kata) echo '{}' ;;
             docker-remote) /bin/cat daemon ;;
         esac ;;
-    image|network|rm) : ;;
-    create) /bin/cat > env; echo created > state ;;
+    image|network) : ;;
+    rm)
+        if [ "$MODE" = kata ] && [ "$last" = 0000000000000000000000000000000000000000000000000000000000000002 ]; then
+            /bin/rm probe
+        fi ;;
+    create)
+        if [ "$MODE" = kata ] && [ "$last" = --kernel-release ]; then
+            test "$2" = --name && test "$4" = --label
+            case " $* " in *' --cap-drop=ALL --security-opt=no-new-privileges '*) : ;; *) exit 1 ;; esac
+            test ! -e probe
+            if [ -e late_probe_reply ]; then
+                printf '%s\n%s\n' "$3" "${5#sandport.probe=}" > pending_probe
+                exit 1
+            fi
+            printf '%s\n%s\n' "$3" "${5#sandport.probe=}" > probe
+            test ! -e lost_probe_reply || exit 1
+            printf '%064d\n' 2
+        else
+            /bin/cat > env
+            echo created > state
+        fi ;;
     inspect)
         case "$5" in
+            *sandport.probe*)
+                if [ ! -e probe ]; then echo "No such container: $last" >&2; exit 1; fi
+                { read -r name; read -r marker; } < probe
+                test "$last" = "$name"
+                if [ -e foreign_probe ]; then marker=other; fi
+                printf '%s %064d io.containerd.kata.v2\n' "$marker" 2 ;;
             *State.Status*)
                 read -r state < state
                 case "$MODE" in
                     podman) echo "$id $state" ;;
-                    gvisor)
-                        if [ -e mismatch ]; then runtime=runc; else runtime=runsc; fi
+                    gvisor|kata)
+                        runtime=runsc
+                        if [ "$MODE" = kata ]; then runtime=io.containerd.kata.v2; fi
+                        if [ -e mismatch ]; then runtime=runc; fi
                         echo "$id $state $runtime 172.30.0.2" ;;
                     docker-remote) echo "$id $state 172.30.0.2" ;;
                 esac ;;
+            *HostConfig.Runtime*)
+                runtime=runsc
+                if [ "$MODE" = kata ]; then runtime=io.containerd.kata.v2; fi
+                if [ -e mismatch ]; then runtime=runc; fi
+                printf '%s %064d %s\n' "$id" 1 "$runtime" ;;
             *) printf '%s %064d\n' "$id" 1 ;;
         esac ;;
-    start) echo running > state ;;
+    start)
+        if [ "$2" = -a ]; then
+            test ! -e broken_probe
+            echo kata-guest-kernel
+        else
+            echo running > state
+        fi ;;
     stop) echo exited > state ;;
     exec)
         test "$2" = -i
@@ -107,6 +146,7 @@ async fn unavailable_runtime_never_falls_back_to_another_backend() {
     let dir = TempDir::new().unwrap();
     refused(&dir, "podman", "rootless", |_| {}).await;
     refused(&dir, "gvisor", "runsc", |_| {}).await;
+    refused(&dir, "kata", "runtime configuration for Kata", |_| {}).await;
     refused(&dir, "docker-remote", "SSH context", |_| {}).await;
     fixture(&dir, "gvisor");
     fs::write(dir.path().join("info"), r#"{"runsc":{"path":"runc"}}"#).unwrap();
@@ -126,6 +166,14 @@ async fn unavailable_runtime_never_falls_back_to_another_backend() {
     for (backend, arg, reason) in [
         ("podman", "--disk-quota-gb=1", "disk-quota"),
         ("gvisor", "--live-mounts", "Live mounts"),
+        ("kata", "--live-mounts", "Live mounts"),
+        ("kata", "--warm-pool=1", "Warm pools"),
+        ("kata", "--disk-quota-gb=1", "disk-quota"),
+        (
+            "kata",
+            "--builds",
+            "Docker builds run outside the Kata guest VM",
+        ),
         ("docker-remote", "--builds", "builds"),
     ] {
         refused(&dir, backend, reason, |cmd| {
@@ -186,21 +234,187 @@ async fn volume_inventory_is_authenticated_and_backend_specific() {
 }
 
 #[tokio::test]
-async fn gvisor_refuses_a_mismatched_runtime_before_start() {
+async fn isolated_backends_refuse_a_mismatched_runtime_before_start() {
+    for (backend, runtime) in [("gvisor", "runsc"), ("kata", "io.containerd.kata.v2")] {
+        let dir = TempDir::new().unwrap();
+        fixture(&dir, backend);
+        fs::write(dir.path().join("mismatch"), "").unwrap();
+        let server = Server::start_with(&dir, backend, |cmd| configure(cmd, &dir, backend)).await;
+        server.api("POST", "", "{}", 503).await;
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(calls.contains(&format!("--runtime={runtime}")));
+        assert!(
+            !calls
+                .lines()
+                .any(|line| line.starts_with("start ") && !line.starts_with("start -a "))
+        );
+        assert!(calls.contains("rm -fv ") && calls.contains("network rm "));
+    }
+}
+
+#[tokio::test]
+async fn kata_refuses_a_runtime_that_cannot_boot() {
     let dir = TempDir::new().unwrap();
-    fixture(&dir, "gvisor");
-    fs::write(dir.path().join("mismatch"), "").unwrap();
-    let server = Server::start_with(&dir, "gvisor", |cmd| configure(cmd, &dir, "gvisor")).await;
-    server.api("POST", "", "{}", 503).await;
+    fixture(&dir, "kata");
+    fs::write(dir.path().join("broken_probe"), "").unwrap();
+    refused(&dir, "kata", "could not boot", |_| {}).await;
     let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
-    assert!(calls.contains("--runtime=runsc"));
-    assert!(!calls.lines().any(|line| line.starts_with("start ")));
-    assert!(calls.contains("rm -fv ") && calls.contains("network rm "));
+    assert!(calls.contains("start -a ") && calls.contains("rm -fv "));
+}
+
+#[tokio::test]
+async fn kata_cleans_up_a_lost_create_reply_by_name_and_label() {
+    for foreign in [false, true] {
+        let dir = TempDir::new().unwrap();
+        fixture(&dir, "kata");
+        fs::write(dir.path().join("lost_probe_reply"), "").unwrap();
+        if foreign {
+            fs::write(dir.path().join("foreign_probe"), "").unwrap();
+        }
+        refused(&dir, "kata", "could not boot", |_| {}).await;
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        let name = calls
+            .lines()
+            .find(|line| line.starts_with("create "))
+            .unwrap()
+            .split_whitespace()
+            .nth(2)
+            .unwrap();
+        assert!(name.starts_with("sandport-kata-probe-"));
+        assert!(
+            calls
+                .lines()
+                .any(|line| line.starts_with("inspect ") && line.ends_with(name))
+        );
+        assert!(!calls.lines().any(|line| line.starts_with("start ")));
+        assert_eq!(calls.contains("rm -fv "), !foreign, "{calls}");
+        assert_eq!(dir.path().join("probe").exists(), foreign);
+    }
+}
+
+#[tokio::test]
+async fn kata_recovers_a_probe_that_appears_after_failed_startup() {
+    let dir = TempDir::new().unwrap();
+    fixture(&dir, "kata");
+    let late = dir.path().join("late_probe_reply");
+    let probe = dir.path().join("probe");
+    let calls = dir.path().join("calls");
+    fs::write(&late, "").unwrap();
+    refused(&dir, "kata", "could not boot", |_| {}).await;
+    assert!(!probe.exists());
+    // The fixture's daemon completes create only after the first server has exited.
+    fs::rename(dir.path().join("pending_probe"), &probe).unwrap();
+    let previous = fs::read_to_string(&probe).unwrap();
+    let (name, marker) = previous.trim().split_once('\n').unwrap();
+    fs::remove_file(late).unwrap();
+    fs::write(&calls, "").unwrap();
+    let server = Server::start_with(&dir, "kata", |cmd| configure(cmd, &dir, "kata")).await;
+    let log = fs::read_to_string(&calls).unwrap();
+    assert!(
+        log.find("rm -fv ").unwrap() < log.find("create ").unwrap(),
+        "{log}"
+    );
+    assert!(
+        log.lines().any(|line| line.starts_with(&format!(
+            "create --name {name} --label sandport.probe={marker} "
+        ))),
+        "{log}"
+    );
+    assert!(!probe.exists());
+    drop(server);
+
+    let other = TempDir::new().unwrap();
+    fixture(&other, "kata");
+    let _server = Server::start_with(&other, "kata", |cmd| configure(cmd, &other, "kata")).await;
+    assert!(
+        !fs::read_to_string(other.path().join("calls"))
+            .unwrap()
+            .contains(marker)
+    );
+}
+
+#[tokio::test]
+async fn kata_checks_configured_runtime_overrides_before_probing() {
+    for entry in [
+        r#"{"path":"runc"}"#,
+        r#"{"runtimeType":"io.containerd.runc.v2"}"#,
+    ] {
+        let dir = TempDir::new().unwrap();
+        fixture(&dir, "kata");
+        fs::write(
+            dir.path().join("info"),
+            format!(r#"{{"io.containerd.kata.v2":{entry}}}"#),
+        )
+        .unwrap();
+        refused(
+            &dir,
+            "kata",
+            "Docker has an unverified runtime override for io.containerd.kata.v2",
+            |_| {},
+        )
+        .await;
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(!calls.contains("create "));
+    }
+    let dir = TempDir::new().unwrap();
+    fixture(&dir, "kata");
+    fs::write(
+        dir.path().join("info"),
+        r#"{"io.containerd.kata.v2":{"runtimeType":"/opt/kata/bin/containerd-shim-kata-v2"}}"#,
+    )
+    .unwrap();
+    let _server = Server::start_with(&dir, "kata", |cmd| configure(cmd, &dir, "kata")).await;
+}
+
+#[tokio::test]
+async fn isolated_backends_mount_explicit_resolvers_for_online_sandboxes_only() {
+    for backend in ["gvisor", "kata"] {
+        let dir = TempDir::new().unwrap();
+        fixture(&dir, backend);
+        let server = Server::start_with(&dir, backend, |cmd| {
+            configure(cmd, &dir, backend);
+            cmd.args([
+                "--internet",
+                "--sandbox-dns",
+                "1.1.1.1",
+                "--sandbox-dns",
+                "9.9.9.9",
+            ]);
+        })
+        .await;
+        for internet in [false, true] {
+            let row = server
+                .api(
+                    "POST",
+                    "",
+                    &format!(r#"{{"allow_internet_access":{internet}}}"#),
+                    201,
+                )
+                .await;
+            let id = row["id"].as_str().unwrap();
+            let resolver = dir.path().join("data/boxes").join(id).join("resolv.conf");
+            let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+            let mount = format!(
+                "type=bind,src={},target=/etc/resolv.conf",
+                resolver.display()
+            );
+            assert_eq!(calls.contains(&mount), internet, "{calls}");
+            if internet {
+                assert_eq!(
+                    fs::read_to_string(&resolver).unwrap(),
+                    "nameserver 1.1.1.1\nnameserver 9.9.9.9\n"
+                );
+            } else {
+                assert!(!resolver.exists());
+            }
+            server.api("DELETE", &format!("/{id}"), "", 200).await;
+        }
+    }
 }
 
 #[tokio::test]
 async fn lifecycle_uses_selected_engine_and_pins_remote_daemon_identity() {
-    for backend in ["podman", "gvisor", "docker-remote"] {
+    for backend in ["podman", "gvisor", "kata", "docker-remote"] {
         if backend == "podman" && rustix::process::geteuid().is_root() {
             continue;
         }
@@ -208,7 +422,7 @@ async fn lifecycle_uses_selected_engine_and_pins_remote_daemon_identity() {
         fixture(&dir, backend);
         let start = || Server::start_with(&dir, backend, |cmd| configure(cmd, &dir, backend));
         let server = start().await;
-        if backend != "gvisor" {
+        if matches!(backend, "podman" | "docker-remote") {
             server
                 .api("POST", "", r#"{"expose":[{"port":8080}]}"#, 501)
                 .await;
@@ -247,7 +461,7 @@ async fn lifecycle_uses_selected_engine_and_pins_remote_daemon_identity() {
         assert!(calls.contains("--pull=never") && calls.contains("target=/.sandport,readonly"));
         let create = calls
             .lines()
-            .find(|line| line.starts_with("create "))
+            .find(|line| line.starts_with("create ") && line.contains("--label sandport.id="))
             .unwrap();
         assert!(create.contains("--cap-drop=ALL"));
         assert!(create.contains("--security-opt no-new-privileges"));
@@ -273,7 +487,7 @@ async fn lifecycle_uses_selected_engine_and_pins_remote_daemon_identity() {
 
 #[tokio::test]
 async fn cli_backends_apply_the_image_template_profile() {
-    for backend in ["podman", "gvisor", "docker-remote"] {
+    for backend in ["podman", "gvisor", "kata", "docker-remote"] {
         if backend == "podman" && rustix::process::geteuid().is_root() {
             continue;
         }
@@ -288,7 +502,7 @@ async fn cli_backends_apply_the_image_template_profile() {
         let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
         let create = calls
             .lines()
-            .find(|line| line.starts_with("create "))
+            .find(|line| line.starts_with("create ") && line.contains("--label sandport.id="))
             .unwrap();
         assert!(create.contains("--security-opt no-new-privileges"));
         assert!(!create.contains("unconfined"));
@@ -337,7 +551,7 @@ async fn cli_backends_apply_the_image_template_profile() {
 }
 
 pub(super) const IMAGE_CAP_MASK: &str = "00000000000004fb";
-const NO_CAPS: &str = "0000000000000000";
+pub(super) const NO_CAPS: &str = "0000000000000000";
 pub(super) const PROFILE_STATUS: &str =
     "awk '/^(CapEff|CapBnd|CapAmb|NoNewPrivs):/ {print $1, $2}' /proc/self/status";
 
@@ -366,7 +580,7 @@ async fn verify_profile(server: &Server, id: &str, effective: &str, bounding: &s
     );
 }
 
-async fn verify_root_work(server: &Server, id: &str) {
+pub(super) async fn verify_root_work(server: &Server, id: &str) {
     let cmd = json!({"cmd": ["sh", "-ec", r#"
             test "$(id -u)" = 0
             addgroup -g 1234 worker
@@ -396,8 +610,9 @@ fn test_engine(backend: &str, dir: &TempDir) -> Command {
     cmd
 }
 
-async fn with_test_image(
+pub(super) async fn with_test_image(
     backend: &str,
+    base: &str,
     image_config: &str,
     check: impl AsyncFnOnce(&str, &TempDir),
 ) {
@@ -408,9 +623,7 @@ async fn with_test_image(
     );
     fs::write(
         dir.path().join("Dockerfile"),
-        format!(
-            "FROM docker.io/library/alpine:3.22\n{image_config}\nCMD [\"sleep\",\"infinity\"]\n"
-        ),
+        format!("FROM {base}\n{image_config}\nCMD [\"sleep\",\"infinity\"]\n"),
     )
     .unwrap();
     let build = test_engine(backend, &dir)
@@ -441,60 +654,70 @@ async fn with_test_image(
 #[tokio::test]
 #[ignore = "requires a static binary, Docker BuildKit and cached alpine:3.22"]
 async fn docker_template_security() {
-    with_test_image("docker", "", async |image, _| {
-        for cli in [false, true] {
-            for (custom, allow_setuid) in [(true, false), (true, true), (false, true)] {
+    with_test_image(
+        "docker",
+        "docker.io/library/alpine:3.22",
+        "",
+        async |image, _| {
+            for cli in [false, true] {
+                for (custom, allow_setuid) in [(true, false), (true, true), (false, true)] {
+                    let state = TempDir::new().unwrap();
+                    let server = Server::start_with(&state, "docker", |cmd| {
+                        if cli {
+                            cmd.env("SANDPORT_DOCKER_CLI", "1");
+                        }
+                        if custom {
+                            cmd.args(["--template", "custom", "--image", image]);
+                        }
+                        if allow_setuid {
+                            cmd.arg("--allow-setuid");
+                        }
+                    })
+                    .await;
+                    server
+                        .api("POST", "", r#"{"allow_setuid":true}"#, 400)
+                        .await;
+                    server
+                        .with_sandbox(async |id| {
+                            let mask = if custom { IMAGE_CAP_MASK } else { NO_CAPS };
+                            let nnp = if custom && allow_setuid { "0" } else { "1" };
+                            verify_profile(&server, id, mask, mask, nnp).await;
+                            if custom {
+                                verify_root_work(&server, id).await;
+                                if !allow_setuid {
+                                    super::processes::verify_process_profile(&server, id).await;
+                                }
+                            }
+                        })
+                        .await;
+                }
+            }
+        },
+    )
+    .await;
+
+    with_test_image(
+        "docker",
+        "docker.io/library/alpine:3.22",
+        "USER 1234:1234",
+        async |image, _| {
+            for cli in [false, true] {
                 let state = TempDir::new().unwrap();
                 let server = Server::start_with(&state, "docker", |cmd| {
                     if cli {
                         cmd.env("SANDPORT_DOCKER_CLI", "1");
                     }
-                    if custom {
-                        cmd.args(["--template", "custom", "--image", image]);
-                    }
-                    if allow_setuid {
-                        cmd.arg("--allow-setuid");
-                    }
+                    cmd.args(["--template", "custom", "--image", image]);
                 })
                 .await;
                 server
-                    .api("POST", "", r#"{"allow_setuid":true}"#, 400)
-                    .await;
-                server
                     .with_sandbox(async |id| {
-                        let mask = if custom { IMAGE_CAP_MASK } else { NO_CAPS };
-                        let nnp = if custom && allow_setuid { "0" } else { "1" };
-                        verify_profile(&server, id, mask, mask, nnp).await;
-                        if custom {
-                            verify_root_work(&server, id).await;
-                            if !allow_setuid {
-                                super::processes::verify_process_profile(&server, id).await;
-                            }
-                        }
+                        verify_profile(&server, id, NO_CAPS, IMAGE_CAP_MASK, "1").await;
                     })
                     .await;
             }
-        }
-    })
-    .await;
-
-    with_test_image("docker", "USER 1234:1234", async |image, _| {
-        for cli in [false, true] {
-            let state = TempDir::new().unwrap();
-            let server = Server::start_with(&state, "docker", |cmd| {
-                if cli {
-                    cmd.env("SANDPORT_DOCKER_CLI", "1");
-                }
-                cmd.args(["--template", "custom", "--image", image]);
-            })
-            .await;
-            server
-                .with_sandbox(async |id| {
-                    verify_profile(&server, id, NO_CAPS, IMAGE_CAP_MASK, "1").await;
-                })
-                .await;
-        }
-    })
+        },
+    )
     .await;
 }
 
@@ -514,7 +737,7 @@ async fn optional_runtime_podman_replacement_preserves_anonymous_volumes() {
 async fn verify_volume_replacement(backend: &str) {
     const STATE: &str = "cd /image-data && stat -c '%a %u:%g %N' key link 'a dir' 'a dir/file' && cat key 'a dir/file'";
     let config = "RUN mkdir /image-data && touch /image-data/seed\nVOLUME /image-data";
-    with_test_image(backend, config, async |image, dir| {
+    with_test_image(backend, "docker.io/library/alpine:3.22", config, async |image, dir| {
         let state = TempDir::new().unwrap();
         let server = Server::start_with(&state, backend, |cmd| {
             if backend == "podman" {
@@ -643,13 +866,6 @@ esac
 }
 
 #[tokio::test]
-#[ignore = "requires a static binary, Docker with runsc and alpine:3.22"]
-async fn optional_runtime_gvisor() {
-    let dir = TempDir::new().unwrap();
-    verify_workspace(&Server::start(&dir, "gvisor").await).await;
-}
-
-#[tokio::test]
 #[ignore = "requires a static binary, rootless Podman with delegated cgroups and alpine:3.22"]
 async fn optional_runtime_podman() {
     let dir = TempDir::new().unwrap();
@@ -675,18 +891,23 @@ fn podman_environment(cmd: &mut Command) {
 #[ignore = "requires a static binary, rootless Podman with delegated cgroups and alpine:3.22"]
 async fn optional_runtime_podman_template_security() {
     for (user, effective) in [("", IMAGE_CAP_MASK), ("USER 1234:1234", NO_CAPS)] {
-        with_test_image("podman", user, async |image, dir| {
-            let server = Server::start_with(dir, "podman", |cmd| {
-                podman_environment(cmd);
-                cmd.args(["--template", "custom", "--image", image]);
-            })
-            .await;
-            server
-                .with_sandbox(async |id| {
-                    verify_profile(&server, id, effective, IMAGE_CAP_MASK, "1").await;
+        with_test_image(
+            "podman",
+            "docker.io/library/alpine:3.22",
+            user,
+            async |image, dir| {
+                let server = Server::start_with(dir, "podman", |cmd| {
+                    podman_environment(cmd);
+                    cmd.args(["--template", "custom", "--image", image]);
                 })
                 .await;
-        })
+                server
+                    .with_sandbox(async |id| {
+                        verify_profile(&server, id, effective, IMAGE_CAP_MASK, "1").await;
+                    })
+                    .await;
+            },
+        )
         .await;
     }
 }

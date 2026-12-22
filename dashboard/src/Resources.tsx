@@ -106,7 +106,7 @@ const COMMIT_PAGE = 20;
 const SANDBOX_SCAN = { pages: 5, size: 200 };
 const PREVIEW_BYTES = 64 * 1024;
 const LOG_CHARS = 100_000;
-const VOLUME_BACKENDS = new Set(['docker', 'gvisor', 'podman']);
+const VOLUME_BACKENDS = new Set(['docker', 'gvisor', 'kata', 'podman']);
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const COMMIT_KINDS: Record<string, string> = { init: 'Created', api: 'API write', restore: 'Restore' };
 
@@ -523,7 +523,7 @@ function useVolumeList(enabled: boolean, offset: number) {
 function Unsupported({ backend }: { backend: string }) {
   return (
     <Notice>
-      <strong>Volumes are not available on this server.</strong> Named volumes need the <Mono>docker</Mono>, <Mono>gvisor</Mono> or{' '}
+      <strong>Volumes are not available on this server.</strong> Named volumes need the <Mono>docker</Mono>, <Mono>gvisor</Mono>, <Mono>kata</Mono> or{' '}
       <Mono>podman</Mono> backend{backend && <>, and this server runs <Mono>{backend}</Mono></>}, so the volume API answers 501.{' '}
       {backend === 'local' && 'The local backend keeps only each sandbox’s own workspace.'}
       {backend === 'docker-remote' && 'Volume data must live on the Docker host itself, which a remote context does not provide.'}

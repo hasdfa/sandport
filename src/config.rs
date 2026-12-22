@@ -3,7 +3,7 @@ use clap::Parser;
 use std::{
     fs::{self, File},
     io,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::PathBuf,
     sync::Arc,
@@ -20,6 +20,7 @@ pub struct Config {
     pub origin: String,
     pub builds: bool,
     pub internet: bool,
+    pub sandbox_dns: Vec<Ipv4Addr>,
     pub allow_setuid: bool,
     pub store: Arc<Store>,
     pub limits: Limits,
@@ -49,7 +50,7 @@ pub struct Limits {
     version,
     args_conflicts_with_subcommands = true,
     about = "Sandport Linux sandbox API. Set SANDPORT_KEY to a fresh service secret.",
-    after_help = "Start the API with sandport serve [OPTIONS] or sandport [OPTIONS].\nPodman requires delegated cgroup v2 controllers and supports whole-volume mounts.\nPodman and remote Docker lack previews. Remote Docker also lacks builds and volumes.\nSandbox metadata uses embedded SQLite by default. Set SANDPORT_DATABASE_URL to a dedicated PostgreSQL connection URL to use PostgreSQL. Both modes also require a persistent --data directory."
+    after_help = "Start the API with sandport serve [OPTIONS] or sandport [OPTIONS].\nExperimental Kata requires Docker, io.containerd.kata.v2 and KVM. ARM64 is unverified.\nKata does not support --builds, --live-mounts, --warm-pool or --disk-quota-gb.\nPodman requires delegated cgroup v2 controllers and supports whole-volume mounts.\nPodman and remote Docker lack previews. Remote Docker also lacks builds and volumes.\nSandbox metadata uses embedded SQLite by default. Set SANDPORT_DATABASE_URL to a dedicated PostgreSQL connection URL to use PostgreSQL. Both modes also require a persistent --data directory."
 )]
 pub struct Args {
     #[command(subcommand)]
@@ -63,8 +64,8 @@ pub struct Args {
     /// Private directory for persistent state and workspaces.
     #[arg(long, default_value = "./sandport-data")]
     pub data: PathBuf,
-    /// Select Docker, Docker with runsc, rootless Podman, remote Docker over SSH, or local namespaces.
-    #[arg(long, default_value="docker",value_parser=["docker","gvisor","podman","docker-remote","local"])]
+    /// Select Docker, Docker with runsc or Kata, rootless Podman, remote Docker over SSH, or local namespaces.
+    #[arg(long, default_value="docker",value_parser=["docker","gvisor","kata","podman","docker-remote","local"])]
     backend: String,
     /// Trusted SSH context for docker-remote. Start with empty data and the same executable at the identical remote path.
     #[arg(long)]
@@ -87,6 +88,9 @@ pub struct Args {
     /// Enable outbound networking for containers. Rootless Podman requires pasta.
     #[arg(long)]
     internet: bool,
+    /// Upstream IPv4 resolver for online gVisor and Kata sandboxes. Repeat to set more than one.
+    #[arg(long, requires = "internet", value_name = "IP")]
+    sandbox_dns: Vec<Ipv4Addr>,
     /// Omit no-new-privileges on new non-default template containers for images that require setuid.
     #[arg(long)]
     allow_setuid: bool,
@@ -155,6 +159,31 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
             return Err(invalid("Warm pool exceeds sandbox, CPU or memory limits"));
         }
     }
+    if !args.sandbox_dns.is_empty() {
+        if !matches!(args.backend.as_str(), "gvisor" | "kata") {
+            return Err(invalid("--sandbox-dns requires --backend gvisor or kata"));
+        }
+        if !args
+            .sandbox_dns
+            .iter()
+            .copied()
+            .all(crate::backend::usable_resolver)
+        {
+            return Err(invalid(
+                "--sandbox-dns requires a non-loopback unicast IPv4 address",
+            ));
+        }
+    }
+    if args.backend == "kata" {
+        if args.builds {
+            return Err(invalid(
+                "Kata does not support --builds: Docker builds run outside the Kata guest VM",
+            ));
+        }
+        if args.limits.disk_quota_gb != 0 {
+            return Err(invalid("Kata does not support --disk-quota-gb"));
+        }
+    }
     if args.backend == "podman" && args.limits.disk_quota_gb != 0 {
         return Err(invalid("Rootless Podman does not support --disk-quota-gb"));
     }
@@ -213,6 +242,9 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
     if args.warm_pool > 0 && !crate::backend::http::enabled() {
         return Err(invalid("Warm pools require the local Docker Engine API"));
     }
+    if args.backend == "kata" {
+        crate::backend::check_kata(&args.image, &executable, &dir).await?;
+    }
     let store = Arc::new(Store::connect(&dir, &args.backend, database).await?);
     Ok((
         Config {
@@ -225,6 +257,7 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
             origin,
             builds: args.builds,
             internet: args.internet,
+            sandbox_dns: args.sandbox_dns.clone(),
             allow_setuid: args.allow_setuid,
             store,
             limits: args.limits.clone(),
@@ -281,6 +314,7 @@ impl Config {
             origin: args.origin.unwrap(),
             builds: true,
             internet: false,
+            sandbox_dns: Vec::new(),
             allow_setuid: false,
             limits: args.limits,
             volume_quota: 0,
