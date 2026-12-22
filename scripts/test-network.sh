@@ -208,6 +208,18 @@ for port in 8080 8081; do
 done
 sudo ip addr add "$public_host/32" dev lo
 
+echo '=== Host IPv6 listener ==='
+# Supply dual-stack networking before runtime boot. Sandport's own bridges disable IPv6.
+docker network create --ipv6 --subnet 10.247.96.248/29 --subnet fd96:247::/64 \
+  --opt com.docker.network.bridge.name=sp-eg-0af760f8 sandport-ci-ipv6
+docker run -d --name sandport-ci-ipv6 --runtime "$runtime" --network sandport-ci-ipv6 "$image" sleep 3600
+probe_ipv6 allowed
+apply_firewall
+probe_ipv6 blocked
+sudo "$binary" firewall --remove --apply
+docker rm -f sandport-ci-ipv6
+docker network rm sandport-ci-ipv6
+
 create_targets() {
   create_box
   client=$box
@@ -243,15 +255,13 @@ while IFS= read -r path; do
   sudo mount --bind "$root/resolv.conf" "$path"
   resolver_mounts+=("$path")
 done < <(readlink -f /etc/resolv.conf /run/systemd/resolve/resolv.conf | sort -u)
-if [[ "$backend" == docker ]]; then
-  # Start Docker with the fixture's host resolver and no daemon-level DNS override.
-  daemon_config=/etc/docker/daemon.json
-  if sudo test -f "$daemon_config"; then
-    sudo cat "$daemon_config" | jq 'del(.dns)' >"$root/daemon.json"
-    sudo install -m 644 "$root/daemon.json" "$daemon_config"
-  fi
-  sudo systemctl restart docker
+# Start Docker with the fixture's host resolver and no daemon-level DNS override.
+daemon_config=/etc/docker/daemon.json
+if sudo test -f "$daemon_config"; then
+  sudo cat "$daemon_config" | jq 'del(.dns)' >"$root/daemon.json"
+  sudo install -m 644 "$root/daemon.json" "$daemon_config"
 fi
+sudo systemctl restart docker
 apply_firewall
 start_server --require-egress-filter
 create_box
@@ -369,12 +379,7 @@ echo '=== No filter, internet enabled ==='
 require_refusal "$probe_failure" --internet "${public_dns[@]}"
 start_server --internet "${public_dns[@]}"
 create_targets
-# Supply dual-stack networking before runtime boot. Sandport's own bridges disable IPv6.
-docker network create --ipv6 --subnet 10.247.96.248/29 --subnet fd96:247::/64 \
-  --opt com.docker.network.bridge.name=sp-eg-0af760f8 sandport-ci-ipv6
-docker run -d --name sandport-ci-ipv6 --runtime "$runtime" --network sandport-ci-ipv6 "$image" sleep 3600
 assert_private_targets allowed
-probe_ipv6 allowed
 probe "$client" allowed 'routed private endpoint at the allowlisted port' "http://$private:8081/"
 probe "$client" allowed 'public name resolving to the routed private endpoint' "http://$private_name:8080/"
 check_dns
@@ -413,7 +418,6 @@ snapshot_docker_rules >"$root/iptables-reloaded"
 diff -u "$root/iptables-before" "$root/iptables-reloaded"
 echo 'unchanged | Docker firewall after reload of the edited stock nftables config'
 assert_private_targets blocked
-probe_ipv6 blocked
 probe "$client" allowed 'routed private endpoint at the allowlisted port' "http://$private:8081/"
 probe "$client" allowed 'direct route to the public-address DNAT target' "http://$public_peer:8080/"
 guest "$client" "nslookup -type=A '$private_name' $dns_server" \

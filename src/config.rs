@@ -70,10 +70,11 @@ pub struct Args {
     /// Trusted SSH context for docker-remote. Start with empty data and the same executable at the identical remote path.
     #[arg(long)]
     docker_context: Option<String>,
-    /// Dedicated private IPv4 CIDR (/16 to /28) for /29 bridges on local Docker, gVisor or Kata.
+    /// Dedicated unused private IPv4 CIDR (/16 to /28) for /29 bridges on local Docker, gVisor or Kata.
     #[arg(long)]
     pub docker_subnet: Option<DockerSubnet>,
-    /// Check the host egress filter at startup under the selected Docker, gVisor or Kata runtime.
+    /// Check the host filter under the selected Docker, gVisor or Kata runtime at startup only.
+    /// Removing the table exposes running sandboxes immediately.
     #[arg(long, requires = "docker_subnet")]
     pub require_egress_filter: bool,
     /// Keep this many unused default Docker sandboxes ready within admission limits.

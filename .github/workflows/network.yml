@@ -48,7 +48,9 @@ jobs:
       - name: Build Sandport
         run: cargo build --locked --target "$TARGET"
       - name: Probe sandboxes through the API
-        run: bash scripts/test-network.sh "$PWD/target/$TARGET/debug/sandport" "${{ matrix.backend }}"
+        run: |
+          docker version
+          bash scripts/test-network.sh "$PWD/target/$TARGET/debug/sandport" "${{ matrix.backend }}"
       - name: Docker and runtime diagnostics
         if: failure()
         run: |
