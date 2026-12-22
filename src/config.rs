@@ -20,6 +20,7 @@ pub struct Config {
     pub origin: String,
     pub builds: bool,
     pub internet: bool,
+    pub allow_setuid: bool,
     pub store: Arc<Store>,
     pub limits: Limits,
     pub volume_quota: u64,
@@ -86,6 +87,9 @@ pub struct Args {
     /// Enable outbound networking for containers. Rootless Podman requires pasta.
     #[arg(long)]
     internet: bool,
+    /// Omit no-new-privileges on new non-default template containers for images that require setuid.
+    #[arg(long)]
+    allow_setuid: bool,
     #[command(flatten)]
     limits: Limits,
     /// Maximum live bytes per volume for API writes (0 disables). Mounts require filesystem quotas.
@@ -221,6 +225,7 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
             origin,
             builds: args.builds,
             internet: args.internet,
+            allow_setuid: args.allow_setuid,
             store,
             limits: args.limits.clone(),
             volume_quota: args.volume_quota,
@@ -276,6 +281,7 @@ impl Config {
             origin: args.origin.unwrap(),
             builds: true,
             internet: false,
+            allow_setuid: false,
             limits: args.limits,
             volume_quota: 0,
             live_mounts: false,

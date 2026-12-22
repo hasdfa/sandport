@@ -171,15 +171,19 @@ pub(super) async fn create(
     };
     let network = network::create(b, internet).await?;
     let vars: Vec<_> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let profile = b.container_profile(c, entry);
     let mut payload = json!({
         "Image":image, "Labels":{"sandport.id":b.id}, "Env":vars,
         "HostConfig":{
-            "Init":true, "NetworkMode":network, "CapDrop":["MKNOD"],
+            "Init":true, "NetworkMode":network, "CapDrop":["ALL"], "CapAdd":profile.capabilities,
             "NanoCpus":u64::from(b.cpu)*1_000_000_000,"Memory":u64::from(b.ram)<<20,
             "PidsLimit":512,"LogConfig":{"Config":{"max-size":"10m","max-file":"2"}},
             "Mounts":binds
         }
     });
+    if let Some(opt) = profile.security_opt {
+        payload["HostConfig"]["SecurityOpt"] = json!([opt]);
+    }
     if c.limits.disk_quota_gb != 0 {
         payload["HostConfig"]["StorageOpt"] = json!({"size":format!("{}G",b.disk)});
     }
@@ -187,12 +191,10 @@ pub(super) async fn create(
         let mut words = entry.split_whitespace();
         payload["Entrypoint"] = json!([words.next().ok_or_else(unavailable)?]);
         payload["Cmd"] = json!(words.collect::<Vec<_>>());
-    } else if b.template == "default" && c.template == "default" {
+    } else if profile.idle {
         payload["Entrypoint"] = json!(["/.sandport"]);
         payload["Cmd"] = json!(["--idle"]);
         payload["WorkingDir"] = "/workspace".into();
-        payload["HostConfig"]["SecurityOpt"] = json!(["no-new-privileges"]);
-        payload["HostConfig"]["CapDrop"] = json!(["ALL"]);
     }
     let path = format!("{version}/containers/create?name={}", b.container());
     let (status, data) = http::request("POST", &path, Some(&payload)).await?;

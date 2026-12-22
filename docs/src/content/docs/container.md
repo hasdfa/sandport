@@ -43,10 +43,20 @@ Try the [curl examples](/sandport/examples/) in the same shell.
 
 Keep the bind mount and working directory at the same absolute path inside and outside the container. The Docker daemon resolves paths on the host. If the server can see `$root/.sandport-helper` only inside its own container, Docker cannot mount that helper into a guest. Sandport also keeps its database and named volumes under `$root/sandport-data` in this setup.
 
+## Sandbox container privileges
+
+The pinned v1.1.0 image predates this policy, which applies to new sandboxes in v1.2.0 and later. The flags in the controller's `docker run` command govern the controller. Sandport sets the guest profile when it creates each sandbox.
+
+New sandboxes use no-new-privileges and drop all default capabilities. The built-in `default` template keeps zero. Preloaded non-default, built and patched templates receive [eight capabilities for ordinary root operations](/sandport/operations/#sandbox-container-privileges). Docker uses its default seccomp and AppArmor profiles where supported.
+
+This policy reduces attack surface. Docker still shares the host kernel and provides no boundary for hostile tenants. Check [image compatibility](/sandport/operations/#image-compatibility) if an image relies on `sudo`, raw-socket `ping` or `chroot`.
+
 ## Stop, restart or upgrade
 
 Stop the guests through the API before running `docker stop sandport`. Restart the service with `docker start sandport`.
 
 To upgrade, take a verified [offline backup](/sandport/storage/#verify-a-backup-before-restore) and recreate the service with the same directory and key.
+
+Existing sandbox containers keep their original profile. To apply the new one, [replace the sandboxes and reattach their named volumes](/sandport/lifecycle/#replace-a-sandbox-to-apply-a-new-profile).
 
 Use the [standalone binary](/sandport/quick-start/) for local namespaces or live mounts.

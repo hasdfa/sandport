@@ -25,6 +25,12 @@ With the default Docker setup, the [quick start script](/sandport/examples/quick
 
 Try the [restart example](/sandport/examples/#keep-a-file-across-a-restart) to see how stopping and starting the same sandbox preserves its files.
 
+## Container creation
+
+In v1.2.0 and later, the Docker Engine API and the container CLI enforce the guest privilege policy. The built-in `default` template starts the idle helper with no capabilities. Image templates get a limited capability set for root operations. Both use no-new-privileges by default. Docker uses its default seccomp and AppArmor profiles where supported. [Sandbox container privileges](/sandport/operations/#sandbox-container-privileges)
+
+Sandport sets the profile at creation and reuses the container across restarts. The restrictions reduce attack surface. Docker still shares the host kernel and provides no boundary for hostile tenants. [Replace an existing sandbox](/sandport/lifecycle/#replace-a-sandbox-to-apply-a-new-profile)
+
 ## Data directory
 
 Sandport stores sandbox IDs, settings and lifecycle state in embedded SQLite by default. Switching to [PostgreSQL](/sandport/storage/#choose-sqlite-or-postgresql) moves those records to the database server. Template files, named volumes and local workspaces stay on the Sandport host.
