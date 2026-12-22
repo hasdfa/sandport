@@ -20,6 +20,12 @@ for (const file of new Bun.Glob('**/*.html').scanSync('dist')) {
       const href = el.getAttribute('href') ?? el.getAttribute('src');
       if (href) links.push([file, new URL(href, url)]);
     },
+  }).on('picture source[srcset]', {
+    element(el) {
+      for (const candidate of el.getAttribute('srcset').split(',')) {
+        links.push([file, new URL(candidate.trim().split(/\s+/)[0], url)]);
+      }
+    },
   }).transform(readFileSync(`dist/${file}`, 'utf8'));
 }
 

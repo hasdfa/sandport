@@ -3,11 +3,13 @@ title: Examples
 description: Run a command with curl and verify that workspace files survive a sandbox restart.
 ---
 
-Use the server and Bash session from the [quick start](/sandport/quick-start/). Each example requests a five-minute sandbox lifetime and deletes the sandbox on exit.
+Use the server and Bash session from the [quick start](/sandport/quick-start/). Run each block in full, including the parentheses. They start a Bash subshell so the cleanup runs as soon as the block finishes.
+
+Each example creates its own sandbox. The `EXIT` trap requests deletion even if a later command fails. If the shell disappears before cleanup, `ttl_seconds: 300` lets the running server [expire the sandbox](/sandport/lifecycle/#idle-timeout-and-expiration) after five minutes.
 
 ## Run a command with curl
 
-Pass the authorization header to curl through standard input. Read the sandbox ID from the create response and use it in the command URL.
+The first request creates a sandbox and returns its ID. The second uses that ID in the `/exec` URL to run `echo` in the new sandbox. The `sandport_request` helper passes the authorization header through standard input so the key stays out of curl’s command-line arguments.
 
 ```bash
 (
@@ -22,11 +24,22 @@ Pass the authorization header to curl through standard input. Read the sandbox I
 )
 ```
 
-Check `result.exit_code` as well as the HTTP status. Here the command should exit with code `0` and print `hello` to `stdout`.
+`jq .result` prints the guest command’s result. For this example, expect these values.
+
+```json
+{
+  "exit_code": 0,
+  "ok": true,
+  "stderr": "",
+  "stdout": "hello\n"
+}
+```
+
+Check `exit_code` to decide whether the command succeeded. A program can exit with code `1` and still return HTTP 200 and `ok: true`. Inspect `stderr` for the program’s error message and [`timed_out`](/sandport/api/#commands-and-environment) if the deadline elapsed.
 
 ## Keep a file across a restart
 
-Write a file atomically, stop the sandbox and start it again. Files in `/workspace` survive this sequence on both backends.
+Write a file, stop the sandbox and start it again using the same ID. The `/files/atomic` endpoint writes to a temporary file first, then moves the completed file into place. Other readers never see a partially written note.
 
 ```bash
 (
@@ -47,4 +60,4 @@ Write a file atomically, stop the sandbox and start it again. Files in `/workspa
 )
 ```
 
-Expect `10` bytes written, then `stopped`, `running` and `still here`. The exit trap requests deletion even if a later step fails.
+Expect `10` bytes written, then `stopped`, `running` and `still here`. The final read confirms that `/workspace` survived a stop and start on the same sandbox. Deleting this sandbox removes the note. To keep files when you replace a Docker sandbox, [mount a named volume](/sandport/storage/#keep-a-workspace-across-replacements).

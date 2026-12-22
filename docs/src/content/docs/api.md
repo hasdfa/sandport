@@ -9,7 +9,7 @@ description: Authenticate Sandport requests and look up sandbox, command, file, 
 
 **`POST /v1/sandboxes`** creates a sandbox and waits for startup. Set `template`, `name`, `env` or `metadata` in JSON. Docker environment values must be single-line.
 
-For safe retries, repeat the same body and `Idempotency-Key` of 8–255 characters. A changed body for an existing key returns 409.
+If the connection drops during creation, the server may already have started the sandbox. Generate an `Idempotency-Key` of 8–255 characters before the first request. Retry with the same body and key to get the existing sandbox back. A changed body for an existing key returns 409. Use a new key for each new sandbox.
 
 **`GET /v1/sandboxes`** lists sandboxes. Filter by `state`, `runtime` or `name`. Add `?paginated=true&limit=20&offset=0` for rows, total and `has_more`.
 
@@ -18,6 +18,8 @@ Read or update a single sandbox with `GET` or `PATCH` at `/v1/sandboxes/{id}`. S
 ## Commands and environment
 
 **`POST /v1/sandboxes/{id}/exec`** accepts `cmd` as a shell string or argument array. Set `timeout_ms` between 100 and 300,000. The default is 30 seconds. Each output stream is limited to 1 MiB.
+
+Use an array such as `{"cmd":["echo","$HOME"]}` to pass arguments literally. This prints the text `$HOME`. A string such as `{"cmd":"echo $HOME"}` runs through `/bin/sh -c`, so the shell expands the variable. Use the array form when a value comes from a user. See the [curl example and sample response](/sandport/examples/#run-a-command-with-curl).
 
 :::note[Check the command result]
 A timed-out command can return HTTP 200 with `result.timed_out` and exit code 124.

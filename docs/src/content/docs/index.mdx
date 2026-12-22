@@ -46,6 +46,12 @@ import { CardGrid, LinkCard } from '@astrojs/starlight/components';
   />
 </CardGrid>
 
+## How a sandbox works
+
+A sandbox gives a task its own place to run commands and write files. For example, a client can create a sandbox, run a script in `/workspace`, read the output and delete the sandbox. The [quick start](/sandport/quick-start/) does all four steps without a Kortix installation.
+
+[Follow a request through Sandport](/sandport/architecture/#follow-a-request-through-sandport) to see which process runs each step, or [try it in the dashboard](/sandport/dashboard/#create-a-test-sandbox) to inspect a running sandbox and edit a file.
+
 ## Plan your deployment
 
 Use a private host for trusted workloads. Docker and local sandboxes share its kernel.

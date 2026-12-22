@@ -5,6 +5,8 @@ description: Run the Sandport server from GitHub Container Registry on a dedicat
 
 The [public GHCR image](https://github.com/hasdfa/sandport/pkgs/container/sandport) includes the release binary, Docker CLI and Buildx for Linux AMD64 and ARM64. Pin `1.1.0` or `v1.1.0` for this release. The `latest` tag follows the newest stable release.
 
+This setup runs the Sandport server in a container. In the [quick start](/sandport/quick-start/) the server runs directly on Linux. Both use the host’s Docker Engine to create a separate container for each sandbox. That’s why the commands below pull two images. The server runs `ghcr.io/hasdfa/sandport` and the default sandbox runs `alpine:3.22`.
+
 ## Check the image
 
 ```bash
@@ -39,7 +41,7 @@ docker exec sandport sandport doctor
 
 Try the [curl examples](/sandport/examples/) in the same shell.
 
-Keep the bind mount and working directory at the same absolute path inside and outside the container. The host daemon mounts `$root/.sandport-helper` and workspace files from `$root/sandport-data` into each guest.
+Keep the bind mount and working directory at the same absolute path inside and outside the container. The Docker daemon resolves paths on the host. If the server can see `$root/.sandport-helper` only inside its own container, Docker cannot mount that helper into a guest. Sandport also keeps its database and named volumes under `$root/sandport-data` in this setup.
 
 ## Stop, restart or upgrade
 

@@ -30,6 +30,8 @@ export function prepareGuides({ config }) {
     if (!heading) throw new Error(`Missing guide title in ${source}`);
     const frontmatter = `---\ntitle: ${JSON.stringify(heading[1])}\nslug: ${slug}\n---\n`;
     text = text.slice(heading[0].length);
+    // The dashboard README uses public links so it also works in release archives.
+    if (slug === 'dashboard') text = text.replaceAll(new URL(config.base, config.site).href, config.base);
     for (const [from, to] of Object.entries(links)) {
       text = text.replaceAll(`](${from})`, `](${config.base}${to})`);
     }

@@ -7,6 +7,8 @@ description: Configure the Platinum provider on an isolated Kortix instance and 
 Changing the provider URL does not migrate IDs, templates, files or volumes. Recovery jobs on a populated instance could treat existing sandboxes as missing.
 :::
 
+Kortix uses its Platinum provider to ask Sandport for a sandbox. Sandport builds the template and starts a container. The Kortix agent inside that container handles the session. The [quick start](/sandport/quick-start/) checks that Sandport can run commands. The steps below also check that the agent can start and respond.
+
 ## Prepare a private Docker host
 
 Use a private DNS name reachable by every Kortix API replica and worker. Terminate HTTPS with a matching certificate they trust. Production uploads reject plaintext, localhost and private IP literals. Configure any proxy to allow signed `PUT` requests up to 1 GiB.
@@ -24,6 +26,8 @@ Before starting Sandport, configure the network and credentials.
   --origin https://sandport.example.org:8787 \
   --tls-cert "${TLS_CERT:?}" --tls-key "${TLS_KEY:?}"
 ```
+
+The two addresses serve different purposes. `--listen` binds the server to an interface on the host. Sandport uses `--origin` to construct the signed upload URL it sends back to Kortix. If the API responds but uploads fail, check that the worker can reach that hostname and trusts its certificate.
 
 ## Configure the Platinum provider
 
@@ -49,6 +53,8 @@ Proxy the agent’s private port 8000 through Kortix. Forward WebSocket upgrades
 1. Confirm `runtimeReady` on the agent’s `/kortix/health` endpoint. The sandbox’s `agent_ready` field only means the sandbox is running.
 2. Run a real model turn and save a workspace file.
 3. Stop and reopen the session. Verify both the file and the conversation.
+
+If the file survives a sandbox replacement but the conversation disappears, check where the agent writes its transcript. In the isolated test, `KORTIX_PI_STATE_DIR=/workspace/.pi` places it on the same [private volume](/sandport/storage/#keep-a-workspace-across-replacements) as the workspace. A file in the old container’s writable layer disappears when you delete that container.
 
 The [isolated agent check](/sandport/kortix-test/) uses an operator-supplied Kortix agent and entrypoint. The v1.0.0 check used the CompanyOS 1.4.4-slim agent revision `38afee6`, a scripted tool call and a separate local Qwen3 model turn. It stores the test transcript on a workspace volume. The complete CompanyOS UI and desktop flow still require separate testing.
 
