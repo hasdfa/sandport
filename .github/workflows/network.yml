@@ -1,0 +1,36 @@
+name: Network
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docker-egress:
+    name: Docker egress and previews
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install build and firewall tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y musl-tools nftables dnsmasq-base
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --target "$TARGET"
+      - name: Verify the Rust code
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets --target "$TARGET" -- -D warnings
+          cargo test --locked --target "$TARGET"
+          cargo build --locked --target "$TARGET"
+      - name: Probe sandboxes through the API
+        run: bash scripts/test-network.sh "$PWD/target/$TARGET/debug/sandport"

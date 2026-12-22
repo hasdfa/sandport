@@ -1,6 +1,6 @@
 mod engine;
 pub(crate) mod http;
-mod network;
+pub(crate) mod network;
 mod runtime;
 
 use crate::{Config, Result, Sandbox, err};
@@ -84,6 +84,16 @@ struct ContainerProfile {
     idle: bool,
     capabilities: &'static [&'static str],
     security_opt: Option<&'static str>,
+}
+
+impl ContainerProfile {
+    fn idle() -> Self {
+        Self {
+            idle: true,
+            capabilities: &[],
+            security_opt: Some("no-new-privileges"),
+        }
+    }
 }
 
 fn podman_capabilities() -> Result<&'static [&'static str]> {
@@ -182,11 +192,13 @@ pub async fn check_quota_driver() -> Result<()> {
 
 impl Sandbox {
     fn container_profile(&self, c: &Config, entry: &str) -> ContainerProfile {
-        let idle = entry.is_empty() && self.template == "default" && c.template == "default";
+        if entry.is_empty() && self.template == "default" && c.template == "default" {
+            return ContainerProfile::idle();
+        }
         ContainerProfile {
-            idle,
-            capabilities: if idle { &[] } else { IMAGE_CAPABILITIES },
-            security_opt: (idle || !c.allow_setuid).then_some("no-new-privileges"),
+            idle: false,
+            capabilities: IMAGE_CAPABILITIES,
+            security_opt: (!c.allow_setuid).then_some("no-new-privileges"),
         }
     }
 
@@ -488,6 +500,10 @@ impl Sandbox {
         }
         if let Some(mount) = &resolver {
             args.extend(["--mount", mount]);
+        }
+        let dns: Vec<_> = c.sandbox_dns.iter().map(|ip| ip.to_string()).collect();
+        if self.backend == "docker" && internet {
+            args.extend(dns.iter().flat_map(|ip| ["--dns", ip.as_str()]));
         }
         let quota = format!("size={}G", self.disk);
         if c.limits.disk_quota_gb > 0 {

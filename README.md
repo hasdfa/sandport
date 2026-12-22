@@ -132,7 +132,7 @@ The server also accepts the original flag-only syntax. Use `./sandport --help` f
 | Commands, background processes, terminals and file tools | Yes | Yes |
 | Long-running image entrypoint and private previews | Yes | No |
 | Kortix builds, session agent and drives | Yes, with limits below | No |
-| Network access | Internal bridge by default. `--internet` opts into egress | Offline |
+| Network access | Internal bridge by default. `--internet` permits routed access. Optional [host egress filter](https://hasdfa.github.io/sandport/networking/). | Offline |
 | Stop and start | Cold boot from disk. Explicit pause keeps RAM while Docker lives | Ends active commands, keeps the workspace |
 
 Choose one backend at startup and keep a separate data directory for it. API requests cannot switch backends or supply host mount paths.
@@ -184,7 +184,7 @@ Use a fresh project and isolated storage. **Changing the Platinum URL does not m
 
 1. Run Sandport on a dedicated Linux Docker host. Give it a stable absolute binary path and persistent private data directory. Docker must see those same paths. Preload an image only if you intend to use a fixed template.
 2. Give the service a private DNS name reachable from the Kortix API containers. Use HTTPS with a matching certificate trusted by those containers. Production Kortix rejects plaintext uploads, localhost and private IP literals for its presigned PUT. Keep the API private. A private DNS name with a trusted certificate works without a public tunnel.
-3. Enable `--builds` for Kortix to build session templates. Enable `--internet` only on a host where the sandbox network is allowed to reach the intended Kortix API, LLM gateway, repositories and package sources. Filter access to unrelated private services and cloud metadata at the host or network boundary.
+3. Enable `--builds` for Kortix to build session templates. Enable `--internet` where sandboxes need to reach the Kortix API, LLM gateway, repositories and package sources. Use the [Docker egress filter](https://hasdfa.github.io/sandport/networking/) or equivalent host rules to restrict private-network and metadata access. With the Sandport filter, use a routed private endpoint on another host if the Kortix API needs an allowlist entry.
 
 Example with TLS terminated by Sandport. Replace the sample address, name and certificate paths with the dedicated host's values.
 
@@ -242,6 +242,8 @@ Both of these options are off by default and require the local Engine API. See [
 - `--warm-pool 1` keeps a single-use default sandbox ready when capacity allows. It reserves a sandbox slot, 2 CPUs, 4 GiB of memory and a bridge.
 - `--docker-subnet` allocates a separate /29 bridge per new sandbox from a dedicated private range. Choose a range that avoids existing networks and routes.
 
+Use the [Docker networking guide](https://hasdfa.github.io/sandport/networking/) to apply the host firewall and check it at startup with `--require-egress-filter`.
+
 ### Live mounts
 
 On a dedicated Linux 5.12+ Docker host with mount privileges, `--live-mounts` enables attaching and detaching one folder under `/drives` while a sandbox runs. Sandport creates a shared staging mount per sandbox and passes it into Docker with downstream propagation. The parent stays read-only, so guest writes of `/drives/README.md` are unavailable in this mode. Docker must support `bind-recursive=writable` and share the host mount namespace. Use ordinary create-time mounts for other paths, including `/workspace`. See the [storage walkthrough](docs/volumes.md) for examples.
@@ -253,7 +255,7 @@ On a dedicated Linux 5.12+ Docker host with mount privileges, `--live-mounts` en
 - In v1.2.0 and later, new sandbox containers use no-new-privileges and a restricted capability set. The built-in `default` template keeps zero capabilities. Image templates can use up to eight capabilities for ordinary root operations. Docker retains its default seccomp and AppArmor profiles where supported. These restrictions reduce attack surface. [Sandbox container privileges](docs/operations.md#sandbox-container-privileges)
 - Images that use `sudo`, raw-socket `ping` or runtime `chroot` may need changes. `--allow-setuid` stops Sandport from setting no-new-privileges on new image templates while retaining the capability limits. A Docker daemon that sets it by default still applies it. Enabling it lets eligible executables gain privileges within those limits. [Image compatibility](docs/operations.md#image-compatibility)
 - Existing sandboxes keep their original profile through upgrades and restarts. To apply the new profile, export files from the writable layer and any anonymous volumes, then recreate each sandbox with the same named volumes. [Replacement procedure](docs/operations.md#replace-containers-without-losing-volume-data)
-- A Docker bridge can reach services on the host. `--internet` additionally allows routed destinations. The preview URLs share one origin and are intended for a trusted server-side proxy. Do not use that origin for browser login or privileged cookies.
+- An unfiltered Docker bridge can reach host services even with `--internet` off. The optional [host egress filter](https://hasdfa.github.io/sandport/networking/) blocks sandbox-initiated host connections and preserves host-initiated private previews. The preview URLs share one origin and are intended for a trusted server-side proxy. Do not use that origin for browser login or privileged cookies.
 - Run one process per data directory. Lifecycle operations serialize per sandbox. `--max-sandboxes` defaults to 64, subject to Docker bridge pools and host capacity. Keep the binary at its installed path. Sandport reopens its state on restart. Stopping Sandport leaves Docker workloads running and suspends the idle and TTL sweeps until restart.
 - Sandport listens for local Docker events and checks state on startup and every ten seconds. Check the metrics timestamp (`ts`) for sample freshness. It retries interrupted provisioning cleanup and deletions using label-checked resource IDs. SIGTERM and SIGINT allow up to 30 seconds for HTTP requests and 15 seconds for builds. Authenticated `GET /v1/diagnostics` returns the database, backend, state counts, reservations and limits. It omits environment values and keys.
 - For durable snapshots and wider API coverage, see the [upstream Platinum deployment requirements](https://github.com/kortix-ai/platinum#self-hosting). Platinum’s microVM backend and Sandport’s Kata backend both require KVM.

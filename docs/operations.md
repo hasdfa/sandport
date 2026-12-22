@@ -111,7 +111,7 @@ Health reports the selected backend. Kata checks that the configured image can b
 | 503 during creation | Check namespaces or the selected runtime, cached image, bind paths and bridge capacity. `--disk-quota-gb` requires Docker overlay2 on XFS with project quotas. Without it, disk requests are metadata. [Runtime startup and DNS errors](https://hasdfa.github.io/sandport/troubleshooting/#gvisor-or-kata-will-not-start) |
 | 502 preview or failed command | Use `sandport inspect "$SID"`, `sandport metrics "$SID"` and, for containers, `sandport logs "$SID" --tail 100`. Check the guest listens on its container interface. Missing counters appear as null. |
 
-Internal bridges can reach host services. Filter host access, private networks and cloud metadata before enabling `--internet`. Podman uses pasta for egress. Enable `--builds` only for trusted inputs. Builds use the builder's own network and isolation settings, including under gVisor. Monitor disk space independently. [Volume quotas](volumes.md) cover API writes and exclude guest writes, staging and history.
+Internal bridges can reach host services unless filtered. Podman uses pasta for egress. Enable `--builds` only for trusted inputs. Builds use the builder's own network and isolation settings, including under gVisor. Monitor disk space independently. [Volume quotas](volumes.md) cover API writes and exclude guest writes, staging and history.
 
 ## Tune local Docker
 
@@ -123,6 +123,10 @@ The Docker backend reuses connections to the local Engine Unix socket. It keeps 
 `GET /v1/diagnostics` includes the pool target and ready count. Reservations include spares. User inventories exclude them. A claimed sandbox is never reused. Sandport deletes unused spares on graceful shutdown and reconciles leftovers on the next startup.
 
 Docker events refresh sandbox state. While connected, reads can reuse an inspection for up to two seconds. Lifecycle changes and private previews check Docker directly. A separate maintenance pass reconciles state every ten seconds. The first running metrics request waits for a sample. While a sandbox has been queried within the past 15 seconds, a background collector refreshes it roughly every three seconds. Check `ts` for the sample time. Samples expire after ten seconds or a sandbox state change.
+
+### Filter sandbox egress
+
+For local Docker, Sandport's optional host firewall restricts sandbox-initiated connections to the host, peer sandboxes, private networks and cloud metadata while preserving private previews. Use the same dedicated `--docker-subnet` for the firewall and server. Add `--require-egress-filter` to verify the filter before serving. Guarded servers using `--internet` also require explicit `--sandbox-dns` entries. Keep the table installed while sandboxes exist. See the [Docker networking guide](https://hasdfa.github.io/sandport/networking/) for installation, allowlists, boot setup and troubleshooting.
 
 ## Back up and restore offline
 

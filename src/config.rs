@@ -1,4 +1,4 @@
-use crate::store::Store;
+use crate::{backend::network::DockerSubnet, store::Store};
 use clap::Parser;
 use std::{
     fs::{self, File},
@@ -72,7 +72,10 @@ pub struct Args {
     docker_context: Option<String>,
     /// Dedicated unused private IPv4 CIDR (/16 to /28) for per-sandbox Docker /29 bridges.
     #[arg(long)]
-    docker_subnet: Option<String>,
+    pub docker_subnet: Option<DockerSubnet>,
+    /// Check the Docker host filter at startup only. Removing the table exposes running sandboxes immediately.
+    #[arg(long, requires = "docker_subnet")]
+    pub require_egress_filter: bool,
     /// Keep this many unused default Docker sandboxes ready within admission limits.
     #[arg(long, default_value_t = 0)]
     warm_pool: u32,
@@ -88,7 +91,7 @@ pub struct Args {
     /// Enable outbound networking for containers. Rootless Podman requires pasta.
     #[arg(long)]
     internet: bool,
-    /// Upstream IPv4 resolver for online gVisor and Kata sandboxes. Repeat to set more than one.
+    /// Upstream IPv4 resolver for online Docker, gVisor and Kata sandboxes. Repeat to set more than one.
     #[arg(long, requires = "internet", value_name = "IP")]
     sandbox_dns: Vec<Ipv4Addr>,
     /// Omit no-new-privileges on new non-default template containers for images that require setuid.
@@ -159,9 +162,14 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
             return Err(invalid("Warm pool exceeds sandbox, CPU or memory limits"));
         }
     }
+    if args.require_egress_filter && args.internet && args.sandbox_dns.is_empty() {
+        return Err(invalid(
+            "--require-egress-filter with --internet requires --sandbox-dns",
+        ));
+    }
     if !args.sandbox_dns.is_empty() {
-        if !matches!(args.backend.as_str(), "gvisor" | "kata") {
-            return Err(invalid("--sandbox-dns requires --backend gvisor or kata"));
+        if !matches!(args.backend.as_str(), "docker" | "gvisor" | "kata") {
+            return Err(invalid("--sandbox-dns requires Docker, gVisor or Kata"));
         }
         if !args
             .sandbox_dns
@@ -236,7 +244,7 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
         &args.backend,
         args.docker_context.as_deref(),
         &dir,
-        args.docker_subnet.as_deref(),
+        args.docker_subnet,
     )
     .await?;
     if args.warm_pool > 0 && !crate::backend::http::enabled() {

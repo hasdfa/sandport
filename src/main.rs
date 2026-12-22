@@ -3,6 +3,7 @@ mod api;
 mod backend;
 mod backup;
 mod config;
+mod egress;
 mod guest;
 mod local;
 mod mounts;
@@ -144,6 +145,26 @@ fn main() -> io::Result<()> {
     if program == "/.sandport" && flag.as_deref() == Some(std::ffi::OsStr::new("--mount-status")) {
         return mounts::guest_status(&argv.next().unwrap_or_default().to_string_lossy());
     }
+    if program == "/.sandport" && flag.as_deref() == Some(std::ffi::OsStr::new("--egress-probe")) {
+        let host = argv
+            .next()
+            .and_then(|s| s.to_str()?.parse().ok())
+            .ok_or_else(|| io::Error::other("Missing egress probe listener address"))?;
+        let target = argv
+            .next()
+            .and_then(|s| s.to_str()?.parse().ok())
+            .ok_or_else(|| io::Error::other("Missing egress probe forwarding target"))?;
+        let result = egress::guest_probe(host, target);
+        if result.as_ref().is_err_and(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable
+            )
+        }) {
+            std::process::exit(egress::PROBE_NO_ROUTE);
+        }
+        return result;
+    }
     if let Some(flag) = flag
         && argv.next().is_none()
     {
@@ -193,6 +214,7 @@ fn main() -> io::Result<()> {
     }
     if let Some(action) = args.action.take() {
         match action {
+            admin::Action::Firewall(firewall) => return firewall.run(),
             admin::Action::Backup { archive, data } => {
                 args.data = data;
                 args.backup = Some(archive);
@@ -230,11 +252,14 @@ fn main() -> io::Result<()> {
 async fn serve(args: Args, key: String, database: String) -> io::Result<()> {
     let (config, _lock) = config::init(&args, key, &database).await?;
     drop(database);
+    if args.require_egress_filter {
+        backend::network::probe(&config, args.docker_subnet.unwrap()).await?;
+    }
     let templates = Templates::new(&config)
         .await
         .map_err(|e| io::Error::other(e.message))?;
     let volumes = Volumes::new(&config).map_err(|e| io::Error::other(e.message))?;
-    let boxes = sandbox::load(&config, &volumes)
+    let boxes = sandbox::load(&config, &volumes, args.require_egress_filter)
         .await
         .map_err(|e| io::Error::other(e.message))?;
     let app = Arc::new(App {
