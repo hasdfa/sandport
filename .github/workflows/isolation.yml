@@ -39,7 +39,8 @@ jobs:
           else
             echo '{}' > daemon.json
           fi
-          jq '.runtimes.runsc.path = "/usr/local/bin/runsc"' daemon.json | sudo tee "$config" > /dev/null
+          sudo mkdir /tmp/runsc-debug
+          jq '.runtimes.runsc = {path:"/usr/local/bin/runsc",runtimeArgs:["--debug","--debug-log=/tmp/runsc-debug/"]}' daemon.json | sudo tee "$config" > /dev/null
           sudo systemctl restart docker
       - name: Install Kata and enable KVM
         if: matrix.backend == 'kata'
@@ -59,6 +60,9 @@ jobs:
         run: |
           docker version
           docker pull python:3.13-alpine
+          if [[ "${{ matrix.backend }}" == gvisor ]]; then
+            docker run --rm --runtime=runsc --network=none --entrypoint uname python:3.13-alpine -r
+          fi
           sudo apt-get update -q
           sudo apt-get install -y musl-tools
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
@@ -68,4 +72,10 @@ jobs:
         run: cargo test --locked --release --target "$TARGET" --test api -- --ignored "isolation::optional_runtime_$BACKEND" --exact --nocapture
       - name: Docker and runtime diagnostics
         if: failure()
-        run: sudo journalctl -u docker -u containerd -t kata -n 150 --no-pager
+        run: |
+          sudo journalctl -u docker -u containerd -n 55 --no-pager
+          if [[ "${{ matrix.backend }}" == kata ]]; then
+            sudo journalctl -t kata -p warning -n 20 --no-pager
+          else
+            sudo find /tmp/runsc-debug -type f -exec tail -n 10 {} + | tail -n 50
+          fi

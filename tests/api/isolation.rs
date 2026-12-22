@@ -3,8 +3,10 @@ use axum::http::Request;
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
+    fs,
     net::{TcpStream, ToSocketAddrs},
     panic::AssertUnwindSafe,
+    path::Path,
     process::{Command, Output},
     time::Duration,
 };
@@ -89,6 +91,64 @@ async fn http_preview(s: &Server, path: &str) {
     .expect("private preview did not reach the guest");
 }
 
+async fn verify_limits(s: &Server, path: &str, backend: &str, container_id: &str) {
+    if backend == "kata" {
+        successful(s, path, json!(["python", "-c", r#"
+from pathlib import Path
+root = Path("/sys/fs/cgroup")
+group = next(line[4:] for line in Path("/proc/self/cgroup").read_text().splitlines() if line.startswith("0::/"))
+cpu, memory = [], []
+for directory in [root / group, *(root / group).parents]:
+    if directory != root and root not in directory.parents:
+        break
+    if (directory / "cpu.max").is_file():
+        cpu.append((directory / "cpu.max").read_text().split())
+    if (directory / "memory.max").is_file():
+        memory.append((directory / "memory.max").read_text().strip())
+assert any(quota == period for quota, period in cpu), (group, cpu)
+assert "268435456" in memory, (group, memory)
+"#])).await;
+        return;
+    }
+    let processes = text(
+        Command::new("ps")
+            .args(["-ww", "-eo", "pid=,args="])
+            .output()
+            .unwrap(),
+    );
+    let pid = processes
+        .lines()
+        .find_map(|line| {
+            let (pid, args) = line.trim().split_once(char::is_whitespace)?;
+            (args.trim_start().starts_with("runsc-sandbox ") && args.ends_with(container_id))
+                .then_some(pid)
+        })
+        .unwrap_or_else(|| panic!("runsc sentry missing for {container_id}"));
+    let cgroups = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    let group = cgroups
+        .lines()
+        .find_map(|line| line.strip_prefix("0::/"))
+        .unwrap();
+    let root = Path::new("/sys/fs/cgroup");
+    let dir = root.join(group);
+    let mut cpu = false;
+    let mut memory = false;
+    for dir in dir.ancestors().take_while(|dir| dir.starts_with(root)) {
+        if let Ok(limit) = fs::read_to_string(dir.join("cpu.max"))
+            && let Some((quota, period)) = limit.trim().split_once(' ')
+        {
+            cpu |= quota == period;
+        }
+        if let Ok(limit) = fs::read_to_string(dir.join("memory.max")) {
+            memory |= limit.trim() == "268435456";
+        }
+    }
+    assert!(
+        cpu && memory,
+        "runsc cgroup {group}: CPU quota present={cpu}, memory limit present={memory}"
+    );
+}
+
 async fn verify(backend: &str, runtime: &str) {
     let host = "api.github.com";
     let endpoint = (host, 443)
@@ -99,9 +159,17 @@ async fn verify(backend: &str, runtime: &str) {
         })
         .expect("runner must reach the outbound probe by IP");
     let ip = endpoint.ip();
-    let connect = format!("import socket; socket.create_connection(('{ip}', 443), 3).close()");
-    let resolve =
-        format!("import socket; assert socket.getaddrinfo('{host}', 443, socket.AF_INET)");
+    let connect = format!("socket.create_connection(('{ip}', 443), 3).close()");
+    let resolve = format!("assert socket.getaddrinfo('{host}', 443, socket.AF_INET)");
+    let network_probe = |script: &str| {
+        json!([
+            "python",
+            "-c",
+            format!(
+                "import socket\ntry:\n    {script}\nexcept OSError as error:\n    print('network unavailable:', error)\nelse:\n    print('network available')"
+            )
+        ])
+    };
     let dir = TempDir::new().unwrap();
     let server = Server::start_with(&dir, backend, |c| {
         c.args(["--image", "python:3.13-alpine"]);
@@ -143,20 +211,7 @@ async fn verify(backend: &str, runtime: &str) {
         let kernel = successful(&server, &path, json!(["uname", "-r"])).await;
         let host_kernel = rustix::system::uname();
         assert_ne!(kernel, host_kernel.release().to_str().unwrap());
-        if backend == "gvisor" {
-            let processes = text(
-                Command::new("ps")
-                    .args(["-ww", "-eo", "args="])
-                    .output()
-                    .unwrap(),
-            );
-            assert!(
-                processes
-                    .lines()
-                    .any(|args| args.starts_with("runsc-sandbox ") && args.ends_with(container_id)),
-                "runsc sentry missing for {container_id}"
-            );
-        }
+        verify_limits(&server, &path, backend, container_id).await;
         println!(
             "{backend}: guest kernel {kernel}; host kernel {}",
             host_kernel.release().to_string_lossy()
@@ -206,14 +261,14 @@ async fn verify(backend: &str, runtime: &str) {
         assert_eq!(sub.body().as_ref(), b"subfolder");
         http_preview(&server, &path).await;
         for script in [&connect, &resolve] {
-            let result = exec(
-                &server,
-                &path,
-                json!(["timeout", "5", "python", "-c", script]),
-            )
-            .await;
+            let result = exec(&server, &path, network_probe(script)).await;
             assert!(
-                matches!(result["exit_code"].as_i64(), Some(1 | 124 | 143)),
+                result["timed_out"] == true
+                    || (result["exit_code"] == 0
+                        && result["stdout"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("network unavailable:")),
                 "offline sandbox reached the Internet or the test failed to run: {result}"
             );
         }
@@ -252,13 +307,9 @@ async fn verify(backend: &str, runtime: &str) {
             name
         );
         for (name, script) in [("outbound TCP", &connect), ("DNS", &resolve)] {
-            let result = exec(
-                &online,
-                &path,
-                json!(["timeout", "5", "python", "-c", script]),
-            )
-            .await;
+            let result = exec(&online, &path, network_probe(script)).await;
             assert_eq!(result["exit_code"], 0, "{name}: {result}");
+            assert_eq!(result["stdout"], "network available\n", "{name}: {result}");
         }
     })
     .await;
