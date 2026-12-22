@@ -371,9 +371,14 @@ impl Sandbox {
         }
         let resolver;
         if internet && container_runtime(&self.backend).is_some() {
-            let path =
+            let contents =
                 host_resolv_conf().map_err(|e| err(503, "resolver_unavailable", &e.to_string()))?;
-            resolver = format!("type=bind,src={path},target=/etc/resolv.conf,readonly");
+            let path = self.path(c).join("resolv.conf");
+            tokio::fs::write(&path, contents).await?;
+            resolver = format!(
+                "type=bind,src={},target=/etc/resolv.conf,readonly",
+                path.display()
+            );
             args.extend(["--mount", &resolver]);
         }
         let quota = format!("size={}G", self.disk);

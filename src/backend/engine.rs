@@ -106,19 +106,30 @@ pub async fn configure(
     }
 }
 
-pub fn host_resolv_conf() -> io::Result<&'static str> {
+pub fn host_resolv_conf() -> io::Result<String> {
     // The isolated runtimes cannot reach Docker's embedded loopback resolver.
-    ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"]
-        .into_iter()
-        .find(|path| fs::read_to_string(path).is_ok_and(|text| {
-            text.lines().any(|line| {
-                let mut fields = line.split_whitespace();
-                fields.next() == Some("nameserver")
-                    && fields.next().and_then(|s| s.parse::<Ipv4Addr>().ok())
-                        .is_some_and(|ip| !ip.is_loopback() && !ip.is_unspecified())
-            })
-        }))
-        .ok_or_else(|| io::Error::other("gVisor and Kata with --internet require a reachable non-loopback IPv4 resolver in /etc/resolv.conf or /run/systemd/resolve/resolv.conf"))
+    for path in ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"] {
+        let Ok(text) = fs::read_to_string(path) else {
+            continue;
+        };
+        let mut resolvers = String::new();
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            if fields.next() == Some("nameserver")
+                && let Some(ip) = fields.next().and_then(|s| s.parse::<Ipv4Addr>().ok())
+                && !ip.is_loopback()
+                && !ip.is_unspecified()
+            {
+                resolvers.push_str(&format!("nameserver {ip}\n"));
+            }
+        }
+        if !resolvers.is_empty() {
+            return Ok(resolvers);
+        }
+    }
+    Err(io::Error::other(
+        "gVisor and Kata with --internet require a reachable non-loopback IPv4 resolver in /etc/resolv.conf or /run/systemd/resolve/resolv.conf",
+    ))
 }
 
 pub async fn check_kata(image: &str, executable: &Path) -> io::Result<()> {
