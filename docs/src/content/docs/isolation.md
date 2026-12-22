@@ -21,14 +21,14 @@ CI runs both on x86-64 with Docker Engine 28. ARM64 is unverified, and no indepe
 | Podman | The same mechanisms, run by an unprivileged host user | Rootless Podman | Trusted code without a root daemon |
 | Local | Linux namespaces on the host kernel, with no resource limits | Linux 5.11+ | Offline development |
 
-Remote Docker has the isolation of the Docker daemon it connects to. The network filter does not cover it.
+Remote Docker has the isolation of the Docker daemon it connects to. The network filter covers only Docker, gVisor and Kata on a local rootful Docker Engine. It does not cover Podman, local mode, rootless Docker or remote Docker.
 
 ### Kata
 
 **Pros**
 - A Linux kernel exploit inside the sandbox compromises the guest kernel. Reaching the host also takes an escape from the virtual machine.
 - Workloads run on a real Linux kernel, so system call compatibility is close to an ordinary VM.
-- The VM's memory and CPU limits contain runaway process trees.
+- The VM's memory and CPU limits contain a runaway process tree. Sandport's 512-process limit does not apply inside the VM.
 
 **Cons**
 - The host needs hardware virtualization. Many VPS plans do not offer it.
@@ -41,12 +41,13 @@ Remote Docker has the isolation of the Docker daemon it connects to. The network
 **Pros**
 - It works without KVM, including on most VPS hosts.
 - Most system calls are handled by gVisor's own kernel, which leaves far less of the host kernel exposed than Docker does.
-- Private previews, volumes and optional disk quotas work as they do with Docker.
+- Private previews and named volumes work as they do with Docker.
 
 **Cons**
 - gVisor still runs on the host kernel and uses a limited set of its system calls. It is a smaller target than Docker, but a different boundary from a VM.
 - Some programs need system calls or kernel features that gVisor lacks. Check its [compatibility guide](https://gvisor.dev/docs/user_guide/compatibility/).
 - Programs that make many system calls or do heavy file I/O can run slower.
+- Live mounts and warm pools are unavailable. `--disk-quota-gb` is accepted, but CI does not test that it is enforced under gVisor.
 - `--builds` runs Dockerfiles in Docker's builder, outside gVisor. Leave it off for untrusted users.
 
 ### Docker
@@ -63,14 +64,17 @@ Remote Docker has the isolation of the Docker daemon it connects to. The network
 
 1. **Use a dedicated machine.** Do not keep other services, credentials or data on it. Keep the kernel, Docker, and Kata or gVisor up to date. The network filter needs Docker Engine 26 or newer.
 2. **Install and check the runtime.** Follow the steps for [Kata](/sandport/backends/#install-and-verify-kata) or [gVisor](/sandport/backends/#install-and-verify-runsc).
-3. **Install the egress filter** for a dedicated address range, and [make it survive reboots and firewall reloads](/sandport/networking/#keep-the-filter-through-firewall-reloads-and-reboots).
+3. **Install the egress filter** for a dedicated address range. Pick a range that overlaps no existing network or route. It must not contain the address you administer the host from, because the filter blocks that range from reaching the host and could cut off SSH. The first command only checks the rules.
 
    ```bash
    subnet=10.247.96.0/24
+   sandport firewall --docker-subnet "$subnet" | sudo nft -c -f - &&
    sudo sandport firewall --docker-subnet "$subnet" --apply
    ```
 
-4. **Start Sandport with the startup check.** Change `kata` to `gvisor` if the host has no KVM. Set limits that fit the machine.
+   Then [make the filter survive reboots and firewall reloads](/sandport/networking/#keep-the-filter-through-firewall-reloads-and-reboots).
+
+4. **Start Sandport with the startup check.** First set `SANDPORT_KEY` to a random secret of at least 24 characters, load the sandbox image, and create the data directory with mode `0700`, owned by the service user. For gVisor, change `kata` to `gvisor` in both the flag and the data path. Set limits that fit the machine.
 
    ```bash
    sandport serve --backend kata --data /var/lib/sandport-kata \
@@ -88,23 +92,25 @@ Sandport refuses to start if the runtime or the filter fails its check. It never
 
 - **Tenant access.** Sandport has one service key, and it controls every sandbox and volume. Keep the API on a private network behind your own service. Authenticate users there, check which sandbox and volume each one may use, and never send the key to a client or a sandbox.
 - **Image builds.** Build user-supplied Dockerfiles on a separate, disposable machine and load the finished images. Isolated builds are not part of Sandport.
-- **Disk space.** Kata has no limit on a sandbox's writable layer, and gVisor enforces one only with `--disk-quota-gb` on XFS. `--volume-quota` covers API writes, not files written inside a sandbox. Use file system quotas and monitor free space, or one tenant can fill the disk for everyone.
-- **Internet abuse.** With `--internet`, a sandbox can reach any public address. Sandport has no hostname rules, bandwidth limits or per-sandbox network policy. Apply those upstream.
+- **Disk space.** Kata has no limit on a sandbox's writable layer. gVisor accepts `--disk-quota-gb` on overlay2 with XFS project quotas, but test on your host that it is enforced. `--volume-quota` covers API writes, not files written inside a sandbox. Use file system quotas and monitor free space, or one tenant can fill the disk for everyone.
+- **Internet abuse.** With `--internet`, a sandbox can reach any public address. A create request can only turn Internet access off for its sandbox. There are no hostname rules, bandwidth limits or per-sandbox allowlists, and `firewall --allow` exceptions apply to every sandbox. Apply finer controls upstream.
 - **Secrets.** Code in a sandbox can read its environment and files. Pass short-lived credentials limited to that tenant.
 - **Shared volumes.** A volume mounted into two sandboxes is a channel between them. Do not share a writable volume or package cache between tenants. Put common tools in the image and shared files on a read-only mount.
-- **Previews.** Preview URLs share one origin. Serve them from a domain that has no login cookies.
+- **Previews.** Sandport serves every preview from the API's own address at `/preview/{id}/{port}` and passes browser cookies through to the sandbox. Opened directly, previews of different tenants share cookies and browser storage. Put a proxy in front that exposes only `/preview/` and gives each tenant a separate hostname, on a domain with no login cookies. Preview tokens need no service key and last 24 hours by default, so treat them as credentials.
 - **Hardware side channels.** Sandboxes share physical CPUs. Use separate hosts for tenants that need stronger separation than that.
 
 ## What CI checks
 
-The [Isolation](https://github.com/hasdfa/sandport/actions/workflows/isolation.yml) and [Network](https://github.com/hasdfa/sandport/actions/workflows/network.yml) workflows install real Kata and gVisor on x86-64 and test them through the Sandport API.
+CI installs real Kata and gVisor on x86-64 and tests them through the Sandport API, in the [Isolation](https://github.com/hasdfa/sandport/actions/workflows/isolation.yml) and [Network](https://github.com/hasdfa/sandport/actions/workflows/network.yml) workflows. The Docker privilege check runs in the [CI](https://github.com/hasdfa/sandport/actions/workflows/ci.yml) workflow.
 
 | Check | Kata | gVisor | Docker |
 | --- | --- | --- | --- |
 | Sandbox reports a different kernel from the host | Yes | Yes | Shares the host kernel |
 | Reduced privileges confirmed inside the sandbox | Yes | Yes | Yes |
-| Host, peer sandbox, private network and metadata reachable without the filter, blocked with it | Yes | Yes | Yes |
+| With `--internet`, the host, a peer sandbox, a private network and a simulated metadata service are reachable without the filter and blocked with it | Yes | Yes | Yes |
 | Public Internet, DNS and private previews still work with the filter | Yes | Yes | Yes |
-| Startup refused when the filter is missing or covers a different range | Yes | Yes | Yes |
+| Startup refused when the filter is missing or covers a narrower range | Yes | Yes | Yes |
+
+For the peer sandbox check, CI first removes Docker's own separation between bridges so that the result depends on the filter.
 
 These tests confirm the setup. They do not attempt kernel, gVisor or virtual machine escapes. CI does not cover ARM64, a full host reboot, performance or the VM overhead.
