@@ -124,7 +124,7 @@ probe() {
 }
 probe_ipv6() {
   local status=0
-  docker exec sandport-ci-ipv6 curl -qfsS --noproxy '*' --interface fd96:247::2 \
+  docker exec sandport-ci-ipv6 curl -qfsS --noproxy '*' --interface 'host!fd96:247::2' \
     --connect-timeout 5 --max-time 6 --output /dev/null \
     'http://[fd96:247::1]:18081/' || status=$?
   case "$1:$status" in
@@ -466,10 +466,8 @@ echo '=== Host IPv6 listener ==='
 # Supply dual-stack networking before runtime boot. Sandport's own bridges disable IPv6.
 docker network create --ipv6 --subnet 10.247.96.248/29 --subnet fd96:247::/64 \
   --opt com.docker.network.bridge.name=sp-eg-0af760f8 sandport-ci-ipv6
-ipv6_caps=()
-if [[ "$backend" == kata ]]; then ipv6_caps=(--cap-add NET_ADMIN); fi
 docker create --init --name sandport-ci-ipv6 --runtime "$runtime" --network sandport-ci-ipv6 \
-  --ip6 fd96:247::2 "${ipv6_caps[@]}" "$image" sleep 3600
+  --ip6 fd96:247::2 "$image" sleep 3600
 docker start sandport-ci-ipv6
 if [[ "$backend" == kata ]]; then
   # Kata discovers Docker's interface after VM creation. Wait for a usable source address.
