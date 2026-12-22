@@ -7,7 +7,9 @@ use crate::{Config, Result, Sandbox, err};
 pub use engine::{check_kata, configure, engine, engine_command, host_resolv_conf};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::Permissions,
     net::IpAddr,
+    os::unix::fs::PermissionsExt,
     process::{Output, Stdio},
     time::Duration,
 };
@@ -375,6 +377,7 @@ impl Sandbox {
                 host_resolv_conf().map_err(|e| err(503, "resolver_unavailable", &e.to_string()))?;
             let path = self.path(c).join("resolv.conf");
             tokio::fs::write(&path, contents).await?;
+            tokio::fs::set_permissions(&path, Permissions::from_mode(0o644)).await?;
             resolver = format!(
                 "type=bind,src={},target=/etc/resolv.conf,readonly",
                 path.display()
