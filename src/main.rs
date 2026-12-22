@@ -1,10 +1,13 @@
 mod api;
 mod backend;
+mod backup;
 mod config;
 mod guest;
 mod local;
+mod mounts;
 mod preview;
 mod sandbox;
+mod store;
 mod templates;
 mod volumes;
 
@@ -25,12 +28,19 @@ use serde_json::json;
 use std::{collections::HashMap, io, path::Path, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use templates::Templates;
-use tokio::sync::Mutex;
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::Mutex,
+};
+use tokio_util::task::TaskTracker;
 use volumes::Volumes;
 
 struct App {
     config: Config,
     boxes: Mutex<HashMap<String, Sandbox>>,
+    // Reserve unique names and volume claims before doing slow backend work.
+    admission: Mutex<()>,
+    lifecycle: TaskTracker,
     templates: Templates,
     volumes: Volumes,
 }
@@ -117,14 +127,20 @@ async fn read_json<T: DeserializeOwned>(req: Request, optional: bool) -> Result<
 fn save_json(path: &Path, data: &impl Serialize) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
     serde_json::to_writer(&mut file, data)?;
+    file.as_file().sync_all()?;
     file.persist(path).map_err(|e| e.error)?;
+    std::fs::File::open(path.parent().unwrap())?.sync_all()?;
     Ok(())
 }
 
 fn main() -> io::Result<()> {
     let mut argv = std::env::args_os();
     let program = argv.next().unwrap_or_default();
-    if let Some(flag) = argv.next()
+    let flag = argv.next();
+    if program == "/.sandport" && flag.as_deref() == Some(std::ffi::OsStr::new("--mount-status")) {
+        return mounts::guest_status(&argv.next().unwrap_or_default().to_string_lossy());
+    }
+    if let Some(flag) = flag
         && argv.next().is_none()
     {
         if program == "/.sandport" {
@@ -150,46 +166,102 @@ fn main() -> io::Result<()> {
         }
     }));
     let key = std::env::var("SANDPORT_KEY").unwrap_or_default();
+    let database = match std::env::var("SANDPORT_DATABASE_URL") {
+        Ok(url) => url,
+        Err(std::env::VarError::NotPresent) => "sqlite".to_owned(),
+        Err(_) => return Err(io::Error::other("Invalid SANDPORT_DATABASE_URL")),
+    };
     // SAFETY: no runtime or other threads exist yet. Docker children must never inherit the service key.
-    unsafe { std::env::remove_var("SANDPORT_KEY") };
-    let (config, _lock) = config::init(&args, key)?;
+    unsafe {
+        std::env::remove_var("SANDPORT_KEY");
+        std::env::remove_var("SANDPORT_DATABASE_URL");
+    }
+    if let Some(archive) = &args.verify_backup {
+        return backup::verify(archive);
+    }
+    if let Some(archive) = &args.backup {
+        let (dir, _lock) = config::lock_directory(&args)?;
+        let db = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(store::snapshot(&dir, &database))?;
+        return backup::create_from(&dir, archive, db.as_ref().map_or(&dir, |t| t.path()));
+    }
+    if let Some(archive) = &args.restore {
+        let (dir, _lock) = config::lock_directory(&args)?;
+        return backup::restore(&dir, archive);
+    }
+
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(async {
-            let templates = Templates::new(&config)
+        .block_on(serve(args, key, database))
+}
+
+async fn serve(args: Args, key: String, database: String) -> io::Result<()> {
+    let (config, _lock) = config::init(&args, key, &database).await?;
+    drop(database);
+    let templates = Templates::new(&config)
+        .await
+        .map_err(|e| io::Error::other(e.message))?;
+    let volumes = Volumes::new(&config).map_err(|e| io::Error::other(e.message))?;
+    let boxes = sandbox::load(&config, &volumes)
+        .await
+        .map_err(|e| io::Error::other(e.message))?;
+    let app = Arc::new(App {
+        config,
+        templates,
+        volumes,
+        boxes: Mutex::new(boxes),
+        admission: Mutex::new(()),
+        lifecycle: TaskTracker::new(),
+    });
+    let reap = app.clone();
+    let sweep = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            reap.sweep().await;
+        }
+    });
+    let router = Router::new().fallback(api::route).with_state(app.clone());
+    let handle = axum_server::Handle::new();
+    let drain = handle.clone();
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    tokio::spawn(async move {
+        tokio::select! { _ = term.recv() => (), _ = interrupt.recv() => () }
+        eprintln!("{}", json!({"event":"shutdown_requested"}));
+        drain.graceful_shutdown(Some(Duration::from_secs(30)));
+    });
+    eprintln!(
+        "{}",
+        json!({"event":"starting","database":app.config.store.engine(),"backend":app.config.backend,"listen":args.listen,"version":env!("CARGO_PKG_VERSION")})
+    );
+    let serving = async {
+        if let (Some(cert), Some(key)) = (args.tls_cert, args.tls_key) {
+            let tls = RustlsConfig::from_pem_file(cert, key).await?;
+            bind_rustls(args.listen, tls)
+                .handle(handle)
+                .serve(router.into_make_service())
                 .await
-                .map_err(|e| io::Error::other(e.message))?;
-            let volumes = Volumes::new(&config).map_err(|e| io::Error::other(e.message))?;
-            let boxes = sandbox::load(&config)
+        } else {
+            axum_server::bind(args.listen)
+                .handle(handle)
+                .serve(router.into_make_service())
                 .await
-                .map_err(|e| io::Error::other(e.message))?;
-            let app = Arc::new(App {
-                config,
-                templates,
-                volumes,
-                boxes: Mutex::new(boxes),
-            });
-            let reap = app.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(10)).await;
-                    reap.sweep().await;
-                }
-            });
-            let router = Router::new().fallback(api::route).with_state(app.clone());
-            println!(
-                "Sandport ({}, Rust) listening at {}",
-                app.config.backend, args.listen
-            );
-            if let (Some(cert), Some(key)) = (args.tls_cert, args.tls_key) {
-                let tls = RustlsConfig::from_pem_file(cert, key).await?;
-                bind_rustls(args.listen, tls)
-                    .serve(router.into_make_service())
-                    .await
-            } else {
-                let listener = tokio::net::TcpListener::bind(args.listen).await?;
-                axum::serve(listener, router).await
-            }
-        })
+        }
+    };
+    let result = tokio::select! {
+        result=serving=>result,
+        _=app.config.store.disconnected()=>return Err(io::Error::other("Lost PostgreSQL session lock. Stopping Sandport")),
+    };
+    sweep.abort();
+    let _ = sweep.await;
+    app.lifecycle.close();
+    let wait = tokio::time::timeout(Duration::from_secs(15), app.lifecycle.wait());
+    let (drained, ()) = tokio::join!(wait, app.templates.drain());
+    if drained.is_err() {
+        eprintln!("{}", json!({"event":"lifecycle_drain_timeout"}));
+    }
+    result
 }

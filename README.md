@@ -1,30 +1,38 @@
 # Sandport
 
-[Download v0.3.0](https://github.com/hasdfa/sandport/releases/tag/v0.3.0) · [Documentation](https://hasdfa.github.io/sandport/) · [Examples](https://hasdfa.github.io/sandport/#examples) · [Kortix setup](https://hasdfa.github.io/sandport/#kortix)
+[Download v0.6.0](https://github.com/hasdfa/sandport/releases/tag/v0.6.0) · [Documentation](https://hasdfa.github.io/sandport/) · [Examples](https://hasdfa.github.io/sandport/#examples) · [Kortix setup](https://hasdfa.github.io/sandport/#kortix)
 
-Sandport runs Linux sandboxes for self-hosted Kortix. A single Rust executable serves a [subset of the Platinum API](https://hasdfa.github.io/sandport/compatibility.csv), runs commands, manages files and proxies private previews. State lives on local disk. You can run it without a separate database, object store or language runtime.
+Sandport runs Linux sandboxes for self-hosted Kortix. A single Rust executable serves a [subset of the Platinum API](https://hasdfa.github.io/sandport/compatibility.csv), runs commands, manages files and proxies private previews. Sandbox records use embedded SQLite by default, with PostgreSQL available by configuration. Workspaces, volumes and template files stay on the host.
 
 **Use Docker for Kortix.** Choose local mode for trusted, offline development. Sandport is experimental. Keep the API private and use a dedicated host for trusted projects. Both backends share the host kernel.
 
+The [v0.6.0 release](#quick-start) includes all three milestones in one executable.
+
+| Milestone | What to try |
+| --- | --- |
+| v0.4.0 | [Run the isolated Kortix agent check](tests/kortix/README.md) with a signed HTTPS upload, streaming, a tool call and optional local inference. |
+| v0.5.0 | [Create a private workspace and shared drives](docs/volumes.md), reject stale writes, upload blocks, read history and restore a revision. |
+| v0.6.0 | [Select a database](#choose-a-database), configure admission limits and [verify an offline backup](#back-up-and-restore). |
+
 ## Quick start
 
-The [first release](https://github.com/hasdfa/sandport/releases/tag/v0.3.0) targets Linux x86-64. For the Docker walkthrough, install Docker Engine and its CLI, Bash, curl 7.82+, jq, OpenSSL, tar, gzip and sha256sum. Run these steps from the same Bash session.
+Use Linux on [x86-64](https://github.com/hasdfa/sandport/releases/download/v0.6.0/sandport-v0.6.0-x86_64-unknown-linux-musl.tar.gz) or [ARM64](https://github.com/hasdfa/sandport/releases/download/v0.6.0/sandport-v0.6.0-aarch64-unknown-linux-musl.tar.gz). For the Docker walkthrough, install Docker Engine and its CLI, Bash, curl 7.82+, jq, OpenSSL, tar, gzip and GNU sha256sum. Run these steps from the same Bash session.
 
 ### 1. Download and verify
 
 ```bash
-release=https://github.com/hasdfa/sandport/releases/download/v0.3.0
-archive=sandport-v0.3.0-x86_64-unknown-linux-musl.tar.gz
-mkdir -m 700 sandport-v0.3.0 &&
-cd sandport-v0.3.0 &&
+release=https://github.com/hasdfa/sandport/releases/download/v0.6.0
+archive="sandport-v0.6.0-$(uname -m)-unknown-linux-musl.tar.gz"
+mkdir -m 700 sandport-v0.6.0 &&
+cd sandport-v0.6.0 &&
 curl -fLO "$release/$archive" &&
 curl -fLO "$release/SHA256SUMS" &&
-sha256sum -c SHA256SUMS &&
+sha256sum --check --ignore-missing SHA256SUMS &&
 tar -xzf "$archive" &&
 ./sandport --version
 ```
 
-Continue after the checksum passes and the executable prints `sandport 0.3.0`. The archive includes the executable, a verification script, this guide, the license and third-party notices.
+Continue after the checksum passes and the executable prints `sandport 0.6.0`. The archive includes the executable, a verification script, this guide, the license and third-party notices.
 
 ### 2. Start the server
 
@@ -66,9 +74,39 @@ Choose the backend at startup. Requests cannot change the backend or supply a ho
 
 The same executable runs on the host and in the sandbox. Docker mounts it read-only at `/.sandport`. Keep it at a stable path visible to the local daemon. Local mode starts a new process in namespaces for every command or file operation. Run `./sandport --help` to see all options.
 
-**Coming from a prototype?** Start with a new private data directory for each backend. Sandport has no automatic migration for earlier state formats. Keep the old data and executable until you have verified the new installation.
+**Upgrading from Rust v0.3.0?** Stop all writers and back up the data first. Keep the same backend and absolute paths for the data directory and executable so existing Docker bindings still work. Sandport imports valid sandbox JSON records into SQLite once, leaves the old files in place and logs invalid entries. A backend mismatch stops startup. Keep an untouched copy for rollback. Use a fresh directory for earlier prototypes.
 
 For the Platinum SDK, set `PT_API_URL` to the Sandport origin without `/v1` and `PT_TOKEN` to the same service key. `GET /healthz` reports the selected backend. Authenticated `GET /v1/templates` lists the available templates. The default Docker template uses the preloaded `--image` with an idle process. To use the image's own entrypoint instead, set `--template` to a different name, for example `--template kortix-computer --image my-kortix:tested`. The default Alpine image cannot run a Kortix session.
+
+## Choose a database
+
+Leave `SANDPORT_DATABASE_URL` unset or set it to `sqlite` for the embedded database. To opt in to PostgreSQL, supply a secret URL from your service environment. The example uses a variable populated by a secret manager.
+
+```bash
+export SANDPORT_DATABASE_URL="${SANDPORT_POSTGRES_URL:?Set a dedicated PostgreSQL URL}"
+./sandport --backend docker --data ./sandport-data-docker
+```
+
+- Use a new empty database and a role with permission to create tables in `public`. Use a URL such as `postgresql://sandport@db.example.org/sandport?sslmode=require`. Keep passwords out of command arguments and logs. Sandport reads only `SANDPORT_DATABASE_URL` for this selection. Give the service a direct session. Transaction pooling breaks the exclusive session lock.
+- The client requires TLS and verifies the hostname with Mozilla roots, including when `sslmode=prefer` is specified. Reserve `sslmode=disable` for a trusted isolated socket. A lost session stops the service. Fix the connection before restarting.
+- On first use, Sandport imports SQLite rows into PostgreSQL in a transaction. The data directory and database are paired by a random identifier. Once paired, starting with a different database, the wrong backend or a missing URL fails. The SQLite copy from migration becomes stale. Restore a fresh backup to return to SQLite.
+- PostgreSQL stores sandbox metadata and lifecycle intent. Both modes need a private persistent `--data` directory on the same host as Docker. Run one server per directory and database. Template records, volume history, workspace data and images remain local.
+
+### Back up and restore
+
+First stop the sandboxes and any other writers, then stop Sandport. Stopping Sandport alone leaves Docker containers running. Keep the PostgreSQL URL in the environment for backup if selected.
+
+```bash
+./sandport --data ./sandport-data-docker --backup ./snapshot.tar &&
+./sandport --verify-backup ./snapshot.tar &&
+./sandport --data ./restored --restore ./snapshot.tar
+```
+
+Each new archive is reread and verified before publication. It includes a portable SQLite database, workspaces under the data directory, volume contents and history, and template records. It excludes live mount points, Docker images and container writable layers. Keep durable user data on volumes. Only regular files and directories are supported. Symbolic links and special files stop backup. Hard links expand into independent copies. Allow space for both the archive and restored data.
+
+Protect the unencrypted tar like the service data. It may contain environment values and user files. SHA-256 detects corruption. Restore only trusted archives. Restore checks SQLite integrity in a private staging directory and requires an empty destination with a writable parent. Preserve numeric ownership by restoring as root with the correct service directory ownership, or review ownership after a non-root restore.
+
+For SQLite, unset `SANDPORT_DATABASE_URL` before starting the restored service. For PostgreSQL, point it at a fresh empty database. Preserve the service key, original absolute paths and backend for existing Docker bindings. Never run two copies against the same Docker resources. After host loss reload images and provision replacements on the restored volumes. Restore cannot recreate a container's writable layer.
 
 ## Connect a separate Kortix test instance
 
@@ -105,7 +143,7 @@ For the first test session, confirm `runtimeReady` on the agent health response,
 
 ## Compatibility and limits
 
-The [route checklist](https://hasdfa.github.io/sandport/compatibility.csv) covers 154 method and path combinations in the sandbox, template, volume, region and runtime groups of the Platinum OpenAPI snapshot. Docker implements a subset of 42 operations and local implements a subset of 23. One additional Docker route signals a full rebuild with HTTP 501. Check the agent’s `/kortix/health` for `runtimeReady` because the sandbox’s `agent_ready` field reflects only its running state.
+The [source route checklist](docs/compatibility.csv) covers 154 method and path combinations in the sandbox, template, volume, region and runtime groups of the Platinum OpenAPI snapshot. Docker implements a subset of 58 operations and local implements a subset of 23. One additional Docker route signals a full rebuild with HTTP 501. Check the agent’s `/kortix/health` for `runtimeReady` because the sandbox’s `agent_ready` field reflects only its running state.
 
 | Surface | Implemented behavior |
 | --- | --- |
@@ -114,31 +152,34 @@ The [route checklist](https://hasdfa.github.io/sandport/compatibility.csv) cover
 | Files | Binary read, byte ranges, write, atomic replace, mkdir, list, stat and delete. 16 MiB per request. |
 | Previews | Private HTTP, SSE and WebSocket forwarding, expiring tokens, revocation and unexpose. Tokens use `x-pt-preview-token`, `x-pt-token` or `?t=`. Public exposure and raw TCP are disabled. |
 | Templates | Authenticated list and detail. Docker adds signed upload, build, polling, prepare and delete. Build limit is 1 GiB compressed, 4 GiB expanded and 10 minutes. An agent-only patch returns 501 so Kortix can use a full rebuild. |
-| Storage | Docker volume open, get, health, delete, limits, create-time mounts, subfolders, read-only sharing and basic Files operations with 64 MiB uploads. Private mounts allow one sandbox. Data is live on local disk. |
-| Unsupported | VM snapshots, durable RAM restore, forks, backup recovery, network policy APIs, hot volume attachment, versioned drives, block uploads, PTY and background process APIs, SSH, hosted browsers, inference, billing and multi-region operation. |
+| Storage | Private directory-backed workspaces, shared drives, read-only subfolders, usage, conditional writes, 32 retained revisions, restore, 64 MiB direct uploads and 1 GiB block batches. Guest writes enter history at the next API commit. |
+| Unsupported | VM snapshots, durable RAM restore, forks, network policy APIs, raw block devices, PTY and background process APIs, SSH, hosted browsers, inference, billing and multi-region operation. |
 
-The default Docker container gets 2 CPUs, 4 GiB RAM and 512 processes. CPU and memory requests are capped at 8 and 16 GiB. Disk sizes are metadata only. Sandport has no disk quota. Local commands have no cgroup resource limits. Stop keeps files and reports `memory_saved: false`. Docker pause uses host RAM and cannot survive daemon or host loss. Archive keeps a stopped container on local disk. Workspaces and named volumes need independent backups. Deleting a sandbox removes its writable layer, while explicitly named volumes survive until deleted separately.
+The default Docker container gets 2 CPUs, 4 GiB RAM and 512 processes. CPU and memory requests are capped at 8 and 16 GiB. Use `--max-cpu` and `--max-memory-mb` for aggregate reservations including stopped sandboxes. Set `--disk-quota-gb` to cap new writable layers on Docker overlay2 with XFS project quotas. Unsupported drivers return 503. With the default zero, disk sizes are metadata only. `--volume-quota` limits live bytes per volume for API writes. Apply filesystem quotas separately to direct guest writes, staging and history. Local commands have no cgroup resource limits. Stop keeps files and reports `memory_saved: false`. Docker pause uses host RAM and cannot survive daemon or host loss. Archive keeps a stopped container on local disk. Workspaces and named volumes need independent backups. Deleting a sandbox removes its writable layer, while explicitly named volumes survive until deleted separately.
+
+### Live mounts
+
+On a dedicated Linux 5.12+ Docker host with mount privileges, `--live-mounts` enables attaching and detaching one folder under `/drives` while a sandbox runs. Sandport creates a shared staging mount per sandbox and passes it into Docker with downstream propagation. The parent stays read-only, so guest writes of `/drives/README.md` are unavailable in this mode. Docker must support `bind-recursive=writable` and share the host mount namespace. Use ordinary create-time mounts for other paths, including `/workspace`. See the [storage walkthrough](docs/volumes.md) for examples.
 
 ### Security and operations
 
 - This is a single-operator service for trusted projects. Its bearer key grants full control of all managed workloads. Use a dedicated machine, protect the data directory and Docker daemon, and avoid logging signed URLs. Local environment values are saved in private state files. Docker administrators can inspect container environment values.
 - Both backends share the host kernel. Neither provides a hostile multi-tenant boundary. Docker builds execute supplied Dockerfiles with the builder's normal network access. The Docker daemon is highly privileged. Do not expose this service to the public internet.
 - A Docker bridge can reach services on the host. `--internet` additionally allows routed destinations. The preview URLs share one origin and are intended for a trusted server-side proxy. Do not use that origin for browser login or privileged cookies.
-- Run one process per data directory. Lifecycle operations are serialized. Up to 64 sandboxes can be tracked, subject to Docker bridge pools and host capacity. Keep the binary at its installed path. Sandport reopens its state on restart. Stopping Sandport leaves Docker workloads running and suspends the idle and TTL sweeps until restart.
+- Run one process per data directory. Lifecycle operations serialize per sandbox. `--max-sandboxes` defaults to 64, subject to Docker bridge pools and host capacity. Keep the binary at its installed path. Sandport reopens its state on restart. Stopping Sandport leaves Docker workloads running and suspends the idle and TTL sweeps until restart.
+- Sandport checks Docker state on startup and every ten seconds. It retries interrupted provisioning cleanup and deletions using label-checked resource IDs. SIGTERM and SIGINT allow up to 30 seconds for HTTP requests and 15 seconds for builds. Authenticated `GET /v1/diagnostics` returns the database, backend, state counts, reservations and limits. It omits environment values and keys.
 - For microVM isolation, durable snapshots and wider API coverage, see the [upstream Platinum deployment requirements](https://github.com/kortix-ai/platinum#self-hosting). Those sandbox hosts require KVM. Sandport uses neither KVM nor Platinum server code.
 
 ## Build from source
 
-Use Linux x86-64 with Git, rustup, Cargo, a C compiler and musl headers. On Debian or Ubuntu, install `build-essential` and `musl-tools`. The published executable uses Rust 1.99.1 and the static musl target so it can also run inside minimal container images.
+Use Linux x86-64 with rustup, Cargo, a C compiler and musl headers. On Debian or Ubuntu, install `build-essential` and `musl-tools`. The source build uses Rust 1.99.1 and the static musl target so it can also run inside minimal container images. Start in the repository root of the version you want to test.
 
 ```bash
-git clone --branch v0.3.0 --depth 1 https://github.com/hasdfa/sandport.git sandport-src
-cd sandport-src
 rustup target add x86_64-unknown-linux-musl
 cargo build --locked --release --target x86_64-unknown-linux-musl
-mkdir -m 700 dist
-cp target/x86_64-unknown-linux-musl/release/sandport docs/examples/quickstart.sh dist/
-cd dist
+mkdir -p dist/source
+cp target/x86_64-unknown-linux-musl/release/sandport docs/examples/quickstart.sh dist/source/
+cd dist/source
 ./sandport --version
 ```
 
@@ -151,7 +192,9 @@ Continue at [step 2](https://hasdfa.github.io/sandport/#start) to use the execut
 | `src/main.rs`, `src/config.rs`, `src/api.rs` | CLI, state directory, HTTP, TLS and request routing |
 | `src/sandbox.rs`, `src/backend.rs` | Sandbox state, lifecycle, Docker and backend selection |
 | `src/local.rs`, `src/guest.rs`, `src/guest/` | Namespace setup, guest protocol, command execution and file I/O |
-| `src/preview.rs`, `src/templates.rs`, `src/volumes.rs` | Private proxy, image builds and persistent storage |
+| `src/preview.rs`, `src/templates.rs` | Private proxy and image builds |
+| `src/store.rs`, `src/store/`, `src/backup.rs` | Sandbox metadata, migration and offline recovery |
+| `src/volumes.rs`, `src/volumes/`, `src/mounts.rs` | File history, uploads and Docker mounts |
 | `tests/api/` | End-to-end API and backend tests |
 | `docs/` | GitHub Pages site, example script and API compatibility checklist |
 
@@ -169,11 +212,24 @@ cargo test --locked
 ```bash
 docker pull alpine:3.22
 target=x86_64-unknown-linux-musl
-cargo test --locked --release --target "$target" -- --include-ignored --skip workload --test-threads=1
+cargo test --locked --release --target "$target" --test api -- \
+  --include-ignored --skip workload --skip isolated_live --skip sqlite_to_postgres --test-threads=1
 ```
 
-Release checks also exercised the [CompanyOS Platinum provider](https://github.com/kortix-ai/CompanyOS/blob/38afee6c84fcf48c0edb2466aa4b27d287a59c30/apps/api/src/platform/providers/platinum.ts), Platinum SDK 0.13.7 and the Kortix agent separately. Those external clients are outside the Cargo test suite. Live model turns and a full desktop session remain unverified.
+Use separate disposable empty PostgreSQL databases for the store and migration tests. The migration test leaves the database initialized. The mount tests use real Linux mounts in a private user namespace and a Docker CLI fixture.
+
+```bash
+SANDPORT_TEST_POSTGRES_EMPTY_URL="${TEST_STORE_URL:?}" \
+  cargo test --locked --bin sandport exclusive_postgres_session -- --ignored
+SANDPORT_TEST_DATABASE_URL="${TEST_MIGRATION_URL:?}" \
+  cargo test --locked --test api sqlite_to_postgres -- --ignored
+cargo test --locked --no-run
+```
+
+For each executable printed by the last command, run `unshare --user --map-root-user --mount --propagation private <test-executable> --ignored isolated_mount_lifecycle` for the binary unit tests or replace the filter with `isolated_live_mounts` for the API suite.
+
+Separate compatibility checks exercised the [CompanyOS Platinum provider](https://github.com/kortix-ai/CompanyOS/blob/38afee6c84fcf48c0edb2466aa4b27d287a59c30/apps/api/src/platform/providers/platinum.ts), Platinum SDK 0.13.7 and the Kortix agent separately. The [opt-in agent test](tests/kortix/README.md) verifies a real model turn through an isolated gateway, an independently scripted tool call and transcript recovery with an explicit workspace state directory. The complete CompanyOS API, UI and desktop flow remain unverified.
 
 ## License
 
-[MIT](https://github.com/hasdfa/sandport/blob/v0.3.0/LICENSE). Sandport is independent of Kortix and Platinum. External clients, images and the Kortix agent retain their own licenses.
+[MIT](LICENSE). Sandport is independent of Kortix and Platinum. External clients, images and the Kortix agent retain their own licenses.

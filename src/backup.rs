@@ -1,0 +1,398 @@
+use crate::store::{self, DATABASE};
+use rustix::fs::{Dir, Mode, OFlags, openat};
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::OsStr,
+    fs::{self, File, Permissions},
+    io::{self, BufReader, Error, Read, Seek, Write},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown},
+    },
+    path::{Component, Path, PathBuf},
+    time::{Duration, UNIX_EPOCH},
+};
+use tar::{Archive, Builder, Header};
+
+const ROOTS: [&str; 4] = [DATABASE, "boxes", "templates", "volumes"];
+
+fn invalid() -> Error {
+    Error::new(
+        io::ErrorKind::InvalidData,
+        "Invalid or incomplete Sandport backup",
+    )
+}
+
+// The first tar member records the SHA-256 of every byte that follows, including padding.
+fn manifest(hash: Sha256) -> io::Result<[u8; 1024]> {
+    let mut block = [0; 1024];
+    let mut header = Header::new_ustar();
+    header.set_path("sandport-v1.sha256")?;
+    header.set_size(64);
+    header.set_mode(0o600);
+    header.set_cksum();
+    block[..512].copy_from_slice(header.as_bytes());
+    block[512..576].copy_from_slice(hex::encode(hash.finalize()).as_bytes());
+    Ok(block)
+}
+
+struct Checked<T>(T, Sha256);
+
+impl<T: Write> Write for Checked<T> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = self.0.write(data)?;
+        self.1.update(&data[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl<T: Read> Read for Checked<T> {
+    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(data)?;
+        self.1.update(&data[..n]);
+        Ok(n)
+    }
+}
+
+fn append<W: Write>(tar: &mut Builder<W>, parent: &File, path: &Path) -> io::Result<()> {
+    if path.as_os_str().len() >= 4096 || path.components().count() > 256 {
+        return Err(Error::other(
+            "Backup path exceeds the supported length or depth",
+        ));
+    }
+    let file: File = openat(
+        parent,
+        path.file_name().ok_or_else(invalid)?,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?
+    .into();
+    let meta = file.metadata()?;
+    let mut header = Header::new_gnu();
+    header.set_metadata(&meta);
+    if meta.is_dir() {
+        tar.append_data(&mut header, path, io::empty())?;
+        for item in Dir::read_from(&file)? {
+            let item = item?;
+            let name = item.file_name().to_bytes();
+            if !matches!(name, b"." | b"..") {
+                append(tar, &file, &path.join(OsStr::from_bytes(name)))?;
+            }
+        }
+    } else if meta.is_file() {
+        let mut contents = (&file).take(meta.len());
+        tar.append_data(&mut header, path, &mut contents)?;
+        let after = file.metadata()?;
+        if contents.limit() != 0
+            || meta.len() != after.len()
+            || meta.modified()? != after.modified()?
+        {
+            return Err(Error::other(
+                "File changed during backup. Stop writers and retry",
+            ));
+        }
+    } else {
+        return Err(Error::other(
+            "Only regular files and directories can be backed up",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn create(dir: &Path, archive: &Path) -> io::Result<()> {
+    create_from(dir, archive, dir)
+}
+
+pub fn create_from(dir: &Path, archive: &Path, database: &Path) -> io::Result<()> {
+    let parent = archive
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = fs::canonicalize(parent)?;
+    if parent.starts_with(fs::canonicalize(dir)?) {
+        return Err(Error::other(
+            "Choose a backup file outside the data directory",
+        ));
+    }
+    if archive.try_exists()? {
+        return Err(Error::other("Backup destination already exists"));
+    }
+    store::verify(database)?;
+    let db = File::open(database)?;
+    let source = File::open(dir)?;
+    let mut output = tempfile::NamedTempFile::new_in(&parent)?;
+    output.write_all(&[0; 1024])?;
+    let mut tar = Builder::new(Checked(output.as_file_mut(), Sha256::new()));
+    let mut found = false;
+    for root in ROOTS {
+        let base = if root == DATABASE { database } else { dir };
+        let meta = match base.join(root).symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if (root == DATABASE && !meta.is_file()) || (root != DATABASE && !meta.is_dir()) {
+            return Err(Error::other("Unexpected type for Sandport data"));
+        }
+        append(
+            &mut tar,
+            if root == DATABASE { &db } else { &source },
+            Path::new(root),
+        )?;
+        found = true;
+    }
+    if !found {
+        return Err(Error::other("No Sandport data to back up"));
+    }
+    let hash = tar.into_inner()?.1;
+    output.rewind()?;
+    output.write_all(&manifest(hash)?)?;
+    output.as_file().sync_all()?;
+    verify(output.path())?;
+    output.persist_noclobber(archive).map_err(|e| e.error)?;
+    File::open(parent)?.sync_all()
+}
+
+fn metadata(file: &File, header: &Header, changed_owner: &mut bool) -> io::Result<()> {
+    let uid = u32::try_from(header.uid()?).map_err(|_| invalid())?;
+    let gid = u32::try_from(header.gid()?).map_err(|_| invalid())?;
+    if uid == u32::MAX || gid == u32::MAX {
+        return Err(invalid());
+    }
+    if rustix::process::geteuid().is_root() {
+        fchown(file, Some(uid), Some(gid))?;
+    } else {
+        let actual = file.metadata()?;
+        *changed_owner |= uid != actual.uid() || gid != actual.gid();
+    }
+    file.set_permissions(Permissions::from_mode(header.mode()? & 0o777))?;
+    let time = UNIX_EPOCH
+        .checked_add(Duration::from_secs(header.mtime()?))
+        .ok_or_else(invalid)?;
+    file.set_modified(time)?;
+    file.sync_all()
+}
+
+fn read_archive(archive: &Path, dir: Option<&Path>) -> io::Result<()> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(archive)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid());
+    }
+    let mut reader = BufReader::new(file);
+    let mut expected = [0; 1024];
+    reader.read_exact(&mut expected)?;
+    if !expected.starts_with(b"sandport-v1.sha256\0") {
+        return Err(invalid());
+    }
+    let mut checked = Checked(reader, Sha256::new());
+    let mut long_name = None;
+    let mut directories = Vec::new();
+    let mut changed_owner = false;
+    let mut found = false;
+    for entry in Archive::new(&mut checked).entries()?.raw(true) {
+        let mut entry = entry?;
+        let kind = entry.header().entry_type();
+        if kind.is_gnu_longname() {
+            if entry.size() > 4096 || long_name.is_some() {
+                return Err(invalid());
+            }
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf)?;
+            let name = buf.strip_suffix(&[0]).ok_or_else(invalid)?;
+            long_name = Some(PathBuf::from(OsStr::from_bytes(name)));
+            continue;
+        }
+        let path = long_name.take().unwrap_or(entry.path()?.into_owned());
+        if path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+            || path.components().count() > 256
+            || path.as_os_str().as_bytes().contains(&0)
+            || !ROOTS.iter().any(|s| path.starts_with(s))
+            || (path.starts_with(DATABASE) && (path != Path::new(DATABASE) || !kind.is_file()))
+            || (!path.starts_with(DATABASE) && path.components().count() == 1 && !kind.is_dir())
+            || !(kind.is_file() || kind.is_dir() && entry.size() == 0)
+        {
+            return Err(invalid());
+        }
+        found = true;
+        if let Some(dir) = dir {
+            let dest = dir.join(path);
+            if kind.is_dir() {
+                fs::create_dir(&dest)?;
+                directories.push((dest, entry.header().clone()));
+            } else {
+                let mut file = File::create_new(dest)?;
+                if io::copy(&mut entry, &mut file)? != entry.size() {
+                    return Err(invalid());
+                }
+                metadata(&file, entry.header(), &mut changed_owner)?;
+            }
+        }
+    }
+    // The tar reader stopped at the first zero block. Exactly one more must follow.
+    let mut end = Vec::new();
+    (&mut checked).take(513).read_to_end(&mut end)?;
+    if !found || long_name.is_some() || end != [0; 512] || expected != manifest(checked.1)? {
+        return Err(invalid());
+    }
+    for (path, header) in directories.into_iter().rev() {
+        metadata(&File::open(path)?, &header, &mut changed_owner)?;
+    }
+    if changed_owner {
+        eprintln!(
+            "Sandport restored files with the current user's ownership. Check permissions before starting workloads"
+        );
+    }
+    Ok(())
+}
+
+pub fn verify(archive: &Path) -> io::Result<()> {
+    read_archive(archive, None)
+}
+
+pub fn restore(dir: &Path, archive: &Path) -> io::Result<()> {
+    if fs::read_dir(dir)?.next().is_some() {
+        return Err(Error::other(
+            "Restore requires a new or empty data directory",
+        ));
+    }
+    let parent = dir.parent().ok_or_else(invalid)?;
+    let stage = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(parent)?;
+    let lock = File::open(stage.path())?;
+    lock.try_lock().map_err(Error::other)?;
+    read_archive(archive, Some(stage.path()))?;
+    store::verify(stage.path())?;
+    lock.sync_all()?;
+    // POSIX rename can only replace an empty destination directory, even if a writer raced us.
+    fs::rename(stage.path(), dir)?;
+    let _ = stage.keep();
+    File::open(parent)?.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Sandbox, store::Sqlite};
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn round_trip_includes_database_workspaces_volume_history_and_templates() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dest = dir.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        let store = Sqlite::open(&src, "local").unwrap();
+        let mut b = Sandbox::default();
+        b.id = format!("sbx_{}", crate::id());
+        b.backend = "local".into();
+        b.state = "stopped".into();
+        store.save(&b).unwrap();
+        drop(store);
+
+        let workspace = format!("boxes/{}/workspace", b.id);
+        let name = format!("{}/{}", workspace, "a".repeat(220));
+        for path in [&workspace, "volumes/code/history/v1", "templates", "live"] {
+            fs::create_dir_all(src.join(path)).unwrap();
+        }
+        fs::write(src.join(&name), b"script").unwrap();
+        fs::set_permissions(src.join(&name), Permissions::from_mode(0o750)).unwrap();
+        fs::write(src.join("templates/build.json"), b"{}").unwrap();
+        fs::write(src.join("volumes/code/history/v1/file"), b"old").unwrap();
+        symlink("/", src.join("live/mount")).unwrap();
+        fs::write(src.join("unrelated"), b"do not include").unwrap();
+        let archive = dir.path().join("snapshot.tar");
+        create(&src, &archive).unwrap();
+        assert_eq!(archive.metadata().unwrap().mode() & 0o077, 0);
+        verify(&archive).unwrap();
+        restore(&dest, &archive).unwrap();
+        assert_eq!(dest.metadata().unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::read(dest.join(&name)).unwrap(), b"script");
+        assert_eq!(dest.join(name).metadata().unwrap().mode() & 0o777, 0o750);
+        assert_eq!(fs::read(dest.join("templates/build.json")).unwrap(), b"{}");
+        assert_eq!(
+            fs::read(dest.join("volumes/code/history/v1/file")).unwrap(),
+            b"old"
+        );
+        assert!(!dest.join("live").exists() && !dest.join("unrelated").exists());
+        let reopened = Sqlite::open(&dest, "local").unwrap();
+        assert_eq!(reopened.load().unwrap()[0].id, b.id);
+    }
+
+    #[test]
+    fn corrupted_truncated_or_extended_archives_leave_destination_untouched() {
+        let src = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        fs::create_dir(src.path().join("boxes")).unwrap();
+        fs::write(src.path().join("boxes/data"), b"contents").unwrap();
+        let archive = files.path().join("snapshot.tar");
+        create(src.path(), &archive).unwrap();
+        let original = fs::read(&archive).unwrap();
+        let mut corrupt = original.clone();
+        corrupt[2048] ^= 1;
+        let mut extra = original.clone();
+        extra.push(0);
+        for bytes in [&corrupt[..], &original[..original.len() - 1], &extra] {
+            fs::write(&archive, bytes).unwrap();
+            assert!(verify(&archive).is_err());
+            assert!(restore(dest.path(), &archive).is_err());
+            assert!(fs::read_dir(dest.path()).unwrap().next().is_none());
+        }
+    }
+
+    #[test]
+    fn cannot_clobber_files_or_follow_guest_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let archive = dir.path().join("backup.tar");
+        fs::create_dir_all(src.join("boxes")).unwrap();
+        symlink("/", src.join("boxes/link")).unwrap();
+        assert!(create(&src, &archive).is_err());
+        assert!(!archive.exists());
+        fs::remove_file(src.join("boxes/link")).unwrap();
+        assert!(create(&src, &src.join("boxes/out.tar")).is_err());
+        create(&src, &archive).unwrap();
+        assert!(create(&src, &archive).is_err());
+        assert!(restore(&src, &archive).is_err());
+        assert!(src.join("boxes").is_dir());
+    }
+
+    #[test]
+    fn checksum_alone_cannot_authorize_traversal_or_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("backup.tar");
+        let dest = dir.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        for (path, kind) in [
+            ("boxes/../../outside", tar::EntryType::Regular),
+            ("boxes/link", tar::EntryType::Symlink),
+            ("live", tar::EntryType::Directory),
+        ] {
+            let mut tar = Builder::new(Checked(Vec::new(), Sha256::new()));
+            let mut header = Header::new_gnu();
+            header.set_entry_type(kind);
+            header.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
+            header.set_size(0);
+            header.set_cksum();
+            tar.append(&header, io::empty()).unwrap();
+            let Checked(data, hash) = tar.into_inner().unwrap();
+            let mut out = File::create(&archive).unwrap();
+            out.write_all(&manifest(hash).unwrap()).unwrap();
+            out.write_all(&data).unwrap();
+            assert!(verify(&archive).is_err());
+            assert!(restore(&dest, &archive).is_err());
+            assert!(!dir.path().join("outside").exists());
+        }
+    }
+}

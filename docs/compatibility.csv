@@ -77,10 +77,10 @@ POST,/v1/sandboxes/{id}/start,Subset,Subset,Cold lifecycle on this host. Docker 
 POST,/v1/sandboxes/{id}/stop,Subset,Subset,Cold lifecycle on this host. Docker may resume a live paused container.
 GET,/v1/sandboxes/{id}/terminal,No,No,No handler implementing this operation
 GET,/v1/sandboxes/{id}/usage,No,No,No handler implementing this operation
-GET,/v1/sandboxes/{id}/volumes,Subset,Subset,"Create-time mounts. Local always returns {""mounts"":[]}."
-GET,/v1/sandboxes/{id}/volumes/{mount},No,No,No handler implementing this operation
-POST,/v1/sandboxes/{id}/volumes/{mount},No,No,No handler implementing this operation
-DELETE,/v1/sandboxes/{id}/volumes/{mount},No,No,No handler implementing this operation
+GET,/v1/sandboxes/{id}/volumes,Subset,Subset,Lists sandbox mounts. Local always returns an empty list.
+GET,/v1/sandboxes/{id}/volumes/{mount},Subset,No,Inspect one mount by URL-encoded target.
+POST,/v1/sandboxes/{id}/volumes/{mount},Subset,No,Attach under /drives/<name> with --live-mounts and host mount privileges on a dedicated Linux Docker host.
+DELETE,/v1/sandboxes/{id}/volumes/{mount},Subset,No,Detach a dynamic /drives/<name> mount with --live-mounts. Other create-time targets are fixed.
 POST,/v1/sandboxes/{id}/volumes/{mount}/commit,No,No,No handler implementing this operation
 POST,/v1/sandboxes/{id}/volumes/{mount}/pull,No,No,No handler implementing this operation
 GET,/v1/templates,Subset,Subset,Local exposes the configured template only
@@ -98,46 +98,46 @@ POST,/v1/templates/{id}/cancel,No,No,No handler implementing this operation
 POST,/v1/templates/{id}/derive,No,No,No handler implementing this operation
 POST,/v1/templates/{id}/materialize,No,No,No handler implementing this operation
 POST,/v1/templates/{id}/prepare,Subset,No,"Local region, ready images only"
-POST,/v1/volumes,No,No,No handler implementing this operation
+POST,/v1/volumes,Subset,No,Named local sharedfs or single-attachment block directory. Supports if_exists=open.
 GET,/v1/volumes,No,No,No handler implementing this operation
-GET,/v1/volumes/limits,Subset,No,Reports a maximum of 32 mounts per sandbox and node sharing.
+GET,/v1/volumes/limits,Subset,No,"32 mounts per sandbox, node sharing, 64 MiB direct uploads, 1 GiB batches and optional per-volume byte limit."
 POST,/v1/volumes/s3-credentials,No,No,No handler implementing this operation
 POST,/v1/volumes/sources/test,No,No,No handler implementing this operation
-PUT,/v1/volumes/{v},Subset,No,"Live local shared filesystem, 64 MiB uploads, no history"
-GET,/v1/volumes/{v},Subset,No,"Live local shared filesystem, 64 MiB uploads, no history"
+PUT,/v1/volumes/{v},Subset,No,Open or create by name. Legacy sync_mode git selects private storage and drive selects shared.
+GET,/v1/volumes/{v},Subset,No,"Live file count, logical bytes, API history head and configured limits."
 PATCH,/v1/volumes/{v},No,No,No handler implementing this operation
-DELETE,/v1/volumes/{v},Subset,No,"Live local shared filesystem, 64 MiB uploads, no history"
+DELETE,/v1/volumes/{v},Subset,No,"Only unmounted volumes. Deletes live data, uploads and local history."
 POST,/v1/volumes/{v}/commit,No,No,No handler implementing this operation
-GET,/v1/volumes/{v}/commits,No,No,No handler implementing this operation
-GET,/v1/volumes/{v}/commits/{ref},No,No,No handler implementing this operation
+GET,/v1/volumes/{v}/commits,Subset,No,Latest 32 commits including creation. Supports limit and before.
+GET,/v1/volumes/{v}/commits/{ref},Subset,No,Retained commit ID or head. No tags or merges.
 GET,/v1/volumes/{v}/conflicts,No,No,No handler implementing this operation
 POST,/v1/volumes/{v}/convert,No,No,No handler implementing this operation
 GET,/v1/volumes/{v}/convert,No,No,No handler implementing this operation
 GET,/v1/volumes/{v}/diff,No,No,No handler implementing this operation
-GET,/v1/volumes/{v}/files,Subset,No,"Live local shared filesystem, 64 MiB uploads, no history"
+GET,/v1/volumes/{v}/files,Subset,No,Live or retained commit listing. Recursive pagination up to 10000 entries per page.
 PATCH,/v1/volumes/{v}/files,No,No,No handler implementing this operation
-DELETE,/v1/volumes/{v}/files,Subset,No,"Live local shared filesystem, 64 MiB uploads, no history"
-GET,/v1/volumes/{v}/files/content,Subset,No,"Live local shared filesystem, 64 MiB uploads, no history"
-PUT,/v1/volumes/{v}/files/content,Subset,No,"Live local shared filesystem, 64 MiB uploads, no history"
+DELETE,/v1/volumes/{v}/files,Subset,No,Remove paths and optionally recurse into directories.
+GET,/v1/volumes/{v}/files/content,Subset,No,"Live or retained regular file, ETag and a single byte range."
+PUT,/v1/volumes/{v}/files/content,Subset,No,"64 MiB per file, If-Match, overwrite, octal mode and mtime_ms."
 POST,/v1/volumes/{v}/files/copy,No,No,No handler implementing this operation
-POST,/v1/volumes/{v}/files/folder,Subset,No,"Live local shared filesystem, 64 MiB uploads, no history"
-POST,/v1/volumes/{v}/files/move,No,No,No handler implementing this operation
-GET,/v1/volumes/{v}/files/stat,Subset,No,"Live local shared filesystem, 64 MiB uploads, no history"
+POST,/v1/volumes/{v}/files/folder,Subset,No,Create a directory and missing parents.
+POST,/v1/volumes/{v}/files/move,Subset,No,Move within one volume. Refuses replacement unless overwrite is true.
+GET,/v1/volumes/{v}/files/stat,Subset,No,"Live or retained metadata, regular file version and optional usage."
 POST,/v1/volumes/{v}/files/symlink,No,No,No handler implementing this operation
-POST,/v1/volumes/{v}/files/upload,No,No,No handler implementing this operation
-GET,/v1/volumes/{v}/files/upload,No,No,No handler implementing this operation
-DELETE,/v1/volumes/{v}/files/upload/{uploadId},No,No,No handler implementing this operation
-PUT,/v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha},No,No,No handler implementing this operation
-POST,/v1/volumes/{v}/files/upload/{uploadId}/commit,No,No,No handler implementing this operation
-GET,/v1/volumes/{v}/files/usage,No,No,No handler implementing this operation
+POST,/v1/volumes/{v}/files/upload,Subset,No,Plan up to 1 GiB and 10000 paths. 16 pending plans and 2 GiB reserved block bytes per volume.
+GET,/v1/volumes/{v}/files/upload,Subset,No,"List active plans. One-hour expiry, reclaimed on access."
+DELETE,/v1/volumes/{v}/files/upload/{uploadId},Subset,No,Cancel a pending upload and discard staged data.
+PUT,/v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha},Subset,No,Raw SHA-256 blocks of 1 MiB with a possibly shorter final block.
+POST,/v1/volumes/{v}/files/upload/{uploadId}/commit,Subset,No,Validate all blocks and publish a single API commit. Retries reuse retained commit IDs.
+GET,/v1/volumes/{v}/files/usage,Subset,No,Regular-file bytes and counts at the current path or a retained commit. Scan cap of 200000 entries.
 POST,/v1/volumes/{v}/fork,No,No,No handler implementing this operation
-GET,/v1/volumes/{v}/health,Subset,No,"Live local shared filesystem, 64 MiB uploads, no history"
+GET,/v1/volumes/{v}/health,Subset,No,Local volume availability only. No replication probe.
 POST,/v1/volumes/{v}/heartbeat,No,No,No handler implementing this operation
-GET,/v1/volumes/{v}/mounts,No,No,No handler implementing this operation
+GET,/v1/volumes/{v}/mounts,Subset,No,Tracked sandbox attachments for this named volume.
 GET,/v1/volumes/{v}/mounts/{mount}/wait,No,No,No handler implementing this operation
 POST,/v1/volumes/{v}/redactions,No,No,No handler implementing this operation
 GET,/v1/volumes/{v}/redactions/{id},No,No,No handler implementing this operation
-POST,/v1/volumes/{v}/restore,No,No,No handler implementing this operation
+POST,/v1/volumes/{v}/restore,Subset,No,Replace an unmounted volume from a retained local commit.
 GET,/v1/volumes/{v}/s3-config,No,No,No handler implementing this operation
 PUT,/v1/volumes/{v}/s3-config,No,No,No handler implementing this operation
 PATCH,/v1/volumes/{v}/s3-config,No,No,No handler implementing this operation
@@ -151,5 +151,5 @@ POST,/v1/volumes/{v}/source/test,No,No,No handler implementing this operation
 GET,/v1/volumes/{v}/tags,No,No,No handler implementing this operation
 PUT,/v1/volumes/{v}/tags/{tag},No,No,No handler implementing this operation
 DELETE,/v1/volumes/{v}/tags/{tag},No,No,No handler implementing this operation
-GET,/v1/volumes/{v}/usage,No,No,No handler implementing this operation
+GET,/v1/volumes/{v}/usage,Subset,No,"Live logical bytes, file count and latest modification. Scan cap of 200000 entries."
 GET,/v1/volumes/{v}/wait,No,No,No handler implementing this operation

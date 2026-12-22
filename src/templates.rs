@@ -138,10 +138,13 @@ impl Templates {
                 else {
                     continue;
                 };
-                let mut row: Template = serde_json::from_slice(&fs::read(&path)?)?;
-                if format!("{}.json", row.id) != file {
-                    return Err(err(500, "storage_error", "Invalid template record"));
-                }
+                let Some(mut row) = serde_json::from_slice::<Template>(&fs::read(&path)?)
+                    .ok()
+                    .filter(|t| format!("{}.json", t.id) == file)
+                else {
+                    eprintln!("{}", json!({"event":"invalid_template","file":file}));
+                    continue;
+                };
                 row.image = image_name(&row.id);
                 if row.state == "building" {
                     row.state = "failed".into();
@@ -171,6 +174,15 @@ impl Templates {
             uploads: Arc::default(),
             slots: Arc::new(Semaphore::new(2)),
         })
+    }
+
+    pub async fn drain(&self) {
+        if timeout(Duration::from_secs(15), self.slots.acquire_many(2))
+            .await
+            .is_err()
+        {
+            eprintln!("{}", json!({"event":"build_drain_timeout"}));
+        }
     }
 
     pub async fn resolve(&self, name: &str) -> Option<Template> {
@@ -641,17 +653,7 @@ mod tests {
     #[tokio::test]
     async fn signed_upload_is_single_use_and_patch_discards_it() {
         let root = tempfile::tempdir().unwrap();
-        let config = Config {
-            dir: root.path().to_owned(),
-            executable: std::env::current_exe().unwrap(),
-            key: id(),
-            backend: "docker".into(),
-            template: "default".into(),
-            image: String::new(),
-            origin: "https://builder.example".into(),
-            builds: true,
-            internet: false,
-        };
+        let config = Config::test(root.path().to_owned());
         let store = Templates::new(&config).await.unwrap();
         let post = |path: &str, data: String| Request::post(path).body(Body::from(data)).unwrap();
         let req = post("/v1/templates/from-build/presign", "{}".into());

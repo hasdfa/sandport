@@ -1,0 +1,190 @@
+# Volumes and Kortix Files
+
+**Sandport v0.6.0 · Linux and Docker**
+
+Use a private volume for a session's `/workspace`. Use a shared volume for project Files and personal folders. Both keep data on the Docker host after a sandbox is deleted. The local backend only preserves its own sandbox workspace.
+
+| What you need | Create or open by name | Mount in the sandbox |
+| --- | --- | --- |
+| A session workspace | `{"type":"block"}` or legacy `{"sync_mode":"git"}` | `{"volume":"session-a","share":"private"}` |
+| A project's Files | `{"type":"sharedfs"}` or legacy `{"sync_mode":"drive"}` | `{"volume":"project-a","share":"node"}` |
+| One person's folder | Use the same shared volume | `{"volume":"project-a","share":"node","subdir":"/users/alex"}` |
+| A read-only folder | Use the same shared volume | Add `"read_only":true` to a node mount |
+
+A block workspace is an ordinary local directory with one sandbox attachment at a time. Stopped sandboxes keep their claims. Sandport rejects a node mount of a block workspace. It does not emulate VM disks, Git synchronization, per-mount copies or conflict merges. On a shared volume, changes are immediately visible to other mounts. Kortix decides which folders each person may mount. Anyone with the Sandport key can read the entire volume.
+
+## Try it in isolation
+
+[Download and verify Sandport](../README.md#1-download-and-verify) on a disposable Linux host with a local Docker Engine and a cached `alpine:3.22` image. Run the examples in order from the extracted directory in one fresh Bash shell. The examples use curl 7.82 or newer, jq, OpenSSL and GNU coreutils. Keep your existing Kortix settings unchanged.
+
+### 1. Start a private test server
+
+Use a free loopback port and a fresh data directory. This example caps API writes at 128 MiB of live regular-file data per volume. Leave live mounts disabled for this walkthrough.
+
+```bash
+set -euo pipefail
+demo_dir=$(mktemp -d)
+origin=http://127.0.0.1:18787
+export SANDPORT_KEY="$(openssl rand -hex 32)"
+./sandport --backend docker --listen 127.0.0.1:18787 \
+  --data "$demo_dir/data" --volume-quota 134217728 &
+server_pid=$!
+sid=
+volume_api() {
+  curl -q --fail-with-body --silent --show-error --header @- "$@" \
+    <<<"Authorization: Bearer $SANDPORT_KEY"
+}
+finish_demo() {
+  if [[ -n "$sid" ]]; then
+    volume_api -X DELETE "$origin/v1/sandboxes/$sid" >/dev/null || true
+  fi
+  kill "$server_pid" 2>/dev/null || true
+  wait "$server_pid" || true
+  unset SANDPORT_KEY
+  printf 'Isolated data remains in %s\n' "$demo_dir"
+}
+trap finish_demo EXIT
+curl -fsS --retry 5 --retry-connrefused "$origin/healthz" | jq -e '.backend=="docker"'
+kill -0 "$server_pid"
+volumes="$origin/v1/volumes"
+drive="$volumes/demo-files"
+volume_api --json '{"name":"demo-work","type":"block","if_exists":"open"}' "$volumes" | jq .type
+volume_api -X PUT --json '{"sync_mode":"drive"}' "$drive" | jq .id
+```
+
+`POST /v1/volumes` creates a named volume and returns 201. Reusing the name returns 409 unless you specify `"if_exists":"open"`. The legacy `PUT /v1/volumes/{name}` opens or creates. Reopening preserves the original type. Use names up to 63 ASCII characters, starting with a letter or digit and containing only letters, digits, dots, underscores or hyphens. The name `limits` is reserved.
+
+### 2. Save a file and reject a stale edit
+
+A direct upload accepts 64 MiB. Use `overwrite=true` to replace an existing file. Read the file's ETag or use its returned `version` as `If-Match`. A stale version returns 412 and leaves the newer contents intact. The wildcard `*` requires an existing regular file.
+
+```bash
+file="$drive/files/content?path=/users/alex/note.txt"
+initial=$(volume_api -X PUT --data-binary 'first' "$file")
+rev=$(jq -er .commit_id <<<"$initial")
+version=$(jq -er .version <<<"$initial")
+volume_api -X PUT -H "If-Match: \"$version\"" --data-binary 'second' \
+  "$file&overwrite=true" | jq .version
+stale=$(curl -q -sS -o /dev/null -w '%{http_code}' -X PUT --header @- \
+  -H "If-Match: \"$version\"" --data-binary 'stale' "$file&overwrite=true" \
+  <<<"Authorization: Bearer $SANDPORT_KEY")
+test "$stale" = 412
+test "$(volume_api "$file")" = second
+test "$(volume_api "$file&at=$rev")" = first
+volume_api "$drive/files/stat?path=/users/alex&include=usage" | jq .usage
+```
+
+The same `at` query selects retained versions for listing, stat, usage and content reads. File reads support a single HTTP byte range. The API accepts octal permissions such as `mode=640` and modification times in Unix milliseconds via `mtime_ms` on direct uploads.
+
+Other Files operations use the same named volume URL. For example, with `drive` set above, append these paths to `$drive`.
+
+| Operation | Request | Notes |
+| --- | --- | --- |
+| List | `GET /files?path=/users&recursive=true&limit=100` | Pass the URL-encoded `next_cursor` back as `cursor` for the next page. Maximum 10,000 entries per page. |
+| Create a folder | `POST /files/folder` | Send `{"path":"/project/notes"}`. Missing parents are created. |
+| Move | `POST /files/move` | Send `{"src":"/project/notes","dst":"/project/archive","overwrite":false}`. |
+| Remove | `DELETE /files?path=/project/archive` | Add `recursive=true` to remove a nonempty directory. |
+| Inspect a revision | `GET /commits/{id}` | Use a commit ID from `GET /commits`. Page with `limit` and `before`. |
+
+### 3. Upload a batch through the block API
+
+This example makes one full block, a short final block and an empty file. Kortix uses the same protocol for large files and batches. Hash the raw bytes of each chunk in order, then send only the hashes listed in `missing`.
+
+```bash
+blocks="$demo_dir/blocks"
+mkdir "$blocks"
+head -c 1048576 /dev/zero > "$blocks/full"
+printf 'end' > "$blocks/tail"
+a=$(sha256sum "$blocks/full" | cut -d' ' -f1)
+b=$(sha256sum "$blocks/tail" | cut -d' ' -f1)
+mv "$blocks/full" "$blocks/$a"
+mv "$blocks/tail" "$blocks/$b"
+plan=$(jq -n --arg a "$a" --arg b "$b" '{
+  overwrite: false,
+  files: [
+    {path:"/project/data.bin",size:1048579,blocks:[$a,$b]},
+    {path:"/project/empty.txt",size:0,blocks:[]}
+  ]
+}')
+pending=$(volume_api --json "$plan" "$drive/files/upload")
+upload="$drive/files/upload/$(jq -er .upload_id <<<"$pending")"
+while read -r sha; do
+  volume_api -X PUT --data-binary "@$blocks/$sha" "$upload/blocks/$sha"
+done < <(jq -r '.missing[]' <<<"$pending")
+volume_api -X POST "$upload/commit" | jq -e '.outcome=="fast"'
+test "$(volume_api -H 'Range: bytes=-3' "$drive/files/content?path=/project/data.bin")" = end
+volume_api "$drive/files/usage?path=/project" | jq -e '.bytes==1048579 and .files==2'
+```
+
+Each plan accepts up to 1 GiB across 10,000 paths with a 2 MiB JSON body limit. Use lowercase SHA-256, 1 MiB raw blocks and a final block of at most 1 MiB. Duplicate hashes within the plan need only one upload. A zero-byte file takes an empty array of blocks.
+
+- The server checks each hash and length on receipt and again before publishing the batch. A missing block returns 409. Complete the missing PUTs and retry. A mismatched block returns 400.
+- The API serializes commits and reads per volume. A repeated commit returns the original commit ID while it remains in history. Direct mount readers can observe individual file changes during a batch. A host crash can interrupt publication.
+- To bind a plan to a revision, include its `base_id` from `head_commit_id`. If the head moves, cancel the stale plan and start a new one. Use `GET …/files/upload` to list outstanding uploads and `DELETE …/files/upload/{uploadId}` to cancel.
+- Plans expire after one hour. Expired staging data is reclaimed on access. Each volume permits 16 pending plans and up to 2 GiB of reserved block data. The service admits 16 simultaneous binary upload requests. On 429, wait for `Retry-After` before retrying.
+
+### 4. Mount a workspace and two folders
+
+The API creates missing subdirectories. A read-only mount limits writes through that mount. A client with the service key can still write over the API.
+
+```bash
+box=$(volume_api --json '{
+  "ttl_seconds": 300,
+  "volumes": {
+    "/workspace": {"volume":"demo-work","share":"private"},
+    "/drives/project": {"volume":"demo-files","share":"node","subdir":"/project","read_only":true},
+    "/drives/me": {"volume":"demo-files","share":"node","subdir":"/users/alex"}
+  }
+}' "$origin/v1/sandboxes")
+sid=$(jq -er .id <<<"$box")
+sandbox="$origin/v1/sandboxes/$sid"
+volume_api "$sandbox/volumes" | jq .mounts
+volume_api "$drive/mounts" | jq .mounts
+volume_api --json '{"cmd":["cat","/drives/me/note.txt"]}' "$sandbox/exec" \
+  | jq -e '.result.exit_code==0 and .result.stdout=="second"'
+volume_api -X DELETE "$sandbox" | jq .state
+sid=
+```
+
+Each sandbox can mount up to 32 targets. Docker needs support for `volume-subpath` to mount a single folder. Mount paths are absolute. File operations refuse traversal through symbolic links. The guest executable path `/.sandport` and its descendants are reserved.
+
+### 5. Restore only the disposable drive and clean up
+
+Restoring replaces the whole live tree. In this example the batch files disappear and the original note returns. An attached volume returns 409 on restore or deletion, even when its sandbox is stopped. Deleting a volume removes its local history and staged uploads.
+
+```bash
+volume_api "$drive/commits?limit=5" | jq '.commits[] | {id,created_at,kind}'
+volume_api --json "$(jq -n --arg to "$rev" '{to:$to}')" "$drive/restore" | jq .kind
+test "$(volume_api "$file")" = first
+volume_api -X DELETE "$drive"
+volume_api -X DELETE "$volumes/demo-work"
+trap - EXIT
+finish_demo
+```
+
+## Live mounts on a dedicated host
+
+`--live-mounts` is opt-in. It requires a dedicated Linux Docker host, shared mount propagation and host mount privileges for Sandport. Enable the flag before creating a sandbox and keep it enabled across restarts while the data directory contains any live-mount sandboxes. The `/drives` root is read-only. Attachments can be changed at direct children such as `/drives/project`. Other create-time targets such as `/workspace` remain fixed. Attach while the sandbox is running. Close open file handles before detaching. If the mount is busy, the API returns 409. `GET /v1/volumes/{name}/mounts` lists attachments and marks stopped or archived ones as `parked`.
+
+For a separate test, repeat steps 1–3 with `--live-mounts` on the server command. Run this block in place of step 4, then run step 5. The mount path occupies one URL segment, so encode each slash as `%2F`.
+
+```bash
+sid=$(volume_api --json '{"ttl_seconds":300}' "$origin/v1/sandboxes" | jq -er .id)
+sandbox="$origin/v1/sandboxes/$sid"
+mount="$sandbox/volumes/%2Fdrives%2Fproject"
+volume_api --json '{"volume":"demo-files","share":"node","subdir":"/project","read_only":true}' "$mount"
+volume_api "$mount" | jq .
+volume_api -X DELETE "$mount"
+volume_api -X DELETE "$sandbox" | jq .state
+sid=
+```
+
+## History, storage and recovery
+
+- Sandport keeps the 32 newest local commits, including creation until it ages out. API writes capture a snapshot of the live tree. Changes through a mount are visible immediately and enter history on the next successful API commit. Pause writers before relying on a consistent snapshot. Concurrent guest changes can interrupt a commit.
+- Snapshots reuse unchanged files from previous snapshots. Each commit walks the tree. Use batches for many small files. Special files such as sockets can prevent a snapshot. History requires readable files and has a 200,000-entry limit. Restores use local file copies and do not preserve guest ownership.
+- `GET /v1/volumes/{name}` reports live logical bytes, regular-file count and the latest API commit. Use `GET …/usage` for current totals or `GET …/files/usage?path=/project` for one folder. Check `too_large` or `complete` before treating a capped scan as exact.
+- `--volume-quota` is a byte limit per volume for API writes. The default is zero, which disables it. A write over the limit returns 403 with `quota_exceeded`. Guest writes, history, staging and filesystem overhead also use host space. Use filesystem quotas and monitor free disk space separately.
+- A retained commit lives on the same host as the data. Keep independent offline backups. Sandport has no multi-host replication, object storage, tag references or automatic branch merges.
+
+See the [route checklist](compatibility.csv) for the API subset.

@@ -9,14 +9,24 @@ use serde_json::json;
 use std::sync::Arc;
 
 pub async fn route(State(app): State<Arc<App>>, req: Request) -> Response {
-    let mut reply = app.dispatch(req).await.into_response();
+    let method = req.method().clone();
+    let result = app.dispatch(req).await;
+    if let Err(e) = &result
+        && e.status >= 500
+    {
+        eprintln!(
+            "{}",
+            json!({"event":"request_failed","method":method.as_str(),"status":e.status,"code":e.code})
+        );
+    }
+    let mut reply = result.into_response();
     reply
         .headers_mut()
         .insert("cache-control", HeaderValue::from_static("no-store"));
     reply
 }
 impl App {
-    async fn dispatch(&self, req: Request) -> Result<Response> {
+    async fn dispatch(self: &Arc<Self>, req: Request) -> Result<Response> {
         let c = &self.config;
         let method = req.method().as_str();
         let path = req.uri().path().to_owned();
@@ -38,12 +48,12 @@ impl App {
                     }
                 });
                 let ip = {
-                    let mut boxes = self.boxes.lock().await;
-                    let b = boxes.get_mut(*sid).ok_or_else(denied)?;
-                    if !preview::valid_preview(c, b, port, token) {
+                    let (_lease, mut b) = self.checkout(sid).await.map_err(|_| denied())?;
+                    if !preview::valid_preview(c, &b, port, token) {
                         return Err(denied());
                     }
-                    b.access(c, b.resume).await?;
+                    let resume = b.resume;
+                    self.access(&mut b, resume).await?;
                     b.ip.clone()
                 };
                 return preview::forward(c, &ip, port, req).await;
@@ -64,22 +74,55 @@ impl App {
                 json!([{"region":"local","label":"Local","gpuAvailable":false,"api_url":c.origin}]),
             )
             .into_response()),
-            (_, ["v1", "templates", ..]) => {
-                let _guard = if method == "DELETE" {
-                    Some(self.boxes.lock().await)
-                } else {
-                    None
-                };
+            ("GET", ["v1", "diagnostics"]) => {
+                let boxes = self.boxes.lock().await;
+                let mut states = std::collections::BTreeMap::new();
+                for b in boxes.values() {
+                    *states.entry(&b.state).or_insert(0_u64) += 1;
+                }
+                Ok(Json(json!({"backend":c.backend,"database":c.store.engine(),"states":states,
+                    "reserved":{"sandboxes":boxes.len(),"cpu":boxes.values().map(|b|u64::from(b.cpu)).sum::<u64>(),
+                    "memory_mb":boxes.values().map(|b|u64::from(b.ram)).sum::<u64>()},
+                    "limits":{"sandboxes":c.limits.max_sandboxes,"cpu":c.limits.max_cpu,"memory_mb":c.limits.max_memory_mb,
+                    "disk_gb":c.limits.disk_quota_gb,"volume_bytes":c.volume_quota}})).into_response())
+            }
+            ("DELETE", ["v1", "templates", key]) => {
+                let _guard = self.admission.lock().await;
+                if self.boxes.lock().await.values().any(|b| b.template == *key) {
+                    return Err(err(409, "template_in_use", "Template in use"));
+                }
                 self.templates.handle(req).await
             }
-            ("DELETE", ["v1", "volumes", name]) if c.backend == "docker" => {
-                let boxes = self.boxes.lock().await;
-                self.volumes
-                    .handle(req, sandbox::busy(&boxes, name, false))
-                    .await
+            (_, ["v1", "templates", ..]) => self.templates.handle(req).await,
+            ("GET", ["v1", "volumes", name, "mounts"]) if c.backend == "docker" => {
+                self.volume_mounts(name).await
+            }
+            ("DELETE", ["v1", "volumes", name]) | ("POST", ["v1", "volumes", name, "restore"])
+                if c.backend == "docker" =>
+            {
+                let _guard = self.admission.lock().await;
+                let in_use = sandbox::busy(&*self.boxes.lock().await, name, false);
+                self.volumes.handle(req, in_use).await
             }
             (_, ["v1", "volumes", ..]) if c.backend == "docker" => {
                 self.volumes.handle(req, false).await
+            }
+            ("POST" | "PATCH" | "DELETE", ["v1", "sandboxes", rest @ ..])
+                if !matches!(rest.get(1), Some(&"exec" | &"files")) =>
+            {
+                // A disconnected client must not cancel a partially committed transition.
+                let app = self.clone();
+                self.lifecycle
+                    .spawn(async move {
+                        let parts = path
+                            .trim_start_matches('/')
+                            .split('/')
+                            .skip(2)
+                            .collect::<Vec<_>>();
+                        app.sandboxes(req, &parts).await
+                    })
+                    .await
+                    .map_err(|_| err(500, "lifecycle_failed", "Sandbox operation interrupted"))?
             }
             (_, ["v1", "sandboxes", rest @ ..]) => self.sandboxes(req, rest).await,
             _ => Err(unsupported()),

@@ -1,4 +1,8 @@
-use crate::{ApiError, Config, Result, docker, err, id, query, read_json, unsupported};
+mod history;
+mod upload;
+mod writes;
+
+use crate::{ApiError, Config, Result, docker, err, id, query, read_json, save_json, unsupported};
 use axum::{
     Json,
     body::Body,
@@ -11,23 +15,27 @@ use futures_util::StreamExt;
 use rustix::fs::{Mode, OFlags, fstatvfs, mkdirat, openat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, Metadata, Permissions},
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, ErrorKind, Seek, SeekFrom},
     os::{
         fd::AsRawFd,
         unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
+    sync::Arc,
 };
+use tempfile::NamedTempFile;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::Mutex,
+    sync::{Mutex, Semaphore},
 };
 use tokio_util::io::ReaderStream;
 
-const MOUNT_LIMIT: usize = 32;
+pub(crate) const MOUNT_LIMIT: usize = 32;
 const FILE_LIMIT: u64 = 64 << 20;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -37,9 +45,9 @@ pub struct MountRequest {
     #[serde(default)]
     pub share: String,
     #[serde(default)]
-    subdir: String,
+    pub(crate) subdir: String,
     #[serde(default)]
-    read_only: bool,
+    pub(crate) read_only: bool,
     required: Option<bool>,
     #[serde(default, rename = "ref")]
     reference: String,
@@ -52,14 +60,19 @@ pub struct Mounts {
     pub failures: Vec<Value>,
 }
 
+#[derive(Clone)]
 pub struct Volumes {
     dir: PathBuf,
-    change: Mutex<()>,
+    locks: Arc<[Arc<Mutex<()>>; 64]>,
+    transfers: Arc<Semaphore>,
+    quota: u64,
 }
 
 struct Volume {
     id: String,
     root: PathBuf,
+    block: bool,
+    quota: u64,
 }
 
 fn valid_name(name: &str) -> bool {
@@ -85,7 +98,9 @@ fn relative(path: &str) -> Option<&str> {
     let path = path.strip_prefix('/').unwrap_or(path);
     (path.len() < 4096
         && !path.contains('\0')
-        && path.split('/').all(|s| !matches!(s, "" | "." | "..")))
+        && path
+            .split('/')
+            .all(|s| s.len() <= 255 && !matches!(s, "" | "." | "..")))
     .then_some(path)
 }
 
@@ -94,7 +109,12 @@ fn descriptor(file: &File) -> PathBuf {
 }
 
 // Each guest-controlled component is opened relative to its pinned parent without following links.
-fn directory(root: &Path, path: &str, create: bool) -> io::Result<File> {
+pub(crate) fn directory(root: &Path, path: &str, create: bool) -> io::Result<File> {
+    let path = if path.is_empty() {
+        path
+    } else {
+        relative(path).ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?
+    };
     let mut parent = File::open(root)?;
     for part in path.split_terminator('/') {
         if create
@@ -147,8 +167,31 @@ impl Volumes {
             .create(&dir)?;
         Ok(Self {
             dir,
-            change: Mutex::new(()),
+            locks: Arc::new(std::array::from_fn(|_| Arc::new(Mutex::new(())))),
+            transfers: Arc::new(Semaphore::new(16)),
+            quota: c.volume_quota,
         })
+    }
+
+    async fn lock(&self, name: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let mut h = DefaultHasher::new();
+        name.hash(&mut h);
+        self.locks[h.finish() as usize % self.locks.len()]
+            .clone()
+            .lock_owned()
+            .await
+    }
+
+    pub async fn live_path(&self, req: &MountRequest) -> Result<PathBuf> {
+        if !valid_name(&req.volume) {
+            return Err(missing());
+        }
+        let _lock = self.lock(&req.volume).await;
+        let v = self.lookup(&req.volume)?.ok_or_else(missing)?;
+        if v.block && req.share == "node" {
+            return Err(private_only());
+        }
+        Ok(v.root)
     }
 
     fn lookup(&self, name: &str) -> Result<Option<Volume>> {
@@ -166,28 +209,38 @@ impl Volumes {
         }
         Ok(Some(Volume {
             root: parent.join(&id),
+            block: parent.join("block").try_exists()?,
+            quota: self.quota,
             id,
         }))
     }
 
-    fn create(&self, name: &str) -> Result<Volume> {
+    fn create(&self, name: &str, block: bool) -> Result<Volume> {
         let temp = tempfile::tempdir_in(&self.dir)?;
         fs::set_permissions(temp.path(), Permissions::from_mode(0o700))?;
         let id = format!("vol_{}", id());
         let root = temp.path().join(&id);
         fs::create_dir(&root)?;
         // The guest UID can differ from the service UID. Only the inner directory is mounted.
-        fs::set_permissions(root, Permissions::from_mode(0o777))?;
+        fs::set_permissions(&root, Permissions::from_mode(0o777))?;
         fs::write(temp.path().join("id"), &id)?;
+        if block {
+            fs::write(temp.path().join("block"), [])?;
+        }
+        let mut volume = Volume {
+            id,
+            root,
+            block,
+            quota: self.quota,
+        };
+        volume.record("init", 0, 0, None)?;
         let parent = self.dir.join(name);
         fs::rename(temp.path(), &parent)?;
-        Ok(Volume {
-            root: parent.join(&id),
-            id,
-        })
+        volume.root = parent.join(&volume.id);
+        Ok(volume)
     }
 
-    pub fn mounts(&self, req: &BTreeMap<String, MountRequest>) -> Result<Mounts> {
+    pub async fn mounts(&self, req: &BTreeMap<String, MountRequest>) -> Result<Mounts> {
         if req.len() > MOUNT_LIMIT {
             return Err(err(400, "invalid_volume", "Too many volume mounts"));
         }
@@ -205,6 +258,8 @@ impl Volumes {
             if !valid_name(&m.volume)
                 || !target.starts_with('/')
                 || target == "/"
+                || target == "/.sandport"
+                || target.starts_with("/.sandport/")
                 || relative(target).is_none()
                 || !mount_safe(target)
                 || !mount_safe(sub)
@@ -213,7 +268,16 @@ impl Volumes {
             {
                 return Err(invalid());
             }
+            let _lock = self.lock(&m.volume).await;
             let found = self.lookup(&m.volume)?;
+            if found.as_ref().is_some_and(|v| v.block) && m.share == "node" {
+                return Err(private_only());
+            }
+            if out.mounts.iter().any(|other| {
+                other["volume_name"] == m.volume && (other["share"] != "node" || m.share != "node")
+            }) {
+                return Err(err(409, "volume_busy", "Volume already mounted"));
+            }
             let code = if found.is_none() {
                 "volume_not_found"
             } else {
@@ -257,67 +321,79 @@ impl Volumes {
     }
 
     pub async fn handle(&self, req: Request, busy: bool) -> Result<Response> {
-        let uri = req.uri().clone();
-        let tail = uri
+        let path = req
+            .uri()
             .path()
-            .strip_prefix("/v1/volumes/")
+            .strip_prefix("/v1/volumes")
             .ok_or_else(unsupported)?;
-        let method = req.method().clone();
+        let method = req.method().as_str().to_string();
+        let create = method == "POST" && path.is_empty();
+        let tail = path.strip_prefix('/').unwrap_or_default();
         if method == "GET" && tail == "limits" {
-            return Ok(Json(json!({
-                "node_share": true, "max_total_mounts_per_sandbox": MOUNT_LIMIT,
-                "max_mounts_per_sandbox": MOUNT_LIMIT
-            }))
-            .into_response());
+            let mut limits = json!({"node_share":true, "max_total_mounts_per_sandbox":MOUNT_LIMIT,
+                "max_mounts_per_sandbox":MOUNT_LIMIT, "max_file_bytes":upload::MAX_BYTES,
+                "single_put_max_bytes":FILE_LIMIT});
+            if self.quota > 0 {
+                limits["max_bytes_per_volume"] = self.quota.into();
+            }
+            return Ok(Json(limits).into_response());
         }
         let (name, action) = tail.split_at(tail.find('/').unwrap_or(tail.len()));
-        if !valid_name(name) {
+        let mut name = name.to_owned();
+        let action = action.to_owned();
+        let q = query(&req);
+        let headers = req.headers().clone();
+        // Pin mutations to the volume identity even if the name is reused during a slow upload.
+        let original = if !action.is_empty() && method != "GET" {
+            if !valid_name(&name) {
+                return Err(invalid());
+            }
+            let _guard = self.lock(&name).await;
+            Some(self.lookup(&name)?.ok_or_else(missing)?.id)
+        } else {
+            None
+        };
+        let mut permit = None;
+        let mut file = None;
+        let body = if method == "PUT"
+            && (action == "/files/content" || action.starts_with("/files/upload/"))
+        {
+            let limit = if action == "/files/content" {
+                FILE_LIMIT
+            } else {
+                upload::BLOCK
+            };
+            let Ok(ticket) = self.transfers.clone().try_acquire_owned() else {
+                return Ok(transfer_refused());
+            };
+            permit = Some(ticket);
+            file = Some(writes::stage(req, &self.dir, limit).await?);
+            Value::Null
+        } else if matches!(method.as_str(), "POST" | "PUT") {
+            read_json(req, action.is_empty() || action.ends_with("/commit")).await?
+        } else {
+            Value::Null
+        };
+        if create {
+            name = body["name"].as_str().unwrap_or_default().into();
+        }
+        if !valid_name(&name) {
             return Err(err(400, "invalid_name", "Invalid volume name"));
         }
-        match (method.as_str(), action) {
-            ("GET", "/files" | "/files/content" | "/files/stat")
-            | ("PUT", "/files/content")
-            | ("DELETE", "/files")
-            | ("POST", "/files/folder") => {
-                return self
-                    .lookup(name)?
-                    .ok_or_else(missing)?
-                    .files(req, action)
-                    .await;
-            }
-            ("GET", "" | "/health") | ("PUT" | "DELETE", "") => {}
-            _ => return Err(unsupported()),
+        let lock = self.lock(&name).await;
+        let found = self.lookup(&name)?;
+        if original.is_some_and(|id| found.as_ref().is_none_or(|v| v.id != id)) {
+            return Err(missing());
         }
-
-        let missing_ok = query(&req).get("missing_ok").is_some_and(|v| v == "true");
-        if method == "PUT" {
-            let options: BTreeMap<String, Value> = read_json(req, true).await?;
-            if options
-                .iter()
-                .any(|(k, v)| k != "sync_mode" && !(k == "type" && v == "sharedfs"))
-            {
-                return Err(err(
-                    422,
-                    "unsupported_volume_option",
-                    "Only live shared filesystems are supported",
-                ));
-            }
-        }
-        let _guard = self.change.lock().await;
-        let (volume, status) = match self.lookup(name)? {
-            Some(v) => (v, StatusCode::OK),
-            None if method == "PUT" => (self.create(name)?, StatusCode::CREATED),
-            None if method == "DELETE" && missing_ok => {
+        if method == "DELETE" && action.is_empty() {
+            if found.is_none() && q.get("missing_ok").is_some_and(|s| s == "true") {
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
-            None => return Err(missing()),
-        };
-        let parent = self.dir.join(name);
-        if method == "DELETE" {
+            let volume = found.ok_or_else(missing)?;
             if busy {
-                return Err(err(409, "volume_busy", "Volume is mounted"));
+                return Err(mounted());
             }
-            if parent.join(".docker").try_exists()? {
+            if volume.parent().join(".docker").try_exists()? {
                 docker(&["volume", "rm", "-f", &format!("sandport-{}", volume.id)])
                     .await
                     .map_err(|_| {
@@ -328,24 +404,101 @@ impl Volumes {
                         )
                     })?;
             }
-            tokio::fs::remove_dir_all(parent).await?;
+            // Remove the name before asynchronous garbage collection can be interrupted.
+            let trash = tempfile::tempdir_in(&self.dir)?;
+            fs::rename(volume.parent(), trash.path().join("deleted"))?;
+            tokio::task::spawn_blocking(move || trash.close())
+                .await
+                .map_err(|_| storage_error())??;
             return Ok(StatusCode::NO_CONTENT.into_response());
         }
-        let root = File::open(&volume.root)?;
-        if action == "/health" {
-            return Ok(
-                Json(json!({"volume_id":volume.id,"status":"ok","reason":null})).into_response(),
-            );
-        }
-        let storage = fstatvfs(&root).map_err(io::Error::from)?;
-        let updated = DateTime::<Utc>::from(root.metadata()?.modified()?);
-        let created = DateTime::<Utc>::from(fs::metadata(parent.join("id"))?.modified()?);
-        let body = json!({
-            "id": volume.id, "name": name, "kind": "volume", "type": "sharedfs",
-            "temporary": false, "size_limit_bytes": storage.f_blocks.saturating_mul(storage.f_frsize),
-            "head_commit_id": null, "last_commit_at": null, "updated_at": updated, "created_at": created
-        });
-        Ok((status, Json(body)).into_response())
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            // Keep the lock in the worker if a client disconnects mid-commit.
+            let _guard = (lock, permit);
+            if action.is_empty() && (method == "PUT" || create) {
+                let opts: Open = serde_json::from_value(body)?;
+                if opts.region.as_deref().is_some_and(|r| r != "local")
+                    || opts.temporary
+                    || (!create && (opts.name.is_some() || opts.if_exists.is_some()))
+                {
+                    return Err(err(
+                        422,
+                        "unsupported_volume_option",
+                        "Only persistent local volumes are supported",
+                    ));
+                }
+                if !matches!(opts.if_exists.as_deref(), None | Some("open" | "error")) {
+                    return Err(invalid());
+                }
+                let block = match (opts.kind.as_deref(), opts.sync_mode.as_deref()) {
+                    (Some("block"), None) | (None, Some("git")) => true,
+                    (Some("sharedfs"), None) | (None, None | Some("drive")) => false,
+                    _ => return Err(invalid()),
+                };
+                let (volume, status) = match found {
+                    Some(_) if create && opts.if_exists.as_deref() != Some("open") => {
+                        return Err(err(409, "volume_exists", "Volume already exists"));
+                    }
+                    Some(v) if opts.kind.is_some() && v.block != block => {
+                        return Err(err(
+                            409,
+                            "volume_type_mismatch",
+                            "Volume type cannot be changed",
+                        ));
+                    }
+                    Some(v) => (v, StatusCode::OK),
+                    None => (store.create(&name, block)?, StatusCode::CREATED),
+                };
+                return Ok((status, Json(volume.info(&name, false)?)).into_response());
+            }
+            let v = found.ok_or_else(missing)?;
+            let method = method.as_str();
+            let action = action.as_str();
+            if method != "GET" && q.contains_key("at") {
+                return Err(invalid());
+            }
+            if headers.contains_key(header::IF_MATCH)
+                && !(method == "PUT" && action == "/files/content")
+            {
+                return Err(unsupported());
+            }
+            match (method, action) {
+                ("GET", "") => Ok(Json(v.info(&name, false)?).into_response()),
+                ("GET", "/health") => {
+                    Ok(Json(json!({"volume_id":v.id,"status":"ok","reason":null})).into_response())
+                }
+                ("GET", "/usage") => Ok(Json(v.info(&name, true)?).into_response()),
+                ("GET", "/files" | "/files/stat" | "/files/content" | "/files/usage") => {
+                    v.read(action, &q, &headers)
+                }
+                ("GET", "/commits") => v.commits(&q),
+                ("GET", path) if path.starts_with("/commits/") => {
+                    Ok(Json(v.commit_info(&path[9..])?).into_response())
+                }
+                ("POST", "/restore") if busy => Err(mounted()),
+                ("POST", "/restore") => v.restore(body),
+                _ if action == "/files/upload" || action.starts_with("/files/upload/") => {
+                    v.upload(method, action, body, file, &headers)
+                }
+                ("PUT", "/files/content") => v.write_file(&q, &headers, file.unwrap()),
+                ("DELETE", "/files") => v.remove(&q),
+                ("POST", "/files/folder") => v.folder(body),
+                ("POST", "/files/move") => v.move_file(body),
+                _ => Err(unsupported()),
+            }
+        })
+        .await
+        .map_err(|_| storage_error())?
+        .or_else(|e| match e.code {
+            "transfer_limit_exceeded" => Ok(transfer_refused()),
+            "quota_exceeded" => Ok((
+                StatusCode::FORBIDDEN,
+                Json(json!({"code":e.code,"error":e.message,"limit":"bytes","max":self.quota})),
+            )
+                .into_response()),
+            _ => Err(e),
+        })
     }
 }
 
@@ -358,138 +511,146 @@ impl Volume {
         Ok(())
     }
 
-    async fn files(self, req: Request, action: &str) -> Result<Response> {
-        let q = query(&req);
-        if ["at", "mode", "mtime_ms"]
-            .iter()
-            .any(|k| q.contains_key(*k))
-            || req.headers().contains_key(header::IF_MATCH)
-        {
-            return Err(unsupported());
-        }
-        let method = req.method().clone();
-        let invalid_path = || err(400, "invalid_path", "Invalid volume path");
-        if action == "/files/folder" {
-            #[derive(Deserialize)]
-            struct Folder {
-                path: String,
-            }
-            let folder: Folder = read_json(req, false).await?;
-            let path = relative(&folder.path)
-                .filter(|p| !p.is_empty())
-                .ok_or_else(invalid_path)?;
-            directory(&self.root, path, true).map_err(file_error)?;
-            return Ok((
-                StatusCode::CREATED,
-                Json(json!({"path":format!("/{path}"),"outcome":"created"})),
-            )
-                .into_response());
-        }
-        let list = method == "GET" && action == "/files";
-        let raw = q
-            .get("path")
-            .map(String::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(if list { "/" } else { "" });
-        let path = relative(raw).ok_or_else(invalid_path)?;
-        let absolute = format!("/{path}");
-        let recursive = q.get("recursive").is_some_and(|s| s == "true");
-        if list {
-            let dir = directory(&self.root, path, false).map_err(file_error)?;
-            let response =
-                tokio::task::spawn_blocking(move || listing(dir, &absolute, &q, recursive))
-                    .await
-                    .map_err(|_| err(500, "volume_storage_error", "Unable to list files"))??;
-            return Ok(Json(response).into_response());
-        }
-        if path.is_empty() {
-            if action != "/files/stat" {
-                return Err(invalid_path());
-            }
-            return Ok(
-                Json(entry("/", &fs::metadata(&self.root).map_err(file_error)?)).into_response(),
-            );
-        }
-        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
-        if method == "PUT" {
-            let overwrite = q.get("overwrite").is_some_and(|s| s == "true");
-            let size = self.put(parent, name, req, overwrite).await?;
-            return Ok((
-                StatusCode::CREATED,
-                Json(json!({"path":absolute, "size":size})),
-            )
-                .into_response());
-        }
-        let dir = directory(&self.root, parent, false).map_err(file_error)?;
-        let target = descriptor(&dir).join(name);
-        if method == "DELETE" {
-            if fs::symlink_metadata(&target).map_err(file_error)?.is_dir() {
-                if recursive {
-                    // Keep the parent descriptor alive even if the request disconnects.
-                    tokio::task::spawn_blocking(move || {
-                        let _pin = dir;
-                        fs::remove_dir_all(target)
-                    })
-                    .await
-                    .map_err(|_| err(500, "volume_storage_error", "Unable to delete folder"))?
-                    .map_err(file_error)?;
-                } else {
-                    fs::remove_dir(&target).map_err(file_error)?;
-                }
-            } else {
-                fs::remove_file(&target).map_err(file_error)?;
-            }
-            return Ok(Json(json!({"path":absolute, "outcome":"removed"})).into_response());
-        }
-        if action == "/files/stat" {
-            return Ok(Json(entry(
-                &absolute,
-                &fs::symlink_metadata(&target).map_err(file_error)?,
-            ))
-            .into_response());
-        }
-        let range = req
-            .headers()
-            .get(header::RANGE)
-            .map(|h| h.to_str().unwrap_or_default());
-        content(&dir, name, range)
+    fn parent(&self) -> &Path {
+        self.root.parent().unwrap()
     }
 
-    async fn put(&self, parent: &str, name: &str, req: Request, overwrite: bool) -> Result<u64> {
-        let too_large = || err(413, "payload_too_large", "Maximum file size is 64 MiB");
-        if req
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|h| h.to_str().ok()?.parse::<u64>().ok())
-            .is_some_and(|n| n > FILE_LIMIT)
-        {
-            return Err(too_large());
-        }
-        // Keep the staging file outside guest control until publication into a pinned directory.
-        let temp = tempfile::NamedTempFile::new_in(self.root.parent().unwrap())?;
-        let mut writer = tokio::fs::File::from_std(temp.reopen()?);
-        let mut body = req.into_body().into_data_stream();
-        let mut size = 0;
-        while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|_| err(400, "upload_error", "Unable to read upload"))?;
-            size += chunk.len() as u64;
-            if size > FILE_LIMIT {
-                return Err(too_large());
-            }
-            writer.write_all(&chunk).await?;
-        }
-        writer.flush().await?;
-        temp.as_file()
-            .set_permissions(Permissions::from_mode(0o666))?;
-        let dir = directory(&self.root, parent, true).map_err(file_error)?;
-        let dest = descriptor(&dir).join(name);
-        if overwrite {
-            fs::rename(temp.path(), dest).map_err(file_error)?;
+    fn read(
+        &self,
+        action: &str,
+        q: &HashMap<String, String>,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<Response> {
+        let at = q.get("at").filter(|s| *s != "head");
+        let commit = match at {
+            Some(id) => self.commit_info(id)?,
+            None => self.head()?,
+        };
+        let (root, versions) = if at.is_some() {
+            self.snapshot(&commit)?
         } else {
-            fs::hard_link(temp.path(), dest).map_err(file_error)?;
+            (self.root.clone(), HashMap::new())
+        };
+        let list = action == "/files";
+        let path =
+            relative(
+                q.get("path")
+                    .map(String::as_str)
+                    .unwrap_or(if list { "/" } else { "" }),
+            )
+            .ok_or_else(invalid_path)?;
+        let full = format!("/{path}");
+        if list {
+            let dir = directory(&root, path, false).map_err(file_error)?;
+            let mut result = listing(
+                dir,
+                &full,
+                q,
+                q.get("recursive").is_some_and(|s| s == "true"),
+            )?;
+            result["commit_id"] = commit["id"].clone();
+            if let Some(rows) = result["entries"].as_array_mut() {
+                for row in rows {
+                    if let Some(version) = versions.get(row["path"].as_str().unwrap_or_default()) {
+                        row["version"] = version.clone().into();
+                    }
+                }
+            }
+            return Ok(Json(result).into_response());
         }
-        Ok(size)
+        if action == "/files/usage" {
+            return Ok(
+                Json(history::usage(&root, path, &commit["id"], self.quota)?).into_response(),
+            );
+        }
+        let (parent, name) = split(path);
+        let dir = directory(&root, parent, false).map_err(file_error)?;
+        let version = versions.get(&full);
+        if action == "/files/stat" {
+            let meta = fs::symlink_metadata(descriptor(&dir).join(name)).map_err(file_error)?;
+            let mut row = entry(&full, &meta);
+            if let Some(version) = version {
+                row["version"] = version.clone().into();
+            }
+            row["commit_id"] = commit["id"].clone();
+            if q.get("include").is_some_and(|v| v == "usage") {
+                row["usage"] = history::usage(&root, path, &commit["id"], self.quota)?;
+            }
+            return Ok(Json(row).into_response());
+        }
+        if path.is_empty() {
+            return Err(invalid_path());
+        }
+        let range = headers
+            .get(header::RANGE)
+            .map(|h| h.to_str().unwrap_or_default());
+        content(&dir, name, range, version.map(String::as_str))
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Open {
+    name: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    temporary: bool,
+    if_exists: Option<String>,
+    sync_mode: Option<String>,
+    region: Option<String>,
+}
+
+fn transfer_refused() -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, "1")],
+        Json(json!({"code":"transfer_limit_exceeded","error":"Too many pending uploads"})),
+    )
+        .into_response()
+}
+
+fn invalid() -> ApiError {
+    err(400, "invalid_request", "Invalid volume request")
+}
+fn invalid_path() -> ApiError {
+    err(400, "invalid_path", "Invalid volume path")
+}
+fn mounted() -> ApiError {
+    err(409, "volume_busy", "Volume is mounted")
+}
+fn private_only() -> ApiError {
+    err(
+        409,
+        "private_volume",
+        "Block workspaces require a private mount",
+    )
+}
+fn storage_error() -> ApiError {
+    err(500, "volume_storage_error", "Unable to access volume state")
+}
+fn split(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+fn file_path(path: &str) -> Result<&str> {
+    relative(path)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(invalid_path)
+}
+fn version(meta: &Metadata) -> String {
+    let mut sha = Sha256::new();
+    for n in [
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.ctime() as u64,
+        meta.ctime_nsec() as u64,
+        meta.mtime() as u64,
+        meta.mtime_nsec() as u64,
+    ] {
+        sha.update(n.to_le_bytes());
+    }
+    hex::encode(sha.finalize())
 }
 
 fn entry(path: &str, meta: &Metadata) -> Value {
@@ -504,6 +665,7 @@ fn entry(path: &str, meta: &Metadata) -> Value {
     };
     json!({
         "path": path, "type": kind, "size": meta.len(), "mode": meta.mode() & 0o777,
+        "version": meta.is_file().then(||version(meta)), "uid":meta.uid(), "gid":meta.gid(),
         "mtime": meta.mtime().saturating_mul(1000).saturating_add(meta.mtime_nsec() / 1_000_000)
     })
 }
@@ -597,7 +759,12 @@ fn interval(range: &str, len: u64) -> Option<(u64, u64)> {
     (start < end).then_some((start, end))
 }
 
-fn content(parent: &File, name: &str, range: Option<&str>) -> Result<Response> {
+fn content(
+    parent: &File,
+    name: &str,
+    range: Option<&str>,
+    stamp: Option<&str>,
+) -> Result<Response> {
     // O_PATH permits checking the exact inode before opening anything for I/O, including devices.
     let fd = File::from(
         openat(
@@ -616,6 +783,13 @@ fn content(parent: &File, name: &str, range: Option<&str>) -> Result<Response> {
     let mut builder = Response::builder()
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::ACCEPT_RANGES, "bytes")
+        .header(
+            header::ETAG,
+            format!(
+                "\"{}\"",
+                stamp.map(str::to_string).unwrap_or_else(|| version(&info))
+            ),
+        )
         .header(
             header::LAST_MODIFIED,
             DateTime::<Utc>::from(info.modified()?)
@@ -647,188 +821,4 @@ fn content(parent: &File, name: &str, range: Option<&str>) -> Result<Response> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::body::to_bytes;
-    use std::os::unix::fs::symlink;
-
-    fn fixture() -> (tempfile::TempDir, Volumes) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Volumes {
-            dir: dir.path().to_path_buf(),
-            change: Mutex::new(()),
-        };
-        (dir, store)
-    }
-
-    fn request(method: &str, suffix: &str, data: &'static str) -> Request {
-        Request::builder()
-            .method(method)
-            .uri(format!("/v1/volumes/demo{suffix}"))
-            .body(Body::from(data))
-            .unwrap()
-    }
-
-    async fn call(store: &Volumes, req: Request, status: u16) -> String {
-        let response = store.handle(req, false).await.into_response();
-        assert_eq!(response.status(), status);
-        let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
-        String::from_utf8(bytes.to_vec()).unwrap()
-    }
-
-    #[tokio::test]
-    async fn files_are_atomic_paginated_and_range_readable() {
-        let (_temp, store) = fixture();
-        let data = call(&store, request("PUT", "", r#"{"sync_mode":"git"}"#), 201).await;
-        let reopened = call(&store, request("PUT", "", ""), 200).await;
-        assert_eq!(data, reopened);
-        call(
-            &store,
-            request("POST", "/files/folder", r#"{"path":"/docs"}"#),
-            201,
-        )
-        .await;
-        let note = "/files/content?path=/docs/note";
-        call(&store, request("PUT", note, "hello"), 201).await;
-        call(&store, request("PUT", note, "clobber"), 409).await;
-        let mut req = request("PUT", &format!("{note}&overwrite=true"), "another");
-        req.headers_mut()
-            .insert(header::CONTENT_LENGTH, (FILE_LIMIT + 1).into());
-        call(&store, req, 413).await;
-        let mut streamed = request("PUT", &format!("{note}&overwrite=true"), "");
-        *streamed.body_mut() = Body::from(vec![0_u8; FILE_LIMIT as usize + 1]);
-        call(&store, streamed, 413).await;
-        assert_eq!(call(&store, request("GET", note, ""), 200).await, "hello");
-        call(
-            &store,
-            request("PUT", &format!("{note}&overwrite=true"), "bye"),
-            201,
-        )
-        .await;
-        for (range, status, expected) in [
-            ("bytes=1-2", 206, "ye"),
-            ("bytes=-1", 206, "e"),
-            ("bytes=3-", 416, ""),
-        ] {
-            let mut req = request("GET", note, "");
-            req.headers_mut()
-                .insert(header::RANGE, range.parse().unwrap());
-            assert_eq!(call(&store, req, status).await, expected);
-        }
-        let page = "/files?recursive=true&limit=1";
-        let first = call(&store, request("GET", page, ""), 200).await;
-        assert_eq!(
-            serde_json::from_str::<Value>(&first).unwrap()["next_cursor"],
-            "/docs"
-        );
-        let next = call(
-            &store,
-            request("GET", &format!("{page}&cursor=/docs"), ""),
-            200,
-        )
-        .await;
-        let next: Value = serde_json::from_str(&next).unwrap();
-        assert_eq!(next["entries"][0]["path"], "/docs/note");
-        assert!(next["next_cursor"].is_null());
-        assert_eq!(
-            store
-                .handle(request("DELETE", "", ""), true)
-                .await
-                .into_response()
-                .status(),
-            409
-        );
-        call(
-            &store,
-            request("DELETE", "/files?path=/docs&recursive=true", ""),
-            200,
-        )
-        .await;
-        call(&store, request("GET", note, ""), 404).await;
-        call(&store, request("DELETE", "", ""), 204).await;
-        call(&store, request("DELETE", "?missing_ok=true", ""), 204).await;
-    }
-
-    #[test]
-    fn cursor_resumes_after_nested_files_and_across_siblings() {
-        let (_temp, store) = fixture();
-        let volume = store.create("demo").unwrap();
-        fs::create_dir(volume.root.join("dir")).unwrap();
-        for path in ["x", "z", "a", "b", "dir/b", "dir/a", "dir/c"] {
-            fs::write(volume.root.join(path), []).unwrap();
-        }
-        let mut query = HashMap::from([("limit".to_string(), "2".to_string())]);
-        let mut names = vec![];
-        for _ in 0..4 {
-            let result = listing(File::open(&volume.root).unwrap(), "/", &query, true).unwrap();
-            for entry in result["entries"].as_array().unwrap() {
-                names.push(entry["path"].as_str().unwrap().to_owned());
-            }
-            let Some(cursor) = result["next_cursor"].as_str() else {
-                break;
-            };
-            query.insert("cursor".into(), cursor.into());
-        }
-        assert_eq!(
-            names,
-            ["/a", "/b", "/dir", "/dir/a", "/dir/b", "/dir/c", "/x", "/z"]
-        );
-    }
-
-    #[tokio::test]
-    async fn guest_paths_do_not_follow_links_or_inject_mount_options() {
-        let (temp, store) = fixture();
-        let volume = store.create("demo").unwrap();
-        let private = temp.path().join("outside");
-        fs::write(&private, "private").unwrap();
-        symlink(temp.path(), volume.root.join("external")).unwrap();
-        symlink(&private, volume.root.join("link")).unwrap();
-        for path in ["/../outside", "/external/outside", "/link"] {
-            call(
-                &store,
-                request("GET", &format!("/files/content?path={path}"), ""),
-                400,
-            )
-            .await;
-        }
-        call(
-            &store,
-            request("PUT", "/files/content?path=/external/foo", "bad"),
-            400,
-        )
-        .await;
-        assert!(!temp.path().join("foo").exists());
-        call(
-            &store,
-            request("PUT", "/files/content?path=/link&overwrite=true", "safe"),
-            201,
-        )
-        .await;
-        assert_eq!(fs::read_to_string(private).unwrap(), "private");
-        call(
-            &store,
-            request("DELETE", "/files?path=/&recursive=true", ""),
-            400,
-        )
-        .await;
-        for bad in [
-            "/../outside",
-            "/external",
-            "/external/sub",
-            "/bad,volume-opt=device=/home",
-        ] {
-            let req =
-                serde_json::from_value(json!({"/drive":{"volume":"demo","subdir":bad}})).unwrap();
-            assert!(store.mounts(&req).is_err());
-        }
-        let req = serde_json::from_value(json!({
-            "/drive":{"volume":"demo", "subdir":"/user/me", "read_only":true, "share":"node"},
-            "/other":{"volume":"missing","required":false}
-        }))
-        .unwrap();
-        let mounts = store.mounts(&req).unwrap();
-        assert_eq!(mounts.mounts.len(), 1);
-        assert_eq!(mounts.failures[0]["code"], "volume_not_found");
-        assert!(mounts.args[1].ends_with("volume-subpath=user/me,readonly"));
-    }
-}
+mod tests;

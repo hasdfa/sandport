@@ -1,3 +1,4 @@
+use crate::store::Store;
 use clap::Parser;
 use std::{
     fs::{self, File},
@@ -5,6 +6,7 @@ use std::{
     net::SocketAddr,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::PathBuf,
+    sync::Arc,
 };
 
 #[derive(Clone)]
@@ -18,12 +20,33 @@ pub struct Config {
     pub origin: String,
     pub builds: bool,
     pub internet: bool,
+    pub store: Arc<Store>,
+    pub limits: Limits,
+    pub volume_quota: u64,
+    pub live_mounts: bool,
+}
+
+#[derive(Clone, clap::Args)]
+pub struct Limits {
+    /// Maximum number of sandboxes including stopped and archived ones.
+    #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=4096))]
+    pub max_sandboxes: u32,
+    /// Total reserved Docker CPUs, including stopped sandboxes (0 disables).
+    #[arg(long, default_value_t = 0)]
+    pub max_cpu: u32,
+    /// Total reserved Docker memory in MiB (0 disables).
+    #[arg(long, default_value_t = 0)]
+    pub max_memory_mb: u32,
+    /// Limit new Docker writable layers in GiB. Requires overlay2 with XFS project quotas.
+    #[arg(long, default_value_t = 0)]
+    pub disk_quota_gb: u32,
 }
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "Sandport Linux sandbox API. Set SANDPORT_KEY to a fresh service secret."
+    about = "Sandport Linux sandbox API. Set SANDPORT_KEY to a fresh service secret.",
+    after_help = "Sandbox metadata uses embedded SQLite by default. Set SANDPORT_DATABASE_URL to a dedicated PostgreSQL connection URL to use PostgreSQL. Both modes also require a persistent --data directory."
 )]
 pub struct Args {
     /// Bind address for the management API and previews.
@@ -34,7 +57,7 @@ pub struct Args {
     origin: Option<String>,
     /// Private directory for persistent state and workspaces.
     #[arg(long, default_value = "./sandport-data")]
-    data: PathBuf,
+    pub data: PathBuf,
     /// Run containers with Docker or offline commands in local namespaces.
     #[arg(long, default_value="docker",value_parser=["local","docker"])]
     backend: String,
@@ -50,6 +73,23 @@ pub struct Args {
     /// Enable outbound networking for Docker sandboxes.
     #[arg(long)]
     internet: bool,
+    #[command(flatten)]
+    limits: Limits,
+    /// Maximum live bytes per volume for API writes (0 disables). Mounts require filesystem quotas.
+    #[arg(long, default_value_t = 0)]
+    volume_quota: u64,
+    /// Enable hot mounts under /drives on a dedicated Linux Docker host with mount privileges.
+    #[arg(long)]
+    live_mounts: bool,
+    /// Back up offline data to a new archive after stopping all writers.
+    #[arg(long, conflicts_with_all = ["restore","verify_backup"])]
+    pub backup: Option<PathBuf>,
+    /// Verify and restore an archive into a new or empty private data directory.
+    #[arg(long)]
+    pub restore: Option<PathBuf>,
+    /// Validate an offline backup without restoring it.
+    #[arg(long, conflicts_with = "restore")]
+    pub verify_backup: Option<PathBuf>,
     /// PEM certificate chain for HTTPS.
     #[arg(long, requires = "tls_key")]
     pub tls_cert: Option<PathBuf>,
@@ -58,15 +98,25 @@ pub struct Args {
     pub tls_key: Option<PathBuf>,
 }
 
-pub fn init(args: &Args, key: String) -> io::Result<(Config, File)> {
+pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Config, File)> {
     let invalid = |s| io::Error::new(io::ErrorKind::InvalidInput, s);
     if key.len() < 24 {
         return Err(invalid(
             "Set SANDPORT_KEY to a random secret of at least 24 characters",
         ));
     }
-    if args.backend == "local" && (args.builds || args.internet) {
-        return Err(invalid("Local supports neither builds nor internet access"));
+    if args.backend == "local"
+        && (args.builds
+            || args.internet
+            || args.live_mounts
+            || args.limits.max_cpu != 0
+            || args.limits.max_memory_mb != 0
+            || args.limits.disk_quota_gb != 0
+            || args.volume_quota != 0)
+    {
+        return Err(invalid(
+            "Docker is required for builds, networking, mounts and resource quotas",
+        ));
     }
     if args.backend == "local" && rustix::process::geteuid().is_root() {
         return Err(invalid("Local mode requires an unprivileged user"));
@@ -96,20 +146,7 @@ pub fn init(args: &Args, key: String) -> io::Result<(Config, File)> {
     {
         return Err(bad_origin());
     }
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&args.data)?;
-    let dir = fs::canonicalize(&args.data)?;
-    let meta = dir.metadata()?;
-    if !meta.is_dir()
-        || meta.mode() & 0o077 != 0
-        || meta.uid() != rustix::process::geteuid().as_raw()
-    {
-        return Err(invalid(
-            "Data directory must be private and owned by the service user",
-        ));
-    }
+    let (dir, lock) = lock_directory(args)?;
     let executable = std::env::current_exe()?;
     if args.backend == "docker"
         && [&dir, &executable].iter().any(|path| {
@@ -119,9 +156,7 @@ pub fn init(args: &Args, key: String) -> io::Result<(Config, File)> {
     {
         return Err(invalid("Unsafe Docker mount path"));
     }
-    let lock = File::open(&dir)?;
-    lock.try_lock()
-        .map_err(|_| invalid("Data directory is locked"))?;
+    let store = Arc::new(Store::connect(&dir, &args.backend, database).await?);
     Ok((
         Config {
             dir,
@@ -133,7 +168,63 @@ pub fn init(args: &Args, key: String) -> io::Result<(Config, File)> {
             origin,
             builds: args.builds,
             internet: args.internet,
+            store,
+            limits: args.limits.clone(),
+            volume_quota: args.volume_quota,
+            live_mounts: args.live_mounts,
         },
         lock,
     ))
+}
+
+pub fn lock_directory(args: &Args) -> io::Result<(PathBuf, File)> {
+    if args.backup.is_none() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&args.data)?;
+    }
+    let dir = fs::canonicalize(&args.data)?;
+    let meta = dir.metadata()?;
+    if !meta.is_dir()
+        || meta.mode() & 0o077 != 0
+        || meta.uid() != rustix::process::geteuid().as_raw()
+    {
+        return Err(io::Error::other(
+            "Data directory must be private and owned by the service user",
+        ));
+    }
+    let lock = File::open(&dir)?;
+    lock.try_lock()
+        .map_err(|_| io::Error::other("Data directory is locked"))?;
+    Ok((dir, lock))
+}
+
+#[cfg(test)]
+impl Config {
+    pub fn test(dir: PathBuf) -> Self {
+        let args = Args::parse_from([
+            "sandport",
+            "--builds",
+            "--origin",
+            "https://builder.example",
+        ]);
+        Self {
+            store: Arc::new(Store::Sqlite(
+                crate::store::Sqlite::open(&dir, "docker").unwrap(),
+            )),
+            dir,
+            executable: std::env::current_exe().unwrap(),
+            backend: args.backend,
+            key: crate::id(),
+            image: String::new(),
+            template: args.template,
+            origin: args.origin.unwrap(),
+            builds: true,
+            internet: false,
+            limits: args.limits,
+            volume_quota: 0,
+            live_mounts: false,
+        }
+    }
 }

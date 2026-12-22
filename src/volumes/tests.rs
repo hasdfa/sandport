@@ -1,0 +1,556 @@
+use super::*;
+use axum::body::to_bytes;
+use std::os::unix::fs::symlink;
+
+fn fixture() -> (tempfile::TempDir, Volumes) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Volumes {
+        dir: dir.path().to_path_buf(),
+        locks: Arc::new(std::array::from_fn(|_| Arc::new(Mutex::new(())))),
+        transfers: Arc::new(Semaphore::new(16)),
+        quota: 0,
+    };
+    (dir, store)
+}
+
+fn request(method: &str, suffix: &str, data: impl Into<Body>) -> Request {
+    Request::builder()
+        .method(method)
+        .uri(format!("/v1/volumes/demo{suffix}"))
+        .body(data.into())
+        .unwrap()
+}
+
+async fn call(store: &Volumes, req: Request, status: u16) -> String {
+    let response = store.handle(req, false).await.into_response();
+    let got = response.status();
+    let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+    let body = String::from_utf8(bytes.to_vec()).unwrap();
+    assert_eq!(got, status, "{body}");
+    body
+}
+
+#[tokio::test]
+async fn files_are_atomic_paginated_and_range_readable() {
+    let (_temp, store) = fixture();
+    let data = call(&store, request("PUT", "", r#"{"sync_mode":"git"}"#), 201).await;
+    let reopened = call(&store, request("PUT", "", ""), 200).await;
+    assert_eq!(data, reopened);
+    call(
+        &store,
+        request("POST", "/files/folder", r#"{"path":"/docs"}"#),
+        201,
+    )
+    .await;
+    let note = "/files/content?path=/docs/note";
+    call(&store, request("PUT", note, "hello"), 201).await;
+    call(&store, request("PUT", note, "clobber"), 409).await;
+    let mut req = request("PUT", &format!("{note}&overwrite=true"), "another");
+    req.headers_mut()
+        .insert(header::CONTENT_LENGTH, (FILE_LIMIT + 1).into());
+    call(&store, req, 413).await;
+    let mut streamed = request("PUT", &format!("{note}&overwrite=true"), "");
+    *streamed.body_mut() = Body::from(vec![0_u8; FILE_LIMIT as usize + 1]);
+    call(&store, streamed, 413).await;
+    assert_eq!(call(&store, request("GET", note, ""), 200).await, "hello");
+    call(
+        &store,
+        request("PUT", &format!("{note}&overwrite=true"), "bye"),
+        201,
+    )
+    .await;
+    for (range, status, expected) in [
+        ("bytes=1-2", 206, "ye"),
+        ("bytes=-1", 206, "e"),
+        ("bytes=3-", 416, ""),
+    ] {
+        let mut req = request("GET", note, "");
+        req.headers_mut()
+            .insert(header::RANGE, range.parse().unwrap());
+        assert_eq!(call(&store, req, status).await, expected);
+    }
+    let page = "/files?recursive=true&limit=1";
+    let first = call(&store, request("GET", page, ""), 200).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&first).unwrap()["next_cursor"],
+        "/docs"
+    );
+    let next = call(
+        &store,
+        request("GET", &format!("{page}&cursor=/docs"), ""),
+        200,
+    )
+    .await;
+    let next: Value = serde_json::from_str(&next).unwrap();
+    assert_eq!(next["entries"][0]["path"], "/docs/note");
+    assert!(next["next_cursor"].is_null());
+    assert_eq!(
+        store
+            .handle(request("DELETE", "", ""), true)
+            .await
+            .into_response()
+            .status(),
+        409
+    );
+    call(
+        &store,
+        request("DELETE", "/files?path=/docs&recursive=true", ""),
+        200,
+    )
+    .await;
+    call(&store, request("GET", note, ""), 404).await;
+    call(&store, request("DELETE", "", ""), 204).await;
+    call(&store, request("DELETE", "?missing_ok=true", ""), 204).await;
+}
+
+#[test]
+fn cursor_resumes_after_nested_files_and_across_siblings() {
+    let (_temp, store) = fixture();
+    let volume = store.create("demo", false).unwrap();
+    fs::create_dir(volume.root.join("dir")).unwrap();
+    for path in ["x", "z", "a", "b", "dir/b", "dir/a", "dir/c"] {
+        fs::write(volume.root.join(path), []).unwrap();
+    }
+    let mut query = HashMap::from([("limit".to_string(), "2".to_string())]);
+    let mut names = vec![];
+    for _ in 0..4 {
+        let result = listing(File::open(&volume.root).unwrap(), "/", &query, true).unwrap();
+        for entry in result["entries"].as_array().unwrap() {
+            names.push(entry["path"].as_str().unwrap().to_owned());
+        }
+        let Some(cursor) = result["next_cursor"].as_str() else {
+            break;
+        };
+        query.insert("cursor".into(), cursor.into());
+    }
+    assert_eq!(
+        names,
+        ["/a", "/b", "/dir", "/dir/a", "/dir/b", "/dir/c", "/x", "/z"]
+    );
+}
+
+#[tokio::test]
+async fn guest_paths_do_not_follow_links_or_inject_mount_options() {
+    let (temp, store) = fixture();
+    let volume = store.create("demo", false).unwrap();
+    let private = temp.path().join("outside");
+    fs::write(&private, "private").unwrap();
+    symlink(temp.path(), volume.root.join("external")).unwrap();
+    symlink(&private, volume.root.join("link")).unwrap();
+    for path in ["/../outside", "/external/outside", "/link"] {
+        call(
+            &store,
+            request("GET", &format!("/files/content?path={path}"), ""),
+            400,
+        )
+        .await;
+    }
+    call(
+        &store,
+        request("PUT", "/files/content?path=/external/foo", "bad"),
+        400,
+    )
+    .await;
+    assert!(!temp.path().join("foo").exists());
+    call(
+        &store,
+        request("PUT", "/files/content?path=/link&overwrite=true", "safe"),
+        201,
+    )
+    .await;
+    assert_eq!(fs::read_to_string(private).unwrap(), "private");
+    call(
+        &store,
+        request("DELETE", "/files?path=/&recursive=true", ""),
+        400,
+    )
+    .await;
+    for bad in [
+        "/../outside",
+        "/external",
+        "/external/sub",
+        "/bad,volume-opt=device=/home",
+    ] {
+        let req = serde_json::from_value(json!({"/drive":{"volume":"demo","subdir":bad}})).unwrap();
+        assert!(store.mounts(&req).await.is_err());
+    }
+    let req = serde_json::from_value(json!({
+        "/drive":{"volume":"demo", "subdir":"/user/me", "read_only":true, "share":"node"},
+        "/other":{"volume":"missing","required":false}
+    }))
+    .unwrap();
+    let mounts = store.mounts(&req).await.unwrap();
+    assert_eq!(mounts.mounts.len(), 1);
+    assert_eq!(mounts.failures[0]["code"], "volume_not_found");
+    assert!(mounts.args[1].ends_with("volume-subpath=user/me,readonly"));
+}
+
+async fn json_call(store: &Volumes, req: Request, status: u16) -> Value {
+    serde_json::from_str(&call(store, req, status).await).unwrap()
+}
+
+#[tokio::test]
+async fn named_block_workspace_and_legacy_drives_reopen_with_their_mount_type() {
+    let (_temp, store) = fixture();
+    let create = || {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/volumes")
+            .body(Body::from(r#"{"name":"demo","type":"block"}"#))
+            .unwrap()
+    };
+    let volume = json_call(&store, create(), 201).await;
+    assert_eq!(volume["type"], "block");
+    call(&store, create(), 409).await;
+    let reopened = json_call(&store, request("PUT", "", r#"{"sync_mode":"git"}"#), 200).await;
+    assert_eq!(volume["id"], reopened["id"]);
+    call(&store, request("PUT", "", r#"{"type":"sharedfs"}"#), 409).await;
+    let mounts = |share: &str| {
+        serde_json::from_value(json!({"/workspace":{"volume":"demo","share":share}})).unwrap()
+    };
+    assert!(store.mounts(&mounts("private")).await.is_ok());
+    assert!(store.mounts(&mounts("node")).await.is_err());
+    call(&store, request("DELETE", "", ""), 204).await;
+    let drive = json_call(&store, request("PUT", "", r#"{"sync_mode":"drive"}"#), 201).await;
+    assert_ne!(drive["id"], volume["id"]);
+    assert_eq!(drive["type"], "sharedfs");
+    assert!(store.mounts(&mounts("node")).await.is_ok());
+}
+
+#[tokio::test]
+async fn conditional_writes_have_one_winner_and_history_is_immutable() {
+    let (_temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    let url = "/files/content?path=/work/file";
+    let first = json_call(
+        &store,
+        request(
+            "PUT",
+            &format!("{url}&mode=640&mtime_ms=1700000000000"),
+            "before",
+        ),
+        201,
+    )
+    .await;
+    let read = store.handle(request("GET", url, ""), false).await.unwrap();
+    let etag = read.headers()[header::ETAG].clone();
+    assert_eq!(etag.to_str().unwrap(), format!("{}", first["version"]));
+    let stat = json_call(
+        &store,
+        request("GET", "/files/stat?path=/work/file", ""),
+        200,
+    )
+    .await;
+    assert_eq!(stat["version"], first["version"]);
+    assert_eq!(stat["mtime"], 1700000000000u64);
+    assert_eq!(stat["mode"], 0o640);
+    let save = |data| {
+        let mut req = request("PUT", &format!("{url}&overwrite=true"), data);
+        req.headers_mut().insert(header::IF_MATCH, etag.clone());
+        store.handle(req, false)
+    };
+    let (a, b) = tokio::join!(save("one"), save("two"));
+    let mut status = [
+        a.into_response().status().as_u16(),
+        b.into_response().status().as_u16(),
+    ];
+    status.sort();
+    assert_eq!(status, [201, 412]);
+    let old = first["commit_id"].as_str().unwrap();
+    fs::write(v.root.join("work/file"), "guest edit").unwrap();
+    assert_eq!(
+        call(&store, request("GET", &format!("{url}&at={old}"), ""), 200).await,
+        "before"
+    );
+    let usage = json_call(&store, request("GET", "/files/usage?path=/work", ""), 200).await;
+    assert_eq!(usage["bytes"], 10);
+    assert_eq!(usage["files"], 1);
+    let restore = || request("POST", "/restore", json!({"to":old}).to_string());
+    assert_eq!(
+        store.handle(restore(), true).await.into_response().status(),
+        409
+    );
+    let restored = json_call(&store, restore(), 200).await;
+    assert_eq!(restored["kind"], "restore");
+    assert_eq!(call(&store, request("GET", url, ""), 200).await, "before");
+    let commits = json_call(&store, request("GET", "/commits?limit=1", ""), 200).await;
+    assert_eq!(commits["next_cursor"], restored["id"]);
+    let one = json_call(&store, request("GET", &format!("/commits/{old}"), ""), 200).await;
+    assert_eq!(one["logical_bytes"], 6);
+}
+
+#[tokio::test]
+async fn kortix_batch_checks_hashes_before_any_publication_and_retries_once() {
+    let (_temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    let bulk = vec![42u8; upload::BLOCK as usize];
+    let last = b"end";
+    let a = hex::encode(Sha256::digest(&bulk));
+    let b = hex::encode(Sha256::digest(last));
+    let plan = json!({"overwrite":true,"files":[
+        {"path":"/empty","size":0,"blocks":[]},
+        {"path":"/nested/full","size":bulk.len()*2+3,"blocks":[a,a,b]},
+        {"path":"/tail","size":3,"blocks":[b]}
+    ]});
+    let planned = json_call(
+        &store,
+        request("POST", "/files/upload", plan.to_string()),
+        200,
+    )
+    .await;
+    assert_eq!(planned["missing"].as_array().unwrap().len(), 2);
+    assert_eq!(planned["reserved_bytes"], bulk.len() + 3);
+    let url = format!("/files/upload/{}", planned["upload_id"].as_str().unwrap());
+    let put = |hash: &str| format!("{url}/blocks/{hash}");
+    let commit = || request("POST", &format!("{url}/commit"), "");
+    call(&store, request("PUT", &put(&a), bulk.clone()), 204).await;
+    call(&store, request("PUT", &put(&b), "bad"), 400).await;
+    call(&store, request("PUT", &put(&"0".repeat(64)), "end"), 400).await;
+    call(
+        &store,
+        request("PUT", &put(&a), vec![0u8; bulk.len() + 1]),
+        413,
+    )
+    .await;
+    call(&store, commit(), 409).await;
+    assert_eq!(fs::read_dir(&v.root).unwrap().count(), 0);
+    call(&store, request("PUT", &put(&b), "end"), 204).await;
+    let reopened = Volumes {
+        locks: Arc::new(std::array::from_fn(|_| Arc::new(Mutex::new(())))),
+        ..store.clone()
+    };
+    let (left, right) = tokio::join!(
+        json_call(&reopened, commit(), 200),
+        json_call(&reopened, commit(), 200)
+    );
+    assert_eq!(left["commit_id"], right["commit_id"]);
+    assert_eq!(left["head_commit_id"], left["commit_id"]);
+    assert_eq!(left["outcome"], "fast");
+    assert_eq!(fs::read(v.root.join("tail")).unwrap(), last);
+    assert_eq!(
+        fs::read(v.root.join("nested/full")).unwrap(),
+        [bulk.as_slice(), bulk.as_slice(), last].concat()
+    );
+    let info = json_call(&reopened, request("GET", "?include=usage", ""), 200).await;
+    assert_eq!(info["logical_bytes"], bulk.len() * 2 + 6);
+    assert_eq!(info["file_count"], 3);
+    assert_eq!(info["head_commit_id"], left["commit_id"]);
+    let usage = json_call(
+        &reopened,
+        request("GET", "/files/stat?path=/&include=usage", ""),
+        200,
+    )
+    .await;
+    assert_eq!(usage["type"], "dir");
+    assert_eq!(usage["usage"]["bytes"], info["logical_bytes"]);
+    assert!(
+        json_call(&reopened, request("GET", "/files/upload", ""), 200).await["uploads"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn quota_path_collisions_move_and_conditional_uploads_fail_closed() {
+    let (_temp, mut store) = fixture();
+    store.quota = 4;
+    let v = store.create("demo", false).unwrap();
+    let note = "/files/content?path=/file";
+    let write = json_call(&store, request("PUT", note, "1234"), 201).await;
+    let refusal = json_call(
+        &store,
+        request("PUT", "/files/content?path=/other", "5"),
+        403,
+    )
+    .await;
+    assert_eq!(refusal["code"], "quota_exceeded");
+    assert_eq!(refusal["max"], 4);
+    assert_eq!(refusal["limit"], "bytes");
+    let sha = hex::encode(Sha256::digest("12345"));
+    let plan = |body: Value| request("POST", "/files/upload", body.to_string());
+    call(
+        &store,
+        plan(json!({"files":[{"path":"/file","size":5,"blocks":[sha]}],"overwrite":true})),
+        403,
+    )
+    .await;
+    let empty = |path: &str| json!({"path":path,"size":0,"blocks":[]});
+    for path in ["/../bad", "/", "/x//nested", "/x/.", "/x/child", "x"] {
+        call(
+            &store,
+            plan(json!({"files":[empty("/x"),empty(path)]})),
+            400,
+        )
+        .await;
+    }
+    call(
+        &store,
+        plan(json!({"files":[{"path":"too-big","size":upload::MAX_BYTES+1,"blocks":[]}]})),
+        413,
+    )
+    .await;
+    let bound = json_call(
+        &store,
+        plan(json!({"files":[empty("/planned")],"base_id":write["commit_id"]})),
+        200,
+    )
+    .await;
+    let url = format!("/files/upload/{}", bound["upload_id"].as_str().unwrap());
+    call(
+        &store,
+        request("PUT", &format!("{note}&overwrite=true"), "1"),
+        201,
+    )
+    .await;
+    call(&store, request("POST", &format!("{url}/commit"), ""), 409).await;
+    assert!(!v.root.join("planned").exists());
+    call(&store, request("DELETE", &url, ""), 200).await;
+    call(
+        &store,
+        request(
+            "POST",
+            "/files/move",
+            r#"{"src":"/file","dst":"/new/place","overwrite":false}"#,
+        ),
+        200,
+    )
+    .await;
+    assert_eq!(fs::read(v.root.join("new/place")).unwrap(), b"1");
+    assert!(!v.root.join("file").exists());
+}
+
+#[tokio::test]
+async fn failed_snapshot_rolls_back_replacements_directories_and_removals() {
+    use std::os::unix::net::UnixListener;
+    let (_temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    fs::write(v.root.join("existing"), "old").unwrap();
+    fs::write(v.root.join("remove"), "keep").unwrap();
+    let _socket = UnixListener::bind(v.root.join("socket")).unwrap();
+    let plan = json!({"files":[{"path":"/existing","size":0,"blocks":[]},{"path":"/new/deep/file","size":0,"blocks":[]}],"removes":["/remove"],"overwrite":true});
+    let info = json_call(
+        &store,
+        request("POST", "/files/upload", plan.to_string()),
+        200,
+    )
+    .await;
+    call(
+        &store,
+        request(
+            "POST",
+            &format!(
+                "/files/upload/{}/commit",
+                info["upload_id"].as_str().unwrap()
+            ),
+            "",
+        ),
+        422,
+    )
+    .await;
+    assert_eq!(fs::read(v.root.join("existing")).unwrap(), b"old");
+    assert_eq!(fs::read(v.root.join("remove")).unwrap(), b"keep");
+    assert!(!v.root.join("new").exists());
+}
+
+#[tokio::test]
+async fn stale_upload_cannot_write_into_a_reused_name() {
+    let (_temp, store) = fixture();
+    store.create("demo", false).unwrap();
+    let (begin, started) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    let body = Body::from_stream(futures_util::stream::once(async move {
+        begin.send(()).unwrap();
+        wait.await.unwrap();
+        Ok::<_, io::Error>("old volume")
+    }));
+    let req = request("PUT", "/files/content?path=/late", body);
+    let old = store.clone();
+    let upload = tokio::spawn(async move { old.handle(req, false).await.into_response() });
+    started.await.unwrap();
+    call(&store, request("DELETE", "", ""), 204).await;
+    call(&store, request("PUT", "", ""), 201).await;
+    resume.send(()).unwrap();
+    assert_eq!(upload.await.unwrap().status(), 404);
+    call(&store, request("GET", "/files/content?path=/late", ""), 404).await;
+}
+
+#[tokio::test]
+async fn protected_paths_pending_upload_limits_and_expiry() {
+    let (_temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    for target in ["/.sandport", "/.sandport/bin"] {
+        let mounts = serde_json::from_value(json!({target:{"volume":"demo"}})).unwrap();
+        assert!(store.mounts(&mounts).await.is_err());
+    }
+    assert!(directory(&v.root, "../", false).is_err());
+    assert!(directory(&v.root, "a/../outside", true).is_err());
+    let plan = || {
+        request(
+            "POST",
+            "/files/upload",
+            r#"{"files":[{"path":"/empty","size":0,"blocks":[]}]}"#,
+        )
+    };
+    let first = json_call(&store, plan(), 200).await;
+    for _ in 1..16 {
+        call(&store, plan(), 200).await;
+    }
+    let refusal = store.handle(plan(), false).await.unwrap();
+    assert_eq!(refusal.status(), 429);
+    assert_eq!(refusal.headers()[header::RETRY_AFTER], "1");
+    let id = first["upload_id"].as_str().unwrap();
+    let dir = v.parent().join(id);
+    let info = dir.join("reservation.json");
+    let mut metadata: Value = serde_json::from_slice(&fs::read(&info).unwrap()).unwrap();
+    metadata["expires_at"] = json!(Utc::now() - chrono::Duration::minutes(1));
+    save_json(&info, &metadata).unwrap();
+    call(&store, plan(), 200).await;
+    assert!(!dir.exists());
+    call(
+        &store,
+        request("POST", &format!("/files/upload/{id}/commit"), ""),
+        404,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn retained_history_and_live_writes_never_share_file_data() {
+    let (_temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    let note = "/files/content?path=/note";
+    let first = json_call(&store, request("PUT", note, "snapshot"), 201).await;
+    let second = json_call(
+        &store,
+        request("PUT", "/files/content?path=/other", "second"),
+        201,
+    )
+    .await;
+    fs::write(v.root.join("note"), "edited while mounted").unwrap();
+    for rev in [&first, &second] {
+        let path = format!("{note}&at={}", rev["commit_id"].as_str().unwrap());
+        assert_eq!(
+            call(&store, request("GET", &path, ""), 200).await,
+            "snapshot"
+        );
+    }
+    for _ in 0..32 {
+        call(
+            &store,
+            request("PUT", "/files/content?path=/other&overwrite=true", "x"),
+            201,
+        )
+        .await;
+    }
+    assert_eq!(
+        fs::read_dir(v.parent())
+            .unwrap()
+            .filter_map(|s| s.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("cmt_"))
+            .count(),
+        32
+    );
+    let path = format!("{note}&at={}", first["commit_id"].as_str().unwrap());
+    call(&store, request("GET", &path, ""), 404).await;
+}

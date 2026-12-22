@@ -39,6 +39,24 @@ pub async fn docker(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+pub async fn check_quota_driver() -> Result<()> {
+    // Docker's containerd snapshotter can accept --storage-opt size without enforcing it.
+    let driver = docker(&["info", "--format", "{{.Driver}} {{json .DriverStatus}}"]).await?;
+    if let Some(status) = driver.strip_prefix("overlay2 ")
+        && let Ok(rows) = serde_json::from_str::<Vec<[String; 2]>>(status)
+        && rows
+            .iter()
+            .any(|[key, value]| key == "Backing Filesystem" && value == "xfs")
+    {
+        return Ok(());
+    }
+    Err(err(
+        503,
+        "quota_unavailable",
+        "Disk quotas require Docker overlay2 on XFS with project quotas",
+    ))
+}
+
 impl Sandbox {
     pub fn container(&self) -> String {
         format!("sandport-{}", self.id)
@@ -81,6 +99,7 @@ impl Sandbox {
             if !String::from_utf8_lossy(&output.stderr).contains("No such") {
                 return Err(unavailable());
             }
+            self.observed(false);
             self.state = "lost".into();
             self.ip.clear();
             self.paused = false;
@@ -99,8 +118,9 @@ impl Sandbox {
                 .and_then(|s| s.parse::<IpAddr>().ok())
                 .ok_or_else(unavailable)?
                 .to_string();
-            self.state = "running".into();
+            self.observed(true);
         } else {
+            self.observed(false);
             self.ip.clear();
             if self.state != "archived" {
                 self.state = "stopped".into();
@@ -110,13 +130,53 @@ impl Sandbox {
     }
 
     pub async fn start_container(&mut self) -> Result<()> {
-        let action = if self.paused { "unpause" } else { "start" };
-        docker(&[action, &self.container()]).await?;
-        self.inspect().await?;
-        if self.state != "running" {
-            return Err(unavailable());
+        self.transition(if self.paused { "unpause" } else { "start" })
+            .await
+    }
+
+    pub async fn transition(&mut self, action: &str) -> Result<()> {
+        let name = self.container();
+        for attempt in 1..=2 {
+            let result = if action == "stop" {
+                docker(&["stop", "-t", "5", &name]).await
+            } else {
+                docker(&[action, &name]).await
+            };
+            // A lost CLI response can hide a completed transition. Consult Docker before retrying.
+            for delay in [0, 100, 300] {
+                if delay != 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                if self.inspect().await.is_ok() {
+                    let done = match action {
+                        "stop" => self.state == "stopped" && !self.paused,
+                        "pause" => self.paused,
+                        _ => self.state == "running",
+                    };
+                    if done {
+                        return Ok(());
+                    }
+                    if self.state == "lost" {
+                        return Err(unavailable());
+                    }
+                    if result.is_err() {
+                        break;
+                    }
+                } else if delay == 300 {
+                    return Err(unavailable());
+                }
+            }
+            eprintln!(
+                "{}",
+                serde_json::json!({"event":"transition_incomplete","id":self.id,"action":action,"attempt":attempt})
+            );
+            // Never rerun an entrypoint that started successfully and then exited.
+            if result.is_ok() || attempt == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
         }
-        Ok(())
+        Err(unavailable())
     }
 
     pub async fn boot(
@@ -182,6 +242,10 @@ impl Sandbox {
             "--mount",
             &guest,
         ];
+        let quota = format!("size={}G", self.disk);
+        if c.limits.disk_quota_gb > 0 {
+            args.extend(["--storage-opt", &quota]);
+        }
         args.extend(mounts.iter().map(String::as_str));
         if !entry.is_empty() {
             let mut words = entry.split_whitespace();
@@ -207,7 +271,21 @@ impl Sandbox {
             vars.push_str(v);
             vars.push('\n');
         }
-        if !invoke(&args, vars.as_bytes()).await?.status.success() {
+        let output = invoke(&args, vars.as_bytes()).await?;
+        if !output.status.success() {
+            if c.limits.disk_quota_gb > 0 {
+                let reason = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+                if ["storage-opt", "storage option", "quota", "size option"]
+                    .iter()
+                    .any(|needle| reason.contains(needle))
+                {
+                    return Err(err(
+                        503,
+                        "quota_unavailable",
+                        "Docker storage driver rejected the disk quota",
+                    ));
+                }
+            }
             return Err(unavailable());
         }
         self.start_container().await
@@ -216,17 +294,59 @@ impl Sandbox {
     pub async fn cleanup(&self) -> Result<()> {
         if self.backend == "docker" {
             let name = self.container();
-            for (args, missing) in [
-                (["rm", "-fv", name.as_str()], "No such container"),
-                (["network", "rm", name.as_str()], "not found"),
-            ] {
-                let out = invoke(&args, &[]).await?;
-                if !out.status.success() && !String::from_utf8_lossy(&out.stderr).contains(missing)
-                {
+            for (kind, label) in [("container", ".Config.Labels"), ("network", ".Labels")] {
+                let format = format!(r#"{{{{index {label} "sandport.id"}}}} {{{{.Id}}}}"#);
+                let out = invoke(
+                    &["inspect", "--type", kind, "--format", &format, &name],
+                    &[],
+                )
+                .await?;
+                if !out.status.success() {
+                    let reason = String::from_utf8_lossy(&out.stderr);
+                    if reason.contains("No such")
+                        || reason.contains(&format!("network {name} not found"))
+                    {
+                        continue;
+                    }
                     return Err(unavailable());
+                }
+                let object = owned_object(&out.stdout, &self.id)?;
+                let args = if kind == "container" {
+                    ["rm", "-fv", object]
+                } else {
+                    ["network", "rm", object]
+                };
+                let removed = invoke(&args, &[]).await?;
+                if !removed.status.success() {
+                    let reason = String::from_utf8_lossy(&removed.stderr);
+                    if !reason.contains("No such")
+                        && !reason.contains(&format!("network {object} not found"))
+                    {
+                        return Err(unavailable());
+                    }
                 }
             }
         }
         Ok(())
     }
+}
+
+fn owned_object<'a>(output: &'a [u8], sid: &str) -> Result<&'a str> {
+    let text = std::str::from_utf8(output).map_err(|_| unavailable())?;
+    let Some((label, id)) = text.trim().split_once(' ') else {
+        return Err(unavailable());
+    };
+    if label != sid || id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(unavailable());
+    }
+    Ok(id)
+}
+
+#[test]
+fn cleanup_uses_only_label_matched_full_object_ids() {
+    let id = "f".repeat(64);
+    let output = format!("sbx_test {id}\n");
+    assert_eq!(owned_object(output.as_bytes(), "sbx_test").unwrap(), id);
+    assert!(owned_object(output.as_bytes(), "sbx_foreign").is_err());
+    assert!(owned_object(b"sbx_test name", "sbx_test").is_err());
 }

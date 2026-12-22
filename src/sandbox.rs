@@ -1,8 +1,8 @@
 use crate::{
-    App, Config, Result, docker, err, guest, header, id,
+    App, Config, Result, err, guest, header, id, mounts,
     preview::{self, Exposure},
-    query, read_json, save_json, unsupported,
-    volumes::MountRequest,
+    query, read_json, unsupported,
+    volumes::{MountRequest, Volumes},
 };
 use axum::{
     Json,
@@ -11,6 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
+use futures_util::{StreamExt, stream};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,8 +20,9 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs,
     path::PathBuf,
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
 };
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -73,7 +75,7 @@ fn date(t: i64) -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Sandbox {
     pub id: String,
     pub backend: String,
@@ -85,7 +87,7 @@ pub struct Sandbox {
     hash: String,
     pub cpu: u32,
     pub ram: u32,
-    disk: u32,
+    pub(crate) disk: u32,
     auto_stop: u32,
     pub resume: bool,
     pub paused: bool,
@@ -97,11 +99,15 @@ pub struct Sandbox {
     metadata: BTreeMap<String, Value>,
     pub ports: BTreeMap<u16, String>,
     pub revoked: BTreeMap<String, i64>,
-    mounts: Vec<Value>,
+    pub(crate) mounts: Vec<Value>,
+    #[serde(default)]
+    pub(crate) live_mounts: bool,
     failures: Vec<Value>,
     pub ip: String,
     #[serde(skip)]
     token: CancellationToken,
+    #[serde(skip)]
+    gate: Arc<Mutex<()>>,
 }
 type Boxes = HashMap<String, Sandbox>;
 
@@ -120,31 +126,38 @@ fn unique(boxes: &Boxes, name: &str, except: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn load(c: &Config) -> Result<Boxes> {
-    let dir = c.dir.join("boxes");
-    fs::create_dir_all(&dir)?;
+pub async fn load(c: &Config, volumes: &Volumes) -> Result<Boxes> {
+    let saved = c.store.load().await?;
+    if saved.iter().any(|b| b.live_mounts) && !c.live_mounts {
+        return Err(err(
+            500,
+            "configuration",
+            "Data directory requires --live-mounts",
+        ));
+    }
     let mut boxes = Boxes::new();
-    let pattern = Regex::new(r"^sbx_[a-f0-9]{32}$").unwrap();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let mut b: Sandbox =
-            serde_json::from_slice(&fs::read(entry.path().join("rust-state.json"))?)?;
-        if !pattern.is_match(&b.id) || entry.file_name() != b.id.as_str() || b.backend != c.backend
-        {
-            return Err(err(
-                500,
-                "storage_error",
-                "Invalid sandbox or incorrect backend",
-            ));
+    let mut rows = stream::iter(saved)
+        .map(|mut b| async move {
+            if matches!(b.state.as_str(), "deleting" | "provisioning") {
+                if b.cleanup_record(c).await.is_ok() {
+                    return Ok(None);
+                }
+                b.state = "deleting".into();
+            } else if b.backend == "docker" {
+                if b.live_mounts {
+                    mounts::recover(c, volumes, &b).await?;
+                }
+                b.reconcile().await;
+            } else if !b.path(c).join("workspace").is_dir() {
+                b.state = "lost".into();
+            }
+            Ok::<_, crate::ApiError>(Some(b))
+        })
+        .buffer_unordered(4);
+    while let Some(row) = rows.next().await {
+        if let Some(b) = row? {
+            boxes.insert(b.id.clone(), b);
         }
-        if matches!(b.state.as_str(), "deleting" | "provisioning") {
-            b.remove(c).await?;
-            continue;
-        }
-        if b.backend == "docker" {
-            b.inspect().await?;
-        }
-        boxes.insert(b.id.clone(), b);
     }
     Ok(boxes)
 }
@@ -153,8 +166,19 @@ impl Sandbox {
     pub fn path(&self, c: &Config) -> PathBuf {
         c.dir.join("boxes").join(&self.id)
     }
-    fn save(&self, c: &Config) -> Result<()> {
-        save_json(&self.path(c).join("rust-state.json"), self)
+    async fn reconcile(&mut self) {
+        if self.inspect().await.is_err() {
+            eprintln!("{}", json!({"event":"reconcile_failed","id":self.id}));
+            self.state = "unavailable".into();
+            self.ip.clear();
+        }
+    }
+    pub(crate) fn observed(&mut self, running: bool) {
+        if running && (self.state != "running" || self.token.is_cancelled()) {
+            self.running();
+        } else if !running {
+            self.token.cancel();
+        }
     }
     fn view(&self, c: &Config) -> Value {
         let mut metadata = self.metadata.clone();
@@ -195,7 +219,7 @@ impl Sandbox {
             _ => return Err(err(503, "unavailable", "Cannot start sandbox")),
         }
         if self.backend == "docker" {
-            self.start_container().await?;
+            return self.start_container().await;
         }
         self.running();
         Ok(())
@@ -206,7 +230,7 @@ impl Sandbox {
         }
         if self.state == "running" {
             if self.backend == "docker" {
-                docker(&["stop", "-t", "5", &self.container()]).await?;
+                self.transition("stop").await?;
             }
             self.stopped(false);
         }
@@ -224,49 +248,109 @@ impl Sandbox {
         }
         Ok(())
     }
-    pub async fn access(&mut self, c: &Config, resume: bool) -> Result<()> {
-        if resume && self.state != "running" {
-            self.start().await?;
-            self.save(c)?;
-        }
-        self.ready()?;
-        self.last = now();
-        Ok(())
-    }
-    async fn remove(&mut self, c: &Config) -> Result<()> {
-        self.token.cancel();
-        self.state = "deleting".into();
-        self.save(c)?;
+    async fn cleanup_record(&self, c: &Config) -> Result<()> {
         self.cleanup().await?;
-        fs::remove_dir_all(self.path(c))?;
-        Ok(())
+        if self.live_mounts {
+            mounts::cleanup(c, self)?;
+        }
+        match fs::remove_dir_all(self.path(c)) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        c.store.delete(&self.id).await
     }
 }
 
 impl App {
-    pub async fn sweep(&self) {
+    // Operations on one sandbox wait for its owner. List and unrelated requests use the last published value.
+    pub(crate) async fn checkout(&self, sid: &str) -> Result<(OwnedMutexGuard<()>, Sandbox)> {
+        let missing = || err(404, "sandbox_not_found", "No such sandbox");
+        let gate = self
+            .boxes
+            .lock()
+            .await
+            .get(sid)
+            .ok_or_else(missing)?
+            .gate
+            .clone();
+        let lease = gate.lock_owned().await;
+        let b = self
+            .boxes
+            .lock()
+            .await
+            .get(sid)
+            .ok_or_else(missing)?
+            .clone();
+        Ok((lease, b))
+    }
+
+    pub(crate) async fn publish(&self, b: &Sandbox) -> Result<()> {
+        self.config.store.save(b).await?;
+        self.boxes.lock().await.insert(b.id.clone(), b.clone());
+        Ok(())
+    }
+
+    pub(crate) async fn access(&self, b: &mut Sandbox, resume: bool) -> Result<()> {
+        if matches!(b.state.as_str(), "deleting" | "provisioning") {
+            return b.ready();
+        }
+        if b.backend == "docker" {
+            b.inspect().await?;
+        }
+        if resume && b.state != "running" {
+            b.start().await?;
+        }
+        b.ready()?;
+        b.last = now();
+        self.publish(b).await
+    }
+
+    async fn remove(&self, b: &mut Sandbox) -> Result<()> {
+        b.state = "deleting".into();
+        self.publish(b).await?;
+        b.token.cancel();
+        b.cleanup_record(&self.config).await?;
+        self.boxes.lock().await.remove(&b.id);
+        Ok(())
+    }
+
+    async fn maintain(&self, sid: &str) -> Result<()> {
+        let (_lease, mut b) = self.checkout(sid).await?;
         let t = now();
-        let mut boxes = self.boxes.lock().await;
-        let mut removed = Vec::new();
-        for b in boxes.values_mut() {
-            if b.state == "deleting"
-                || b.state == "provisioning"
-                || (b.expires != 0 && t >= b.expires)
-            {
-                if b.remove(&self.config).await.is_ok() {
-                    removed.push(b.id.clone());
+        if matches!(b.state.as_str(), "deleting" | "provisioning")
+            || (b.expires != 0 && t >= b.expires)
+        {
+            return self.remove(&mut b).await;
+        }
+        let prior = (b.state.clone(), b.ip.clone(), b.paused);
+        if b.backend == "docker" {
+            b.reconcile().await;
+        }
+        if b.state == "running" && b.auto_stop > 0 && t - b.last >= i64::from(b.auto_stop) * 60_000
+        {
+            b.stop().await?;
+        }
+        if prior != (b.state.clone(), b.ip.clone(), b.paused) {
+            self.publish(&b).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn sweep(&self) {
+        let ids = self.boxes.lock().await.keys().cloned().collect::<Vec<_>>();
+        stream::iter(ids)
+            .for_each_concurrent(4, |sid| async move {
+                if let Err(e) = self.maintain(&sid).await
+                    && e.status != 404
+                {
+                    eprintln!(
+                        "{}",
+                        json!({"event":"maintenance_failed","id":sid,"code":e.code})
+                    );
                 }
-            } else if b.state == "running"
-                && b.auto_stop > 0
-                && t - b.last >= i64::from(b.auto_stop) * 60_000
-                && b.stop().await.is_ok()
-            {
-                let _ = b.save(&self.config);
-            }
-        }
-        for sid in removed {
-            boxes.remove(&sid);
-        }
+            })
+            .await;
     }
 
     async fn create(&self, req: Request) -> Result<Response> {
@@ -321,10 +405,20 @@ impl App {
         if serde_json::to_vec(&env)?.len() > 96 << 10 {
             return Err(err(413, "invalid_env", "Environment too large"));
         }
-        let mut boxes = self.boxes.lock().await;
-        if !key.is_empty()
-            && let Some(old) = boxes.values().find(|b| b.key == key)
-        {
+        let admission = self.admission.lock().await;
+        let existing = if key.is_empty() {
+            None
+        } else {
+            self.boxes
+                .lock()
+                .await
+                .values()
+                .find(|b| b.key == key)
+                .map(|b| b.id.clone())
+        };
+        if let Some(sid) = existing {
+            drop(admission);
+            let (_lease, old) = self.checkout(&sid).await?;
             if old.hash != hash {
                 return Err(err(
                     409,
@@ -332,13 +426,16 @@ impl App {
                     "Same key used with a different request",
                 ));
             }
+            if matches!(old.state.as_str(), "provisioning" | "deleting") {
+                return Err(err(
+                    409,
+                    "sandbox_busy",
+                    "Previous attempt is being reconciled",
+                ));
+            }
             let mut view = old.view(c);
             view["replayed"] = true.into();
             return Ok(Json(view).into_response());
-        }
-        unique(&boxes, &input.name, "")?;
-        if boxes.len() >= 64 {
-            return Err(err(409, "capacity", "Sandbox limit reached"));
         }
         let tpl = if input.template == c.template {
             None
@@ -356,12 +453,19 @@ impl App {
                     })?,
             )
         };
-        for m in input.volumes.values() {
-            if busy(&boxes, &m.volume, m.share == "node") {
-                return Err(err(409, "volume_busy", "Volume already mounted"));
+        {
+            let boxes = self.boxes.lock().await;
+            unique(&boxes, &input.name, "")?;
+            if boxes.len() >= c.limits.max_sandboxes as usize {
+                return Err(err(409, "capacity", "Sandbox limit reached"));
+            }
+            for m in input.volumes.values() {
+                if busy(&boxes, &m.volume, m.share == "node") {
+                    return Err(err(409, "volume_busy", "Volume already mounted"));
+                }
             }
         }
-        let mut mounts = self.volumes.mounts(&input.volumes)?;
+        let mut mounts = self.volumes.mounts(&input.volumes).await?;
         let sid = format!("sbx_{}", id());
         for v in &mut mounts.mounts {
             v["sandbox_id"] = sid.clone().into();
@@ -379,7 +483,22 @@ impl App {
             }
         };
         let t = tpl.as_ref();
-        let sandbox = Sandbox {
+        let mut disk = resource(
+            input.disk_gb,
+            t.map_or(0, |t| t.disk),
+            c.limits.disk_quota_gb,
+        );
+        if c.limits.disk_quota_gb != 0 {
+            if disk > c.limits.disk_quota_gb {
+                return Err(err(
+                    409,
+                    "capacity",
+                    "Disk reservation exceeds operator limit",
+                ));
+            }
+            disk = disk.max(1);
+        }
+        let mut b = Sandbox {
             id: sid.clone(),
             backend: c.backend.clone(),
             name: input.name,
@@ -389,7 +508,8 @@ impl App {
             hash,
             cpu: resource(input.cpu, t.map_or(0, |t| t.cpu), 2),
             ram: resource(input.ram_mb, t.map_or(0, |t| t.ram), 4096),
-            disk: resource(input.disk_gb, t.map_or(0, |t| t.disk), 0),
+            disk,
+            live_mounts: c.live_mounts,
             auto_stop: input
                 .auto_stop_minutes
                 .unwrap_or(if input.kind == "persistent" { 0 } else { 60 }),
@@ -407,40 +527,60 @@ impl App {
             failures: mounts.failures,
             ..Default::default()
         };
-        fs::create_dir_all(sandbox.path(c).join("workspace"))?;
-        if let Err(e) = sandbox.save(c) {
-            let _ = fs::remove_dir_all(sandbox.path(c));
-            return Err(e);
+        let _lease = b.gate.clone().lock_owned().await;
+        {
+            let boxes = self.boxes.lock().await;
+            let cpu = b.cpu as u64 + boxes.values().map(|b| u64::from(b.cpu)).sum::<u64>();
+            let ram = b.ram as u64 + boxes.values().map(|b| u64::from(b.ram)).sum::<u64>();
+            if (c.limits.max_cpu > 0 && cpu > u64::from(c.limits.max_cpu))
+                || (c.limits.max_memory_mb > 0 && ram > u64::from(c.limits.max_memory_mb))
+            {
+                return Err(err(
+                    409,
+                    "capacity",
+                    "Host CPU or memory reservation exceeded",
+                ));
+            }
         }
-        let b = boxes.entry(sid.clone()).or_insert(sandbox);
+        if c.limits.disk_quota_gb > 0 {
+            crate::backend::check_quota_driver().await?;
+        }
+        // Persist intent before creating any external resources.
+        self.publish(&b).await?;
+        drop(admission);
         let image = t.map_or(c.image.as_str(), |t| t.image.as_str());
         let entry = t.map_or("", |t| t.entrypoint.as_str());
         let internet = c.internet && input.allow_internet_access.unwrap_or(true);
-        if b.boot(c, image, entry, &env, &mounts.args, internet)
-            .await
-            .is_err()
-        {
-            if b.remove(c).await.is_ok() {
-                boxes.remove(&sid);
+        let result = async {
+            fs::create_dir_all(b.path(c).join("workspace"))?;
+            if b.live_mounts {
+                mounts::prepare(c, &self.volumes, &b, &mut mounts.args).await?;
             }
-            return Err(err(
-                503,
-                "provision_failed",
-                "Check the image or namespace permissions",
-            ));
-        }
-        b.running();
-        let exposed: Vec<_> = input
-            .expose
-            .iter()
-            .map(|p| preview::expose(c, b, p))
-            .collect();
-        if let Err(e) = b.save(c) {
-            if b.remove(c).await.is_ok() {
-                boxes.remove(&sid);
+            b.boot(c, image, entry, &env, &mounts.args, internet)
+                .await?;
+            if local {
+                b.running();
             }
-            return Err(e);
+            let exposed: Vec<_> = input
+                .expose
+                .iter()
+                .map(|p| preview::expose(c, &mut b, p))
+                .collect();
+            self.publish(&b).await?;
+            Ok::<_, crate::ApiError>(exposed)
         }
+        .await;
+        let exposed = match result {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    json!({"event":"provision_failed","id":sid,"code":e.code})
+                );
+                let _ = self.remove(&mut b).await;
+                return Err(e);
+            }
+        };
         let mut response = b.view(c);
         response["exposed"] = Value::Array(exposed);
         Ok((StatusCode::CREATED, Json(response)).into_response())
@@ -492,17 +632,20 @@ impl App {
                 _ => Err(unsupported()),
             };
         };
-        let missing = || err(404, "sandbox_not_found", "No such sandbox");
         if matches!(rest.first(), Some(&"exec") | Some(&"files")) {
             let resume = rest == ["exec"] && query(&req).get("resume").is_some_and(|s| s == "true");
             let op = guest::operation(req, &rest.join("/")).await?;
             let (cmd, token) = {
-                let mut boxes = self.boxes.lock().await;
-                let b = boxes.get_mut(sid).ok_or_else(missing)?;
-                b.access(c, resume).await?;
+                let (_lease, mut b) = self.checkout(sid).await?;
+                self.access(&mut b, resume).await?;
                 (b.command(c)?, b.token.clone())
             };
             return guest::run(cmd, token, op).await;
+        }
+        if let ["volumes", target] = rest
+            && c.backend == "docker"
+        {
+            return self.mount_route(req, sid, target).await;
         }
         let body: Value =
             if method == "PATCH" || (method == "POST" && rest.first() == Some(&"expose")) {
@@ -510,17 +653,31 @@ impl App {
             } else {
                 Value::Null
             };
-        let mut boxes = self.boxes.lock().await;
-        if let Some(name) = body.get("name").and_then(Value::as_str) {
-            unique(&boxes, name, sid)?;
+        let (_lease, mut b) = self.checkout(sid).await?;
+        if matches!(b.state.as_str(), "deleting" | "provisioning") && method != "DELETE" {
+            return Err(err(409, "sandbox_busy", "Sandbox is being reconciled"));
         }
-        let b = boxes.get_mut(sid).ok_or_else(missing)?;
+        if b.backend == "docker"
+            && (method == "GET"
+                || matches!(
+                    rest,
+                    ["start" | "resume" | "restart" | "stop" | "archive" | "pause" | "expose"]
+                ))
+        {
+            let before = (b.state.clone(), b.ip.clone(), b.paused);
+            b.inspect().await?;
+            if before != (b.state.clone(), b.ip.clone(), b.paused) {
+                self.publish(&b).await?;
+            }
+        }
+        let _admission = if method == "PATCH" {
+            Some(self.admission.lock().await)
+        } else {
+            None
+        };
         let mut answer = None;
         match (method, rest) {
             ("GET", [] | ["volumes"]) => {
-                if b.backend == "docker" && b.state != "deleting" {
-                    b.inspect().await?;
-                }
                 return Ok(Json(if rest.is_empty() {
                     b.view(c)
                 } else {
@@ -529,8 +686,7 @@ impl App {
                 .into_response());
             }
             ("DELETE", []) => {
-                b.remove(c).await?;
-                boxes.remove(sid);
+                self.remove(&mut b).await?;
                 return Ok(Json(json!({"id":sid,"state":"deleted"})).into_response());
             }
             ("PATCH", []) => {
@@ -543,6 +699,7 @@ impl App {
                 }
                 if body.get("name").is_some() {
                     b.name = patch.name.unwrap_or_default();
+                    unique(&*self.boxes.lock().await, &b.name, &b.id)?;
                 }
                 b.resume = patch.auto_resume.unwrap_or(b.resume);
                 b.auto_stop = patch.auto_stop_minutes.unwrap_or(b.auto_stop);
@@ -573,12 +730,13 @@ impl App {
             }
             ("POST", ["restart"]) => {
                 b.stop().await?;
+                self.publish(&b).await?;
                 b.start().await?;
             }
             ("POST", ["pause"]) if b.backend == "docker" => {
                 if !b.paused {
                     b.ready()?;
-                    docker(&["pause", &b.container()]).await?;
+                    b.transition("pause").await?;
                     b.stopped(true);
                 }
             }
@@ -588,10 +746,10 @@ impl App {
                     return Err(unsupported());
                 }
                 b.ready()?;
-                answer = Some(preview::expose(c, b, &p));
+                answer = Some(preview::expose(c, &mut b, &p));
             }
             ("POST", ["expose", "revoke"]) => {
-                preview::revoke(c, b, body["token"].as_str().unwrap_or_default())?;
+                preview::revoke(c, &mut b, body["token"].as_str().unwrap_or_default())?;
                 answer = Some(json!({"ok":true}));
             }
             ("DELETE", ["expose", p]) => {
@@ -606,7 +764,7 @@ impl App {
             }
             _ => return Err(unsupported()),
         }
-        b.save(c)?;
+        self.publish(&b).await?;
         Ok(Json(answer.unwrap_or_else(|| b.view(c))).into_response())
     }
 }

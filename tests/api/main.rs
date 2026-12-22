@@ -1,4 +1,6 @@
+mod database;
 mod local;
+mod recovery;
 mod workload;
 
 use axum::{
@@ -61,8 +63,20 @@ fn command(dir: &TempDir, key: &str, backend: &str) -> (Command, SocketAddr) {
 
 impl Server {
     async fn start(dir: &TempDir, backend: &str) -> Self {
+        Self::start_with(dir, backend, |_| {}).await
+    }
+
+    async fn start_with(
+        dir: &TempDir,
+        backend: &str,
+        configure: impl FnOnce(&mut Command),
+    ) -> Self {
+        // Keep peers from probing a test port between reservation and the child binding it.
+        static START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _starting = START.lock().await;
         let key = Uuid::new_v4().to_string();
         let (mut cmd, addr) = command(dir, &key, backend);
+        configure(&mut cmd);
         let mut server = Self {
             child: cmd.spawn().unwrap(),
             client: Client::builder(TokioExecutor::new()).build_http(),
@@ -138,6 +152,61 @@ impl Server {
 
 fn decode(res: &Response<Bytes>) -> Value {
     serde_json::from_slice(res.body()).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires a static binary, Docker and alpine:3.22"]
+async fn docker_recovers_existing_workspace_and_out_of_band_state() {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start(&dir, "docker").await;
+    let (status, row) = server.create("workspace-after-crash", "{}").await;
+    assert_eq!(status, 201);
+    let id = row["id"].as_str().unwrap();
+    let path = format!("/{id}");
+    let exec = format!("{path}/exec");
+    let output = server
+        .api(
+            "POST",
+            &exec,
+            r#"{"cmd":"echo saved > /workspace/marker"}"#,
+            200,
+        )
+        .await;
+    assert_eq!(output["result"]["exit_code"], 0);
+    drop(server);
+    let server = Server::start(&dir, "docker").await;
+    let result = AssertUnwindSafe(async {
+        assert_eq!(
+            server.create("workspace-after-crash", "{}").await.1["id"],
+            id
+        );
+        for (command, state) in [("stop", "stopped"), ("start", "running")] {
+            let output = Command::new("docker")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", dir.path())
+                .args([command, &format!("sandport-{id}")])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(server.api("GET", &path, "", 200).await["state"], state);
+        }
+        for _ in 0..3 {
+            server
+                .api("POST", &format!("{path}/restart"), "", 200)
+                .await;
+            let output = server
+                .api("POST", &exec, r#"{"cmd":"cat /workspace/marker"}"#, 200)
+                .await;
+            assert_eq!(output["result"]["stdout"], "saved\n");
+        }
+    })
+    .catch_unwind()
+    .await;
+    server.api("DELETE", &path, "", 200).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 #[tokio::test]
