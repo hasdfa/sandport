@@ -1,4 +1,4 @@
-use crate::store::Store;
+use crate::{backend::network::DockerSubnet, store::Store};
 use clap::Parser;
 use std::{
     fs::{self, File},
@@ -72,7 +72,10 @@ pub struct Args {
     docker_context: Option<String>,
     /// Dedicated unused private IPv4 CIDR (/16 to /28) for per-sandbox Docker /29 bridges.
     #[arg(long)]
-    docker_subnet: Option<String>,
+    docker_subnet: Option<DockerSubnet>,
+    /// Refuse to serve until a disposable Docker container verifies the host egress filter.
+    #[arg(long, requires = "docker_subnet")]
+    pub require_egress_filter: bool,
     /// Keep this many unused default Docker sandboxes ready within admission limits.
     #[arg(long, default_value_t = 0)]
     warm_pool: u32,
@@ -236,7 +239,7 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
         &args.backend,
         args.docker_context.as_deref(),
         &dir,
-        args.docker_subnet.as_deref(),
+        args.docker_subnet,
     )
     .await?;
     if args.warm_pool > 0 && !crate::backend::http::enabled() {

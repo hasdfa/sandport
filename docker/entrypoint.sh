@@ -2,7 +2,7 @@
 set -eu
 
 case "${1:-serve}" in
-    --help|-h|--version|-V|doctor|list|inspect|logs|metrics|stop|start|backup|verify-backup|restore)
+    --help|-h|--version|-V|doctor|list|inspect|logs|metrics|stop|start|backup|verify-backup|restore|firewall)
         exec /usr/local/bin/sandport "$@" ;;
 esac
 

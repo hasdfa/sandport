@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+# Runs on a disposable GitHub-hosted Docker runner.
+set -euo pipefail
+[[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]
+binary=${1:?Pass the Sandport binary}
+root=$(mktemp -d)
+api_url=http://127.0.0.1:18787
+export SANDPORT_KEY
+SANDPORT_KEY=$(openssl rand -hex 32)
+subnet=10.247.96.0/24
+private=192.168.253.2
+metadata=169.254.169.254
+public_host=11.254.253.1
+public_peer=11.254.253.2
+private_name=192-168-253-2.sslip.io
+image=sandport-network-test
+peer_ns=sandport-ci-peer
+runner_ip=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([^ ]*\).*/\1/p')
+server=
+boxes=()
+
+api() {
+  curl -q -fsS --max-time 25 --header @- "$@" <<<"Authorization: Bearer $SANDPORT_KEY"
+}
+stop_server() {
+  if [[ -n "$server" ]]; then
+    kill "$server"
+    wait "$server"
+    server=
+  fi
+}
+cleanup() {
+  local status=$?
+  if (( status != 0 )); then
+    cat "$root"/server*.log || true
+    sudo nft list table inet sandport_egress || true
+  fi
+  for box in "${boxes[@]}"; do api -X DELETE "$api_url/v1/sandboxes/$box" >/dev/null || true; done
+  stop_server || true
+  sudo "$binary" firewall --remove --apply || true
+  rm -rf "$root"
+}
+trap cleanup EXIT
+
+start_server() {
+  "$binary" serve --listen 127.0.0.1:18787 --data "$root/data" --image "$image" \
+    --docker-subnet "$subnet" "$@" >"$root/server.log" 2>&1 &
+  server=$!
+  for _ in {1..100}; do
+    if curl -qsSf "$api_url/healthz" >/dev/null 2>&1; then return; fi
+    kill -0 "$server" || return 1
+    sleep .2
+  done
+  return 1
+}
+create_box() {
+  local id
+  id=$(api --json '{"ttl_seconds":600}' "$api_url/v1/sandboxes" | jq -er .id)
+  boxes+=("$id")
+  box=$id
+}
+guest() {
+  api --json "$(jq -nc --arg cmd "$2" '{cmd:$cmd,timeout_ms:12000}')" \
+    "$api_url/v1/sandboxes/$1/exec" | jq -e '.result | select(.ok)'
+}
+listen_in_box() {
+  api --json '{"cmd":"mkdir -p /tmp/www; printf preview > /tmp/www/index.html; exec python3 -m http.server 8080 --directory /tmp/www"}' \
+    "$api_url/v1/sandboxes/$1/processes" | jq -e '.handle != null' >/dev/null
+  for _ in {1..20}; do
+    if guest "$1" 'curl -qfsS http://127.0.0.1:8080/' | jq -e '.stdout=="preview"' >/dev/null; then return; fi
+    sleep .25
+  done
+  return 1
+}
+probe() {
+  local box=$1 expected=$2 label=$3 url=$4 result code
+  result=$(guest "$box" "curl -qfsS --noproxy '*' --connect-timeout 2 --max-time 6 '$url'")
+  code=$(jq -er .exit_code <<<"$result")
+  case "$expected:$code" in
+    allowed:0|blocked:7|blocked:28) echo "$expected | $label" ;;
+    *) echo "::error::$label expected $expected, curl returned $code"; jq -c . <<<"$result"; return 1 ;;
+  esac
+}
+preview() {
+  local token body
+  token=$(api --json '{"port":8080}' "$api_url/v1/sandboxes/$1/expose" | jq -er .token)
+  body=$(curl -qfsS --max-time 5 --header @- "$api_url/preview/$1/8080/" <<<"x-pt-preview-token: $token")
+  [[ "$body" == preview ]]
+  echo "allowed | private preview"
+}
+network_field() {
+  docker inspect --type container -f "{{range .NetworkSettings.Networks}}{{.$2}}{{end}}" "sandport-$1"
+}
+apply_firewall() {
+  sudo "$binary" firewall --apply --docker-subnet "$subnet" --allow "$private:8081" --allow "$public_peer:8080"
+}
+snapshot_docker_rules() {
+  sudo iptables-save | sed '/^#/d'
+  sudo ip6tables-save | sed '/^#/d'
+  sudo nft list tables | sort
+}
+require_refusal() {
+  local status=0
+  timeout 30 "$binary" serve --listen 127.0.0.1:18787 --data "$root/data" --image "$image" \
+    --docker-subnet "$subnet" --require-egress-filter "$@" >"$root/server-refusal.log" 2>&1 || status=$?
+  [[ "$status" == 1 ]]
+  grep -F 'Egress filter startup probe failed' "$root/server-refusal.log"
+}
+
+docker build -t "$image" - <<'DOCKERFILE'
+FROM alpine:3.22
+RUN apk add --no-cache ca-certificates curl python3
+DOCKERFILE
+printf fixture > "$root/index.html"
+python3 -m http.server 18080 --bind 0.0.0.0 --directory "$root" >"$root/host.log" 2>&1 &
+python3 -m http.server 18081 --bind :: --directory "$root" >"$root/host6.log" 2>&1 &
+sudo ip netns add "$peer_ns"
+sudo ip link add sp-ci-host type veth peer name eth0 netns "$peer_ns"
+sudo ip addr add 198.19.64.1/24 dev sp-ci-host
+sudo ip link set sp-ci-host up
+sudo ip netns exec "$peer_ns" ip link set lo up
+sudo ip netns exec "$peer_ns" ip addr add 198.19.64.2/24 dev eth0
+sudo ip netns exec "$peer_ns" ip link set eth0 up
+sudo ip netns exec "$peer_ns" ip route add default via 198.19.64.1
+sudo ip route add table 247 198.19.64.0/24 dev sp-ci-host
+for address in "$private" "$metadata" "$public_peer"; do
+  sudo ip netns exec "$peer_ns" ip addr add "$address/32" dev lo
+  sudo ip route add table 247 "$address/32" via 198.19.64.2 dev sp-ci-host
+done
+sudo ip rule add from "$subnet" lookup 247 priority 10247
+for port in 8080 8081; do
+  sudo ip netns exec "$peer_ns" python3 -m http.server "$port" --directory "$root" >"$root/peer-$port.log" 2>&1 &
+done
+sudo ip addr add "$public_host/32" dev lo
+docker run --name sandport-ci-published -d -p "$public_host:18082:80" "$image" \
+  sh -c 'mkdir -p /tmp/www; echo fixture > /tmp/www/index.html; exec python3 -m http.server 80 --directory /tmp/www'
+sudo iptables -w -t nat -I PREROUTING -d "$public_host" -p tcp --dport 18083 \
+  -j DNAT --to-destination "$public_peer:8080"
+# Make cross-bridge traffic reachable in the baseline despite Docker's bridge isolation.
+sudo iptables -w -I FORWARD -s "$subnet" -d "$subnet" -j ACCEPT
+
+create_targets() {
+  create_box
+  client=$box
+  create_box
+  peer=$box
+  listen_in_box "$peer"
+  gateway=$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "sandport-$client")
+  peer_ip=$(network_field "$peer" IPAddress)
+}
+
+assert_private_targets() {
+  local expected=$1
+  probe "$client" "$expected" 'host listener via gateway' "http://$gateway:18080/"
+  probe "$client" "$expected" 'host listener via runner address' "http://$runner_ip:18080/"
+  probe "$client" "$expected" 'Docker published port via host public IP' "http://$public_host:18082/"
+  probe "$client" "$expected" 'host DNAT to an allowlisted address and port' "http://$public_host:18083/"
+  probe "$client" "$expected" 'peer sandbox' "http://$peer_ip:8080/"
+  probe "$client" "$expected" 'simulated metadata' "http://$metadata:8080/"
+  probe "$client" "$expected" 'routed private endpoint at unlisted port' "http://$private:8080/"
+}
+
+echo '=== No filter, internet enabled ==='
+require_refusal --internet
+start_server --internet
+create_targets
+client_net=/proc/$(docker inspect -f '{{.State.Pid}}' "sandport-$client")/ns/net
+bridge=$(docker network inspect -f '{{index .Options "com.docker.network.bridge.name"}}' "sandport-$client")
+sudo nsenter --net="$client_net" sysctl -qw net.ipv6.conf.eth0.disable_ipv6=0
+sudo sysctl -qw "net.ipv6.conf.$bridge.disable_ipv6=0"
+sudo ip -6 addr add fd96:247::1/64 dev "$bridge" nodad
+sudo nsenter --net="$client_net" ip -6 addr add fd96:247::2/64 dev eth0 nodad
+assert_private_targets allowed
+probe "$client" allowed 'host IPv6 listener' 'http://[fd96:247::1]:18081/'
+probe "$client" allowed 'routed private endpoint at the allowlisted port' "http://$private:8081/"
+probe "$client" allowed 'public name resolving to the routed private endpoint' "http://$private_name:8080/"
+snapshot_docker_rules >"$root/iptables-before"
+
+echo '=== Filter installed, internet enabled ==='
+sudo nft add table inet sandport_egress
+if apply_firewall || sudo "$binary" firewall --remove --apply; then exit 1; fi
+sudo nft list table inet sandport_egress
+sudo nft delete table inet sandport_egress
+echo 'unchanged | foreign table with the same name'
+"$binary" firewall --docker-subnet "$subnet" | sudo nft -c -f -
+apply_firewall
+apply_firewall
+assert_private_targets blocked
+probe "$client" blocked 'host IPv6 listener' 'http://[fd96:247::1]:18081/'
+probe "$client" allowed 'routed private endpoint at the allowlisted port' "http://$private:8081/"
+probe "$client" allowed 'direct route to the public-address DNAT target' "http://$public_peer:8080/"
+guest "$client" "nslookup $private_name 127.0.0.11 | grep -F '$private'" | jq -e '.exit_code==0' >/dev/null
+probe "$client" blocked 'public name resolving to the routed private endpoint' "http://$private_name:8080/"
+guest "$client" 'nslookup example.com 127.0.0.11' | jq -e '.exit_code==0' >/dev/null
+echo 'allowed | Docker embedded DNS'
+probe "$client" allowed 'public HTTPS' 'https://example.com/'
+preview "$peer"
+
+echo '=== Filter removed, internet enabled ==='
+sudo "$binary" firewall --remove --apply
+sudo "$binary" firewall --remove --apply
+snapshot_docker_rules >"$root/iptables-after"
+diff -u "$root/iptables-before" "$root/iptables-after"
+echo 'unchanged | Docker firewall after removal'
+assert_private_targets allowed
+stop_server
+require_refusal --internet
+apply_firewall
+start_server --internet --require-egress-filter
+echo 'passed | guarded startup with the filter and existing sandboxes'
+for box in "${boxes[@]}"; do api -X DELETE "$api_url/v1/sandboxes/$box" >/dev/null; done
+boxes=()
+stop_server
+
+echo '=== No filter, internet disabled ==='
+sudo "$binary" firewall --remove --apply
+require_refusal
+start_server
+create_targets
+probe "$client" allowed 'host listener via internal bridge gateway' "http://$gateway:18080/"
+for box in "${boxes[@]}"; do api -X DELETE "$api_url/v1/sandboxes/$box" >/dev/null; done
+boxes=()
+stop_server
+
+echo '=== Filter installed, internet disabled ==='
+apply_firewall
+start_server --require-egress-filter
+create_targets
+assert_private_targets blocked
+probe "$client" blocked 'routed private endpoint at the allowlisted port' "http://$private:8081/"
+probe "$client" blocked 'public IPv4 HTTPS' 'https://1.1.1.1/'
+guest "$client" 'timeout 6 nslookup example.com 127.0.0.11' | jq -e '.exit_code!=0' >/dev/null
+echo 'blocked | external DNS on the internal bridge'
+preview "$peer"

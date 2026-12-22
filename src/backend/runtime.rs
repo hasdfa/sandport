@@ -26,7 +26,7 @@ fn owned<'a>(data: &'a Value, sandbox: &str, kind: &str) -> Result<&'a str> {
     object_id(data)
 }
 
-async fn lookup(b: &Sandbox, kind: &str) -> Result<Option<Value>> {
+pub(super) async fn lookup(b: &Sandbox, kind: &str) -> Result<Option<Value>> {
     let suffix = if kind == "containers" { "/json" } else { "" };
     let path = format!("/{kind}/{}{suffix}", b.container());
     let (status, data) = http::request("GET", &path, None).await?;

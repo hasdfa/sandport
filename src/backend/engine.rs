@@ -54,7 +54,7 @@ pub async fn configure(
     backend: &str,
     context: Option<&str>,
     dir: &Path,
-    subnet: Option<&str>,
+    subnet: Option<network::DockerSubnet>,
 ) -> io::Result<()> {
     let direct =
         backend == "docker" && env::var_os("SANDPORT_DOCKER_CLI").as_deref() != Some("1".as_ref());

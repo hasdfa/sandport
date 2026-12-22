@@ -9,6 +9,8 @@ use url::{Host, Url};
 
 #[derive(clap::Subcommand)]
 pub enum Action {
+    /// Print, apply or remove the host nftables filter for local Docker sandbox networks.
+    Firewall(crate::egress::Firewall),
     /// Check the running service's configuration, storage and capacity.
     Doctor,
     /// List a page of sandboxes, including total and has_more.

@@ -151,7 +151,7 @@ fn unique(boxes: &Boxes, name: &str, except: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn load(c: &Config, volumes: &Volumes) -> Result<Boxes> {
+pub async fn load(c: &Config, volumes: &Volumes, require_egress_filter: bool) -> Result<Boxes> {
     let saved = c.store.load().await?;
     if saved.iter().any(|b| b.live_mounts) && !c.live_mounts {
         return Err(err(
@@ -163,6 +163,9 @@ pub async fn load(c: &Config, volumes: &Volumes) -> Result<Boxes> {
     let mut boxes = Boxes::new();
     let mut rows = stream::iter(saved)
         .map(|mut b| async move {
+            if require_egress_filter {
+                crate::backend::network::verify_existing(&b, c.internet).await?;
+            }
             if b.standby || matches!(b.state.as_str(), "deleting" | "provisioning") {
                 if b.cleanup_record(c).await.is_ok() {
                     return Ok(None);

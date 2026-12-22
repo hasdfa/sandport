@@ -1,16 +1,51 @@
-use super::{http, unavailable};
-use crate::{Result, Sandbox, err};
+use super::{http, runtime, unavailable};
+use crate::{Config, Result, Sandbox, err};
 use serde_json::json;
 use std::{
-    io,
-    net::Ipv4Addr,
+    fmt, io,
+    net::{Ipv4Addr, SocketAddrV4},
+    str::FromStr,
     sync::{
         OnceLock,
         atomic::{AtomicU32, Ordering},
     },
     time::Duration,
 };
+use tokio::net::TcpListener;
 use tokio::time::{sleep, timeout};
+
+pub(crate) const BRIDGE_PREFIX: &str = "sp-eg-";
+
+#[derive(Clone, Copy)]
+pub(crate) struct DockerSubnet {
+    base: Ipv4Addr,
+    prefix: u32,
+}
+
+impl FromStr for DockerSubnet {
+    type Err = &'static str;
+
+    fn from_str(cidr: &str) -> std::result::Result<Self, Self::Err> {
+        let invalid =
+            "--docker-subnet requires a reserved private IPv4 network, aligned at /16 through /28";
+        let (ip, bits) = cidr.split_once('/').ok_or(invalid)?;
+        let base: Ipv4Addr = ip.parse().map_err(|_| invalid)?;
+        let prefix: u32 = bits.parse().map_err(|_| invalid)?;
+        if !base.is_private()
+            || !(16..=28).contains(&prefix)
+            || !base.to_bits().is_multiple_of(1 << (32 - prefix))
+        {
+            return Err(invalid);
+        }
+        Ok(Self { base, prefix })
+    }
+}
+
+impl fmt::Display for DockerSubnet {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{}/{}", self.base, self.prefix)
+    }
+}
 
 struct Pool {
     base: u32,
@@ -20,34 +55,25 @@ struct Pool {
 
 static POOL: OnceLock<Pool> = OnceLock::new();
 
-pub(super) fn configure(cidr: &str) -> io::Result<()> {
-    let pool = Pool::parse(cidr).ok_or_else(|| {
-        io::Error::other(
-            "--docker-subnet requires a reserved private IPv4 network, aligned at /16 through /28",
-        )
-    })?;
-    POOL.set(pool)
+pub(super) fn configure(subnet: DockerSubnet) -> io::Result<()> {
+    POOL.set(Pool::new(subnet))
         .map_err(|_| io::Error::other("Docker subnet already configured"))
 }
 
 impl Pool {
-    fn parse(cidr: &str) -> Option<Self> {
-        let (ip, bits) = cidr.split_once('/')?;
-        let ip: Ipv4Addr = ip.parse().ok()?;
-        let bits: u32 = bits.parse().ok()?;
-        if !ip.is_private() || !(16..=28).contains(&bits) {
-            return None;
-        }
-        let base = ip.to_bits();
-        let size = 1u32 << (32 - bits);
-        base.is_multiple_of(size).then(|| Self {
-            base,
-            count: size / 8,
+    fn new(subnet: DockerSubnet) -> Self {
+        Self {
+            base: subnet.base.to_bits(),
+            count: (1 << (32 - subnet.prefix)) / 8,
             next: AtomicU32::new(0),
-        })
+        }
     }
 
-    fn candidates(&self, routes: &str) -> Vec<String> {
+    fn contains(&self, base: Ipv4Addr) -> bool {
+        base.to_bits().wrapping_sub(self.base) < self.count * 8
+    }
+
+    fn candidates(&self, routes: &str) -> Vec<Ipv4Addr> {
         let reserved = routes
             .lines()
             .skip(1)
@@ -67,11 +93,15 @@ impl Pool {
                 reserved
                     .iter()
                     .all(|(dst, mask)| subnet & mask != dst & mask)
-                    .then(|| format!("{}/29", Ipv4Addr::from_bits(subnet)))
+                    .then(|| Ipv4Addr::from_bits(subnet))
             })
             .take(8)
             .collect()
     }
+}
+
+fn bridge(base: Ipv4Addr) -> String {
+    format!("{BRIDGE_PREFIX}{:08x}", base.to_bits())
 }
 
 fn exhausted(message: &str) -> bool {
@@ -102,7 +132,9 @@ pub(super) async fn create(b: &Sandbox, internet: bool) -> Result<String> {
     timeout(Duration::from_secs(20), async {
         for attempt in 0..attempts {
             if let Some(subnet) = candidates.get(attempt) {
-                payload["IPAM"] = json!({"Config":[{"Subnet":subnet}]});
+                payload["IPAM"] = json!({"Config":[{"Subnet": format!("{subnet}/29")}]});
+                payload["EnableIPv6"] = false.into();
+                payload["Options"] = json!({"com.docker.network.bridge.name": bridge(*subnet)});
             } else if attempt != 0 {
                 // A concurrent deletion may still be releasing the previous sandbox's network.
                 sleep(Duration::from_millis(150 * attempt as u64)).await;
@@ -119,6 +151,119 @@ pub(super) async fn create(b: &Sandbox, internet: bool) -> Result<String> {
     }).await.map_err(|_| unavailable())?
 }
 
+pub(crate) async fn probe(c: &Config) -> io::Result<()> {
+    let mut b = Sandbox::default();
+    b.id = format!("egress-probe-{}", crate::id());
+    let result = run_probe(c, &b).await;
+    let cleanup = runtime::cleanup(&b).await;
+    if let Err(e) = cleanup {
+        return Err(io::Error::other(format!(
+            "Egress probe cleanup failed: {}",
+            e.message
+        )));
+    }
+    result
+        .map_err(|e| io::Error::other(format!("Egress filter startup probe failed: {}", e.message)))
+}
+
+async fn run_probe(c: &Config, b: &Sandbox) -> Result<()> {
+    let network = create(b, true).await?;
+    let details = http::get(&format!("/networks/{network}")).await?;
+    let gateway = details["IPAM"]["Config"][0]["Gateway"]
+        .as_str()
+        .and_then(|s| s.parse::<Ipv4Addr>().ok())
+        .ok_or_else(unavailable)?;
+    let listener = TcpListener::bind((gateway, 0)).await.map_err(|_| {
+        err(
+            503,
+            "egress_probe",
+            "Cannot bind a listener on the Docker bridge gateway",
+        )
+    })?;
+    let host = SocketAddrV4::new(gateway, listener.local_addr()?.port()).to_string();
+    let path = format!("/containers/create?name={}", b.container());
+    let request = json!({
+        "Image": c.image,
+        "Labels": {"sandport.id": b.id},
+        "Entrypoint": ["/.sandport"],
+        "Cmd": ["--egress-probe", host],
+        "Healthcheck": {"Test": ["NONE"]},
+        "HostConfig": {
+            "NetworkMode": network,
+            "CapDrop": ["ALL"],
+            "SecurityOpt": ["no-new-privileges"],
+            "Mounts": [{"Type":"bind","Source":c.executable,"Target":"/.sandport","ReadOnly":true}]
+        }
+    });
+    let (status, data) = http::request("POST", &path, Some(&request)).await?;
+    if !status.is_success() {
+        return Err(err(
+            503,
+            "egress_probe",
+            "Cannot create probe container using the preloaded sandbox image",
+        ));
+    }
+    let id = runtime::object_id(&data)?;
+    let (status, _) = http::request("POST", &format!("/containers/{id}/start"), None).await?;
+    if !status.is_success() {
+        return Err(err(503, "egress_probe", "Cannot start probe container"));
+    }
+    let (status, report) = http::request("POST", &format!("/containers/{id}/wait"), None).await?;
+    if !status.is_success() || report["StatusCode"] != 0 || !report["Error"].is_null() {
+        return Err(err(
+            503,
+            "egress_probe",
+            "Host listener was reachable or the forward filter did not reply. Check sandport firewall --help",
+        ));
+    }
+    drop(listener);
+    Ok(())
+}
+
+pub(crate) async fn verify_existing(b: &Sandbox, internet: bool) -> Result<()> {
+    let Some(container) = runtime::lookup(b, "containers").await? else {
+        return Ok(());
+    };
+    let rejected = || {
+        err(
+            503,
+            "egress_filter",
+            &format!(
+                "Sandbox {} has an incompatible Docker network. Recreate it before enabling --require-egress-filter",
+                b.id
+            ),
+        )
+    };
+    let network = runtime::lookup(b, "networks").await?.ok_or_else(rejected)?;
+    let name = b.container();
+    let attached = container["NetworkSettings"]["Networks"]
+        .as_object()
+        .ok_or_else(rejected)?;
+    let cidr = network["IPAM"]["Config"][0]["Subnet"]
+        .as_str()
+        .ok_or_else(rejected)?;
+    let base = cidr
+        .strip_suffix("/29")
+        .and_then(|s| s.parse::<Ipv4Addr>().ok())
+        .ok_or_else(rejected)?;
+    if attached.len() != 1
+        || attached.get(&name).is_none_or(|endpoint| {
+            endpoint["NetworkID"] != network["Id"]
+                && (endpoint["NetworkID"] != ""
+                    || container["HostConfig"]["NetworkMode"] != network["Id"]
+                    || container["State"]["Running"] != false)
+        })
+        || network["Driver"] != "bridge"
+        || network["EnableIPv6"] != false
+        || (!internet && network["Internal"] != true)
+        || !POOL.get().is_some_and(|p| p.contains(base))
+        || network["Options"]["com.docker.network.bridge.name"] != bridge(base)
+    {
+        return Err(rejected());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,20 +278,25 @@ mod tests {
             "192.168.0.0/30",
             "192.168.1.0/999",
         ] {
-            assert!(Pool::parse(invalid).is_none());
+            assert!(invalid.parse::<DockerSubnet>().is_err());
         }
-        let pool = Pool::parse("10.2.3.0/28").unwrap();
-        assert_eq!(pool.candidates(""), ["10.2.3.0/29", "10.2.3.8/29"]);
-        assert_eq!(pool.candidates(""), ["10.2.3.8/29", "10.2.3.0/29"]);
+        let pool = Pool::new("10.2.3.0/28".parse().unwrap());
+        let first = Ipv4Addr::new(10, 2, 3, 0);
+        let second = Ipv4Addr::new(10, 2, 3, 8);
+        assert_eq!(pool.candidates(""), [first, second]);
+        assert_eq!(pool.candidates(""), [second, first]);
+        assert_eq!(bridge(first), "sp-eg-0a020300");
         assert_eq!(
-            Pool::parse("192.168.0.0/16").unwrap().candidates("").len(),
+            Pool::new("192.168.0.0/16".parse().unwrap())
+                .candidates("")
+                .len(),
             8
         );
     }
 
     #[test]
     fn avoid_existing_networks_and_host_routes_in_reserved_pool() {
-        let pool = Pool::parse("10.2.3.0/28").unwrap();
+        let pool = Pool::new("10.2.3.0/28".parse().unwrap());
         let route = |ip: &str, mask: &str| {
             format!(
                 "header\neth0 00000000 0 0 0 0 0 00000000\nbr0 {:08X} 0 0 0 0 0 {:08X}",
@@ -156,11 +306,11 @@ mod tests {
         };
         assert_eq!(
             pool.candidates(&route("10.2.3.1", "255.255.255.255")),
-            ["10.2.3.8/29"]
+            [Ipv4Addr::new(10, 2, 3, 8)]
         );
         assert_eq!(
             pool.candidates(&route("10.2.3.8", "255.255.255.248")),
-            ["10.2.3.0/29"]
+            [Ipv4Addr::new(10, 2, 3, 0)]
         );
         assert!(
             pool.candidates(&route("10.2.0.0", "255.255.0.0"))

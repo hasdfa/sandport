@@ -1,6 +1,6 @@
 mod engine;
 pub(crate) mod http;
-mod network;
+pub(crate) mod network;
 mod runtime;
 
 use crate::{Config, Result, Sandbox, err};
