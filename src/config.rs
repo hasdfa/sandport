@@ -21,6 +21,7 @@ pub struct Config {
     pub builds: bool,
     pub internet: bool,
     pub sandbox_dns: Vec<Ipv4Addr>,
+    pub allow_setuid: bool,
     pub store: Arc<Store>,
     pub limits: Limits,
     pub volume_quota: u64,
@@ -90,6 +91,9 @@ pub struct Args {
     /// Upstream IPv4 resolver for online gVisor and Kata sandboxes. Repeat to set more than one.
     #[arg(long, requires = "internet", value_name = "IP")]
     sandbox_dns: Vec<Ipv4Addr>,
+    /// Omit no-new-privileges on new non-default template containers for images that require setuid.
+    #[arg(long)]
+    allow_setuid: bool,
     #[command(flatten)]
     limits: Limits,
     /// Maximum live bytes per volume for API writes (0 disables). Mounts require filesystem quotas.
@@ -254,6 +258,7 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
             builds: args.builds,
             internet: args.internet,
             sandbox_dns: args.sandbox_dns.clone(),
+            allow_setuid: args.allow_setuid,
             store,
             limits: args.limits.clone(),
             volume_quota: args.volume_quota,
@@ -310,6 +315,7 @@ impl Config {
             builds: true,
             internet: false,
             sandbox_dns: Vec::new(),
+            allow_setuid: false,
             limits: args.limits,
             volume_quota: 0,
             live_mounts: false,

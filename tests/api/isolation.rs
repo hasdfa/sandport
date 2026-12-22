@@ -1,4 +1,9 @@
-use super::Server;
+use super::{
+    Server,
+    backends::{
+        IMAGE_CAP_MASK, NO_CAPS, PROFILE_STATUS, assert_profile, verify_root_work, with_test_image,
+    },
+};
 use axum::http::Request;
 use futures_util::FutureExt;
 use serde_json::{Value, json};
@@ -52,6 +57,14 @@ async fn successful(s: &Server, path: &str, cmd: Value) -> String {
     let result = exec(s, path, cmd).await;
     assert_eq!(result["exit_code"], 0, "{result}");
     result["stdout"].as_str().unwrap().trim().to_owned()
+}
+
+async fn verify_profile(s: &Server, path: &str, backend: &str, template: &str, expected: &str) {
+    let result = exec(s, path, json!(PROFILE_STATUS)).await;
+    assert_eq!(result["exit_code"], 0, "{result}");
+    let status = result["stdout"].as_str().unwrap();
+    println!("{backend} {template} profile:\n{status}");
+    assert_profile(status, expected, expected, "1");
 }
 
 async fn sandbox(s: &Server, body: Value, check: impl AsyncFnOnce(&str, &Value)) {
@@ -218,6 +231,7 @@ async fn verify(backend: &str, runtime: &str) {
         let name = format!("sandport-{id}");
         let path = format!("/{id}");
         verify_runtime(&server, backend, runtime, id).await;
+        verify_profile(&server, &path, backend, "default", NO_CAPS).await;
         assert_eq!(
             docker(&[
                 "network",
@@ -362,4 +376,24 @@ async fn verify(backend: &str, runtime: &str) {
     })
     .await;
     assert_eq!(online.api("GET", "", "", 200).await, json!([]));
+    drop(online);
+
+    with_test_image("docker", IMAGE, "", async |image, state| {
+        let server = Server::start_with(state, backend, |c| {
+            c.args(["--template", "custom", "--image", image]);
+        })
+        .await;
+        sandbox(
+            &server,
+            json!({"template":"custom", "cpu":1, "ram_mb":256}),
+            async |id, row| {
+                assert_eq!(row["runtime"], backend);
+                verify_runtime(&server, backend, runtime, id).await;
+                verify_profile(&server, &format!("/{id}"), backend, "image", IMAGE_CAP_MASK).await;
+                verify_root_work(&server, id).await;
+            },
+        )
+        .await;
+    })
+    .await;
 }

@@ -24,6 +24,82 @@ fn container_runtime(backend: &str) -> Option<&'static str> {
     }
 }
 
+const IMAGE_CAPABILITIES: &[&str] = &[
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "SETGID",
+    "SETUID",
+    "NET_BIND_SERVICE",
+];
+
+// Linux capability names in the order of their UAPI numbers.
+const LINUX_CAPABILITIES: &[&str] = &[
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "DAC_READ_SEARCH",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "SETGID",
+    "SETUID",
+    "SETPCAP",
+    "LINUX_IMMUTABLE",
+    "NET_BIND_SERVICE",
+    "NET_BROADCAST",
+    "NET_ADMIN",
+    "NET_RAW",
+    "IPC_LOCK",
+    "IPC_OWNER",
+    "SYS_MODULE",
+    "SYS_RAWIO",
+    "SYS_CHROOT",
+    "SYS_PTRACE",
+    "SYS_PACCT",
+    "SYS_ADMIN",
+    "SYS_BOOT",
+    "SYS_NICE",
+    "SYS_RESOURCE",
+    "SYS_TIME",
+    "SYS_TTY_CONFIG",
+    "MKNOD",
+    "LEASE",
+    "AUDIT_WRITE",
+    "AUDIT_CONTROL",
+    "SETFCAP",
+    "MAC_OVERRIDE",
+    "MAC_ADMIN",
+    "SYSLOG",
+    "WAKE_ALARM",
+    "BLOCK_SUSPEND",
+    "AUDIT_READ",
+    "PERFMON",
+    "BPF",
+    "CHECKPOINT_RESTORE",
+];
+
+struct ContainerProfile {
+    idle: bool,
+    capabilities: &'static [&'static str],
+    security_opt: Option<&'static str>,
+}
+
+fn podman_capabilities() -> Result<&'static [&'static str]> {
+    let last = std::fs::read_to_string("/proc/sys/kernel/cap_last_cap")?
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| unavailable())?;
+    LINUX_CAPABILITIES.get(..=last).ok_or_else(|| {
+        err(
+            503,
+            "unavailable",
+            "Unrecognized Linux capability on Podman host",
+        )
+    })
+}
+
 fn unavailable() -> crate::ApiError {
     err(503, "unavailable", "Container operation failed")
 }
@@ -105,6 +181,15 @@ pub async fn check_quota_driver() -> Result<()> {
 }
 
 impl Sandbox {
+    fn container_profile(&self, c: &Config, entry: &str) -> ContainerProfile {
+        let idle = entry.is_empty() && self.template == "default" && c.template == "default";
+        ContainerProfile {
+            idle,
+            capabilities: if idle { &[] } else { IMAGE_CAPABILITIES },
+            security_opt: (idle || !c.allow_setuid).then_some("no-new-privileges"),
+        }
+    }
+
     pub fn container(&self) -> String {
         format!("sandport-{}", self.id)
     }
@@ -351,6 +436,7 @@ impl Sandbox {
             "type=bind,source={},target=/.sandport,readonly",
             c.executable.display()
         );
+        let profile = self.container_profile(c, entry);
         let mut args = vec![
             "create",
             "--name",
@@ -361,7 +447,6 @@ impl Sandbox {
             network,
             "--pull=never",
             "--init",
-            "--cap-drop=MKNOD",
             "--cpus",
             &cpu,
             "--memory",
@@ -375,6 +460,22 @@ impl Sandbox {
             "--mount",
             &guest,
         ];
+        if podman && !profile.idle {
+            // Podman grants --cap-add even to non-root users. Only narrow its defaults.
+            for cap in podman_capabilities()? {
+                if !profile.capabilities.contains(cap) {
+                    args.extend(["--cap-drop", cap]);
+                }
+            }
+        } else {
+            args.push("--cap-drop=ALL");
+            for cap in profile.capabilities {
+                args.extend(["--cap-add", cap]);
+            }
+        }
+        if let Some(opt) = profile.security_opt {
+            args.extend(["--security-opt", opt]);
+        }
         if podman {
             args.extend(["--http-proxy=false", "--log-driver=k8s-file"]);
         } else {
@@ -398,7 +499,7 @@ impl Sandbox {
             let mut words = entry.split_whitespace();
             args.extend(["--entrypoint", words.next().ok_or_else(unavailable)?, image]);
             args.extend(words);
-        } else if self.template == "default" && c.template == "default" {
+        } else if profile.idle {
             // Podman requires an existing workdir. Bind the sandbox's private directory.
             if podman && !self.mounts.iter().any(|m| m["mount_path"] == "/workspace") {
                 workspace = format!(
@@ -408,8 +509,6 @@ impl Sandbox {
                 args.extend(["--mount", &workspace]);
             }
             args.extend([
-                "--security-opt=no-new-privileges",
-                "--cap-drop=ALL",
                 "--workdir=/workspace",
                 "--entrypoint",
                 "/.sandport",

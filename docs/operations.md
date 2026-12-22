@@ -25,6 +25,63 @@ Validate experimental backends on the intended host before relying on them. Keep
 - Local mode creates fresh namespaces per invocation and exposes selected host binaries and libraries read-only. Only `/workspace` persists. Local commands have no cgroup limits.
 - Containers default to 2 CPUs and 4 GiB RAM. Sandport passes `--pids-limit=512` to the container engine. Kata does not apply that limit inside the VM. The guest may have its own PID limits. The VM’s memory and CPU bound how much host capacity a runaway process tree can consume. Kata uses CPU and memory for the base VM in addition to the sandbox reservation. The `--max-cpu` and `--max-memory-mb` admission limits do not account for that host overhead. Containers support application logs and pause. A pause consumes memory and can be lost when the runtime stops. Process handles, terminals and their output buffers are temporary.
 
+## Sandbox container privileges
+
+In v1.2.0 and later, the built-in `default` template keeps zero capabilities. Preloaded non-default, built and patched templates use the following capability list for root processes. Docker, gVisor and Kata drop all capabilities before adding back this list through the same Sandport profile. Rootless Podman keeps only capabilities in both this list and its configured defaults. Non-root image users start with empty effective and ambient capability sets.
+
+| Capabilities | Purpose |
+| --- | --- |
+| `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID` | Change ownership, work with files across ownership and permission boundaries, and preserve set-ID mode bits. |
+| `SETGID`, `SETUID` | Switch groups and users. |
+| `KILL` | Signal processes running as other users. |
+| `NET_BIND_SERVICE` | Bind ports below 1024 when the kernel requires the capability. |
+
+Omitted capabilities include `NET_RAW` for raw and packet sockets, `MKNOD` for device nodes, `SYS_CHROOT` for changing a process's root directory, `AUDIT_WRITE` for writing to the kernel audit log, and `SETFCAP` and `SETPCAP` for managing file and process capabilities. These operations are outside the privileges Sandport grants to image templates.
+
+No-new-privileges is on by default for both template types, so an executable cannot gain privileges from setuid, setgid or file capabilities. Docker retains its default seccomp and AppArmor profiles where supported. These restrictions reduce attack surface. Docker still shares the host kernel and provides no boundary for hostile tenants.
+
+### Image compatibility
+
+| If the image relies on | Change to make |
+| --- | --- |
+| `sudo` or another setuid or setgid tool | Do privileged setup during the trusted image build, or run the required setup directly as the image's root user if the available capabilities suffice. |
+| `ping` that opens raw sockets | Use an HTTP or TCP check for application reachability. Ping behavior depends on the tool and the kernel's support for unprivileged ping sockets. |
+| `chroot` at runtime | Prepare the required filesystem during the image build, or configure the application to use a directory directly if it supports one. |
+
+For an image that must use setuid, an operator can start Sandport with `--allow-setuid`. This omits no-new-privileges for **all new non-default template containers** on that server. A setuid, setgid or file-capability executable can then grant privileges permitted by the runtime, increasing the impact of running untrusted code or a vulnerable helper. The capability list remains in force. The flag is off by default and unavailable through the API. It has no effect if the Docker daemon itself sets `no-new-privileges` by default.
+
+### Replace containers without losing volume data
+
+Existing containers keep their original profile through upgrades and restarts. Pause writers and export required files from the writable layer, including any `/workspace` files stored there. The offline backup excludes this layer and Docker's anonymous volumes. Back up named volumes and start the upgraded server before deleting any old sandboxes. [Offline backup procedure](#back-up-and-restore-offline)
+
+Record the template and creation settings. Use `GET /v1/sandboxes/{id}/volumes` to record Sandport-managed mounts. Then list the container's mounts on the host that owns it, with `SID` set to the old sandbox ID. Set `engine=podman` and run as the Sandport service user for the Podman backend.
+
+```bash
+engine=docker
+"$engine" inspect --type container --format '{{json .Mounts}}' "sandport-$SID"
+```
+
+A Dockerfile `VOLUME` creates an anonymous volume that is missing from the Sandport API and the offline backup. **Sandbox deletion destroys it.** Check the `Destination` of every `volume` mount absent from the API list. The files API returns contents without owners or modes, so archive the whole directory instead. This example uses `/image-data`. Stop the old sandbox through the API first, and repeat the export for each path.
+
+```bash
+umask 077
+"$engine" run --rm --network none --volumes-from "sandport-$SID:ro" \
+  docker.io/library/alpine:3.22 tar -C /image-data -cf - . > image-data.tar
+tar -tf image-data.tar
+```
+
+Continue only if both commands succeed and the listing contains the files you need. The archive keeps numeric owners, modes and symbolic links. It does not keep extended attributes or ACLs.
+
+Delete the old sandbox with `DELETE /v1/sandboxes/{id}` to release its private volume claims. Sandport-managed named volumes remain. Create a replacement with `POST /v1/sandboxes` using the same volume names, paths, sharing modes, subdirectories and read-only settings.
+
+To restore the archive, stop the replacement through the API and set `NEW_SID` to its ID. **This replaces everything in the new sandbox's `/image-data`.** Start the sandbox through the API afterwards and check the contents before resuming work. Keep the archive until then. [Volume walkthrough](volumes.md)
+
+```bash
+"$engine" run --rm -i --network none --volumes-from "sandport-$NEW_SID" \
+  docker.io/library/alpine:3.22 \
+  sh -ec 'find /image-data -mindepth 1 -delete; tar -C /image-data -xpf -' < image-data.tar
+```
+
 ## Start and monitor
 
 Run as the owner of a private persistent directory with mode `0700`. Put the verified binary on the service's PATH. Inject a stable random `SANDPORT_KEY` of at least 24 characters through the service environment. Leave `SANDPORT_DATABASE_URL` unset for SQLite. This example uses the default loopback listener.

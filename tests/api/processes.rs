@@ -1,4 +1,7 @@
-use super::Server;
+use super::{
+    Server,
+    backends::{IMAGE_CAP_MASK, PROFILE_STATUS, assert_profile},
+};
 use axum::{body::Body, http::Request};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -22,6 +25,21 @@ async fn wait(server: &Server, path: &str) -> Value {
         .await;
     assert_eq!(v["running"], false, "{v}");
     v
+}
+
+pub(super) async fn verify_process_profile(server: &Server, id: &str) {
+    let root = format!("/{id}/processes");
+    for pty in [false, true] {
+        let path = launch(server, &root, json!({"cmd":PROFILE_STATUS,"pty":pty})).await;
+        assert_eq!(wait(server, &path).await["exit_code"], 0);
+        let logs = server.api("GET", &format!("{path}/logs"), "", 200).await;
+        assert_profile(
+            logs["stdout"].as_str().unwrap(),
+            IMAGE_CAP_MASK,
+            IMAGE_CAP_MASK,
+            "1",
+        );
+    }
 }
 
 async fn terminal(server: &Server, id: &str) {
