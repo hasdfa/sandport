@@ -126,7 +126,7 @@ Docker events refresh sandbox state. While connected, reads can reuse an inspect
 
 ### Filter sandbox egress
 
-For local Docker, Sandport's optional host firewall restricts sandbox-initiated connections to the host, peer sandboxes, private networks and cloud metadata while preserving private previews. Use the same dedicated `--docker-subnet` for the firewall and server. Add `--require-egress-filter` to verify the filter before serving. Keep the table installed while sandboxes exist. See the [Docker networking guide](https://hasdfa.github.io/sandport/networking/) for installation, allowlists, boot setup and troubleshooting.
+For local Docker, Sandport's optional host firewall restricts sandbox-initiated connections to the host, peer sandboxes, private networks and cloud metadata while preserving private previews. Use the same dedicated `--docker-subnet` for the firewall and server. Add `--require-egress-filter` to verify the filter before serving. Guarded servers using `--internet` also require explicit `--sandbox-dns` entries. Keep the table installed while sandboxes exist. See the [Docker networking guide](https://hasdfa.github.io/sandport/networking/) for installation, allowlists, boot setup and troubleshooting.
 
 ## Back up and restore offline
 

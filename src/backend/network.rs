@@ -1,9 +1,10 @@
 use super::{http, runtime, unavailable};
 use crate::{Config, Result, Sandbox, err};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     fmt, io,
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddrV4, UdpSocket},
     str::FromStr,
     sync::{
         OnceLock,
@@ -44,6 +45,15 @@ impl FromStr for DockerSubnet {
 impl fmt::Display for DockerSubnet {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(out, "{}/{}", self.base, self.prefix)
+    }
+}
+
+impl DockerSubnet {
+    pub(crate) fn probe_target(self) -> SocketAddrV4 {
+        let [a, b, c, d] = self.base.octets();
+        // Aligned subnets leave four bits for the prefix, so every CIDR gets a distinct target.
+        let port = (u16::from_be_bytes([c, d]) | (self.prefix - 16) as u16) + 1;
+        SocketAddrV4::new(Ipv4Addr::new(198, 18, a, b), port)
     }
 }
 
@@ -154,22 +164,34 @@ pub(super) async fn create(b: &Sandbox, internet: bool) -> Result<String> {
     }).await.map_err(|_| unavailable())?
 }
 
-pub(crate) async fn probe(c: &Config) -> io::Result<()> {
+pub(crate) async fn probe(c: &Config, subnet: DockerSubnet) -> io::Result<()> {
     let mut b = Sandbox::default();
-    b.id = format!("egress-probe-{}", crate::id());
-    let result = run_probe(c, &b).await;
-    let cleanup = runtime::cleanup(&b).await;
-    if let Err(e) = cleanup {
-        return Err(io::Error::other(format!(
-            "Egress probe cleanup failed: {}",
+    let identity = Sha256::digest(c.dir.as_os_str().as_encoded_bytes());
+    b.id = format!("egress-probe-{}", hex::encode(&identity[..16]));
+    let cleanup_error = |e: crate::ApiError| {
+        io::Error::other(format!(
+            "Egress probe cleanup for {} failed: {}",
+            b.container(),
             e.message
-        )));
-    }
+        ))
+    };
+    runtime::cleanup(&b).await.map_err(cleanup_error)?;
+    let target = subnet.probe_target();
+    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?
+        .connect(target)
+        .map_err(|e| {
+            io::Error::other(format!(
+                "Cannot route to egress probe target {} on the Docker host: {e}",
+                target.ip()
+            ))
+        })?;
+    let result = run_probe(c, &b, target).await;
+    runtime::cleanup(&b).await.map_err(cleanup_error)?;
     result
         .map_err(|e| io::Error::other(format!("Egress filter startup probe failed: {}", e.message)))
 }
 
-async fn run_probe(c: &Config, b: &Sandbox) -> Result<()> {
+async fn run_probe(c: &Config, b: &Sandbox, target: SocketAddrV4) -> Result<()> {
     let network = create(b, true).await?;
     let details = http::get(&format!("/networks/{network}")).await?;
     let gateway = details["IPAM"]["Config"][0]["Gateway"]
@@ -189,7 +211,7 @@ async fn run_probe(c: &Config, b: &Sandbox) -> Result<()> {
         "Image": c.image,
         "Labels": {"sandport.id": b.id},
         "Entrypoint": ["/.sandport"],
-        "Cmd": ["--egress-probe", host],
+        "Cmd": ["--egress-probe", host, target.to_string()],
         "Healthcheck": {"Test": ["NONE"]},
         "HostConfig": {
             "NetworkMode": network,
@@ -212,6 +234,13 @@ async fn run_probe(c: &Config, b: &Sandbox) -> Result<()> {
         return Err(err(503, "egress_probe", "Cannot start probe container"));
     }
     let (status, report) = http::request("POST", &format!("/containers/{id}/wait"), None).await?;
+    if report["StatusCode"] == crate::egress::PROBE_NO_ROUTE {
+        return Err(err(
+            503,
+            "egress_probe",
+            "No route from the sandbox to the egress probe target",
+        ));
+    }
     if !status.is_success() || report["StatusCode"] != 0 || !report["Error"].is_null() {
         return Err(err(
             503,
@@ -223,7 +252,7 @@ async fn run_probe(c: &Config, b: &Sandbox) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn verify_existing(b: &Sandbox, internet: bool) -> Result<()> {
+pub(crate) async fn verify_existing(b: &Sandbox, c: &Config) -> Result<()> {
     let Some(container) = runtime::lookup(b, "containers").await? else {
         return Ok(());
     };
@@ -258,11 +287,21 @@ pub(crate) async fn verify_existing(b: &Sandbox, internet: bool) -> Result<()> {
         })
         || network["Driver"] != "bridge"
         || network["EnableIPv6"] != false
-        || (!internet && network["Internal"] != true)
+        || (!c.internet && network["Internal"] != true)
         || !POOL.get().is_some_and(|p| p.contains(base))
         || network["Options"]["com.docker.network.bridge.name"] != bridge(base)
     {
         return Err(rejected());
+    }
+    if network["Internal"] != true && container["HostConfig"]["Dns"] != json!(c.sandbox_dns) {
+        return Err(err(
+            503,
+            "egress_filter",
+            &format!(
+                "Sandbox {} must be recreated with the configured --sandbox-dns resolvers before using --require-egress-filter",
+                b.id
+            ),
+        ));
     }
     Ok(())
 }
@@ -270,6 +309,17 @@ pub(crate) async fn verify_existing(b: &Sandbox, internet: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_target_identifies_the_whole_pool() {
+        let target = |cidr: &str| cidr.parse::<DockerSubnet>().unwrap().probe_target();
+        let pool = target("10.247.96.0/24");
+        assert_ne!(pool, target("10.247.96.0/25"));
+        assert_ne!(pool, target("10.247.96.16/28"));
+        assert_ne!(pool, target("10.246.96.0/24"));
+        assert_eq!(target("192.168.255.240/28").port(), 65533);
+    }
+
     #[test]
     fn only_aligned_private_networks_can_supply_sandbox_bridges() {
         for invalid in [

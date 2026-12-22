@@ -5,7 +5,7 @@ description: Check what Docker sandboxes can reach and restrict egress with the 
 
 Sandport creates a separate Docker bridge for each sandbox. By default it is an internal bridge with no external route. It can still reach services listening on the bridge gateway. With `--internet`, Sandport can use a bridge that routes through the Docker host. Without an egress filter, that includes routes to private networks and cloud metadata. A create request with `{"allow_internet_access":false}` still gets an internal bridge.
 
-The table shows what the [network CI job](https://github.com/hasdfa/sandport/actions/workflows/network.yml) observed with test listeners and routes in place. A dash means CI did not exercise that combination. Docker can impose additional restrictions, including isolation between bridges.
+The table shows what the [network CI job](https://github.com/hasdfa/sandport/actions/workflows/network.yml) observed with test listeners and routes in place. A dash means CI did not exercise that combination. The default internal bridge prevents routed access. A refusal on that bridge alone does not verify the filter. Docker can impose additional restrictions, including isolation between bridges.
 
 | Connection | Default bridge, no filter | `--internet`, no filter | Filter, default bridge | Filter and `--internet` |
 | --- | --- | --- | --- | --- |
@@ -22,7 +22,7 @@ The table shows what the [network CI job](https://github.com/hasdfa/sandport/act
 
 Use the local Engine API on a rootful Linux Docker host. You need `nft` and host firewall privileges for installation. Run `sandport firewall --help` to check that your Sandport build includes the command.
 
-1. Choose an unused, aligned private IPv4 range between `/16` and `/28`. Check Docker networks, host and VPN routes, and the networks the host can reach. Reserve the `sp-eg-*` bridge name prefix for Sandport. Each sandbox uses one `/29`, including stopped sandboxes. A `/24` provides 32 bridges. Leave one free for the startup probe.
+1. Choose an unused, aligned private IPv4 range between `/16` and `/28`. Check Docker networks, host and VPN routes, and the networks the host can reach. Keep the SSH client address you use to administer the host outside the range. The filter also matches those source addresses, so an overlap can cut off SSH. Reserve the `sp-eg-*` bridge name prefix for Sandport. Each sandbox uses one `/29`, including stopped sandboxes. A `/24` provides 32 bridges. Leave one free for the startup probe.
 2. Before the first install, print the rules and check them with `nft`. Substitute your range for the example.
 
    ```bash
@@ -44,13 +44,15 @@ Use the local Engine API on a rootful Linux Docker host. You need `nft` and host
      --docker-subnet "$subnet" --require-egress-filter
    ```
 
-   Check the API with `curl -fsS http://127.0.0.1:8787/healthz` from another shell. Add `--internet` to the server command only when sandboxes need routed access. A containerized controller needs `--network host` for the probe and previews. Install the table separately on the Docker host.
+   Check the API with `curl -fsS http://127.0.0.1:8787/healthz` from another shell. For routed access, add `--internet --sandbox-dns 1.1.1.1` or choose another reachable upstream. A containerized controller needs `--network host` for the probe and previews. Install the table separately on the Docker host.
 
 ### What the startup check verifies
 
-`--require-egress-filter` requires `--docker-subnet`. It starts a disposable container from the preloaded template image on a bridge in that range. The probe must fail to reach a real TCP listener on the host gateway and receive the filter's rejection for a reserved IPv4 destination. Sandport refuses to serve if the check fails. The server uses its normal Docker access for the probe.
+`--require-egress-filter` requires `--docker-subnet`. It starts a disposable container from the preloaded template image on a bridge in that range. The probe must fail to reach a real TCP listener on the host gateway and observe the expected rejection and drop for the configured CIDR. The host needs a route to the reserved probe address so the packet reaches the forward filter. Sandport refuses to serve if the check fails. The server uses its normal Docker access for the probe.
 
-Adding or changing the subnet affects new bridges. Before using the startup check, recreate sandboxes whose Docker networks were created before the filter support or outside the selected range. If you are switching off `--internet`, recreate existing sandboxes with internet-enabled bridges. Keep the table installed whenever sandboxes exist. The probe runs at startup.
+Adding or changing the subnet affects new bridges. Before using the startup check, recreate sandboxes whose Docker networks were created before the filter support or outside the selected range. If you are switching off `--internet`, recreate existing sandboxes with internet-enabled bridges. With `--internet` and the guard, existing online sandboxes must have the same explicit `--sandbox-dns` entries as the server. Recreate any that inherited their resolvers or used a different list.
+
+The guard runs only at startup. Removing the table exposes running sandboxes immediately to whatever the remaining Docker and host rules permit. Monitor the `input` and `forward` chains in `sudo nft list table inet sandport_egress` and alert if they disappear after a firewall change.
 
 ## Allow a private service
 
@@ -60,18 +62,28 @@ For example, if a package proxy on a separate private host listens at `192.168.2
 sudo sandport firewall --docker-subnet "$subnet" --allow 192.168.253.2:8081 --apply
 ```
 
-Each `--allow IP[/PREFIX]:PORT` permits TCP and UDP to that routed IPv4 address or aligned range and port. Repeat the flag for multiple endpoints. Include every exception you want to keep each time you apply the filter. Exceptions can open private and carrier-grade NAT addresses. Host services, peer sandbox bridges, DNAT destinations, and reserved ranges such as cloud metadata stay blocked. Docker and the rest of the host firewall can still block traffic.
+Each `--allow IP[/PREFIX]:PORT` permits TCP and UDP to that routed IPv4 address or aligned range and port. Prefixes run from `/1` to `/32`. A broad range also opens the matching private and carrier-grade NAT addresses on that port. Repeat the flag for multiple endpoints and include every exception you want to keep each time you apply the filter. Host services, peer sandbox bridges, DNAT destinations, and reserved ranges such as cloud metadata stay blocked. Docker and the rest of the host firewall can still block traffic.
 
-## Load the filter after reboot
+## Keep the filter through firewall reloads and reboots
 
-Have the host apply the same command, with the same range and allowlist, before starting Sandport or its sandboxes. For a host-managed `sandport.service`, use `sudo systemctl edit sandport.service` to add a drop-in. Use a root-owned installed binary and repeat any allowlist entries in the command.
+After installing the filter, save the printed ruleset in a root-owned file using the same subnet and allowlist. The example uses `/etc/nftables.d/sandport.nft`. Create the directory first if your host does not have it.
 
-```ini
-[Service]
-ExecStartPre=+/usr/local/bin/sandport firewall --docker-subnet 10.247.96.0/24 --apply
+```bash
+sandport firewall --docker-subnet "$subnet" --allow 192.168.253.2:8081 \
+  | sudo tee /etc/nftables.d/sandport.nft >/dev/null
 ```
 
-The `+` runs the pre-start command with host privileges. The server still runs as its configured service user. Use `sudo systemctl enable sandport.service` if it does not already start at boot. If workloads can start independently of the Sandport service, install the table through the host's boot-time firewall configuration before those workloads start. After reboot, verify the table is listed and guarded Sandport startup succeeds.
+Confirm `inet sandport_egress` is reserved for Sandport and any existing table has the Sandport ownership comment. Add the following to the file your nftables service loads, usually `/etc/nftables.conf`. Use a single include for this file. The three commands replace just that table in one transaction on every reload.
+
+```text
+add table inet sandport_egress
+delete table inet sandport_egress
+include "/etc/nftables.d/sandport.nft"
+```
+
+Keep Docker's rules outside any global `flush ruleset` in your firewall reload or stop configuration. Prefer `sudo systemctl reload nftables` after adding the include. Some units flush all rules on stop. To use `systemctl restart nftables` on those hosts, clear that stop action with `ExecStop=` in a `[Service]` drop-in before restarting. Check the configuration with `sudo nft -c -f /etc/nftables.conf` and list the Sandport table after the reload.
+
+Enable the nftables service at boot and order it before Docker or any service that starts the sandboxes. Update the saved file whenever you change the subnet or allowlist. After reboot, verify the table is listed and guarded Sandport startup succeeds.
 
 ## Diagnose a blocked connection
 
@@ -83,12 +95,12 @@ The `+` runs the pre-start command with host privileges. The server still runs a
    curl --noproxy '*' --connect-timeout 2 -fsS https://example.com/
    ```
 
-   Docker's embedded resolver is at `127.0.0.11`. If Docker sends upstream DNS requests from the sandbox network namespace, use a reachable public IPv4 resolver or an allowlisted routed private resolver on port 53. In CI, a public hostname resolved to the private test address and the connection still failed. The filter evaluates the actual destination address and port.
+   Docker's embedded resolver is at `127.0.0.11`. Docker can send queries to inherited upstream resolvers from the host network namespace, outside this filter. Guarded online sandboxes require explicit `--sandbox-dns IP` entries so queries pass through the filter from the sandbox. Repeat the flag for multiple IPv4 resolvers. Use a reachable public server or allowlist your routed private resolver on port 53. Even after a successful lookup, the filter checks the actual destination address and port.
 3. Run `sudo nft list table inet sandport_egress` on the host before and after the test. Check whether a drop counter increases, and compare the destination IP and port with the allowlist. If the policy permits the flow, check Docker's firewall rules, the host route and whether the service is listening.
 
 ## Remove the filter
 
-Stop affected sandboxes and Sandport first. Disable the boot-time command and remove `--require-egress-filter` from the server configuration if you intend to run without the policy. Remove the table on the Docker host.
+Stop affected sandboxes and Sandport first. Remove the persistent table commands and include from your nftables configuration. Remove `--require-egress-filter` from the server configuration if you intend to run without the policy. Remove the table on the Docker host.
 
 ```bash
 sudo sandport firewall --remove --apply

@@ -184,6 +184,9 @@ pub(super) async fn create(
     if let Some(opt) = profile.security_opt {
         payload["HostConfig"]["SecurityOpt"] = json!([opt]);
     }
+    if internet && !c.sandbox_dns.is_empty() {
+        payload["HostConfig"]["Dns"] = json!(c.sandbox_dns);
+    }
     if c.limits.disk_quota_gb != 0 {
         payload["HostConfig"]["StorageOpt"] = json!({"size":format!("{}G",b.disk)});
     }

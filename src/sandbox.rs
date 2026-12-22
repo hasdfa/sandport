@@ -164,7 +164,7 @@ pub async fn load(c: &Config, volumes: &Volumes, require_egress_filter: bool) ->
     let mut rows = stream::iter(saved)
         .map(|mut b| async move {
             if require_egress_filter {
-                crate::backend::network::verify_existing(&b, c.internet).await?;
+                crate::backend::network::verify_existing(&b, c).await?;
             }
             if b.standby || matches!(b.state.as_str(), "deleting" | "provisioning") {
                 if b.cleanup_record(c).await.is_ok() {

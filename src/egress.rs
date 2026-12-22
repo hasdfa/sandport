@@ -11,7 +11,7 @@ use std::{
 
 const TABLE: &str = "sandport_egress";
 const OWNER: &str = "Managed by Sandport firewall";
-const PROBE_TARGET: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9);
+pub(crate) const PROBE_NO_ROUTE: i32 = 2;
 const RESERVED: &str = "0.0.0.0/8, 100.100.100.200, 127.0.0.0/8, 168.63.129.16, 169.254.0.0/16, \
     192.0.0.0/24, 192.0.2.0/24, 192.31.196.0/24, 192.52.193.0/24, 192.88.99.0/24, 192.175.48.0/24, \
     198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4";
@@ -44,13 +44,13 @@ impl FromStr for Endpoint {
     type Err = &'static str;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let invalid = "expected an IPv4 address or aligned CIDR and nonzero port";
+        let invalid = "expected an IPv4 address or aligned /1 through /32 CIDR and nonzero port";
         let (network, port) = value.split_once(':').ok_or(invalid)?;
         let (address, prefix) = network.split_once('/').unwrap_or((network, "32"));
         let address: Ipv4Addr = address.parse().map_err(|_| invalid)?;
         let prefix: u32 = prefix.parse().map_err(|_| invalid)?;
         let port = port.parse().map_err(|_| invalid)?;
-        if prefix > 32
+        if !(1..=32).contains(&prefix)
             || !u64::from(address.to_bits()).is_multiple_of(1 << (32 - prefix))
             || port == 0
         {
@@ -73,6 +73,7 @@ impl Firewall {
         let Some(subnet) = self.docker_subnet else {
             return rules;
         };
+        let target = subnet.probe_target();
         // Use a separate create because some nft versions ignore its nested chains.
         write!(
             rules,
@@ -105,8 +106,8 @@ table inet {TABLE} {{
         ip daddr {} tcp dport {} counter reject with icmp type prot-unreachable
         ip daddr {{ {RESERVED} }} counter drop
 "#,
-            PROBE_TARGET.ip(),
-            PROBE_TARGET.port(),
+            target.ip(),
+            target.port(),
         )
         .unwrap();
         for endpoint in &self.allow {
@@ -196,19 +197,29 @@ fn ownership_handle(table: &str) -> io::Result<u64> {
         })
 }
 
-pub fn guest_probe(host: SocketAddrV4) -> io::Result<()> {
+pub fn guest_probe(host: SocketAddrV4, target: SocketAddrV4) -> io::Result<()> {
     let connect =
         |addr: SocketAddrV4| TcpStream::connect_timeout(&addr.into(), Duration::from_secs(2));
     if connect(host).is_ok() {
         return Err(io::Error::other("Sandbox can reach the host listener"));
     }
-    // A distinct firewall response proves the forward path ran even if the target has no service.
-    if connect(PROBE_TARGET).err().and_then(|e| e.raw_os_error()) != Some(libc::ENOPROTOOPT) {
-        return Err(io::Error::other(
-            "Sandbox did not receive the egress firewall's probe response",
-        ));
+    let neighboring_port = target
+        .port()
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("Invalid egress probe port"))?;
+    let control = SocketAddrV4::new(*target.ip(), neighboring_port);
+    // Test the dropped port first so ICMP rate limiting cannot hide a generic rejection.
+    let error = connect(control)
+        .err()
+        .ok_or_else(|| io::Error::other("Egress probe control port was reachable"))?;
+    if error.kind() != io::ErrorKind::TimedOut {
+        return Err(error);
     }
-    Ok(())
+    match connect(target) {
+        Err(e) if e.raw_os_error() == Some(libc::ENOPROTOOPT) => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => Err(io::Error::other("Egress probe port was reachable")),
+    }
 }
 
 #[cfg(test)]
@@ -252,7 +263,7 @@ mod tests {
             "ct status dnat counter drop",
             "oifname \"sp-eg-*\" counter drop",
             "ip daddr 10.40.0.0/24 counter drop",
-            "ip daddr 192.0.2.1 tcp dport 9 counter reject with icmp type prot-unreachable",
+            "ip daddr 198.18.10.40 tcp dport 9 counter reject with icmp type prot-unreachable",
             "ip daddr 192.168.10.0/24 meta l4proto { tcp, udp } th dport 8443 accept",
             "ip daddr 10.2.3.4/32 meta l4proto { tcp, udp } th dport 53 accept",
             "ip daddr { 0.0.0.0/8,",
@@ -289,7 +300,7 @@ mod tests {
         ] {
             assert!(value.parse::<Endpoint>().is_err(), "{value}");
         }
-        assert!("0.0.0.0/0:65535".parse::<Endpoint>().is_ok());
+        assert!("0.0.0.0/0:65535".parse::<Endpoint>().is_err());
         for flags in [
             &["firewall"][..],
             &["firewall", "--remove"],

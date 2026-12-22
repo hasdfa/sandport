@@ -13,11 +13,14 @@ metadata=169.254.169.254
 public_host=11.254.253.1
 public_peer=11.254.253.2
 private_name=192-168-253-2.sslip.io
+internal_name=proxy.sandport.test
+public_dns=(--sandbox-dns 1.1.1.1 --sandbox-dns 8.8.8.8)
 image=sandport-network-test
 peer_ns=sandport-ci-peer
 runner_ip=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([^ ]*\).*/\1/p')
 server=
 boxes=()
+resolver_mounts=()
 
 api() {
   curl -q -fsS --max-time 25 --header @- "$@" <<<"Authorization: Bearer $SANDPORT_KEY"
@@ -37,6 +40,7 @@ cleanup() {
   fi
   for box in "${boxes[@]}"; do api -X DELETE "$api_url/v1/sandboxes/$box" >/dev/null || true; done
   stop_server || true
+  for path in "${resolver_mounts[@]}"; do sudo umount "$path" || true; done
   sudo "$binary" firewall --remove --apply || true
   rm -rf "$root"
 }
@@ -111,22 +115,14 @@ check_offline() {
   echo 'blocked | external DNS on the internal bridge'
 }
 require_refusal() {
+  local expected=$1
+  shift
   local status=0
   timeout 30 "$binary" serve --listen 127.0.0.1:18787 --data "$root/data" --image "$image" \
     --docker-subnet "$subnet" --require-egress-filter "$@" >"$root/server-refusal.log" 2>&1 || status=$?
   [[ "$status" == 1 ]]
-  grep -F 'Host listener was reachable or the forward filter did not reply' "$root/server-refusal.log"
+  grep -F "$expected" "$root/server-refusal.log"
 }
-
-# Runner-provided resolvers can use cloud addresses that the filter blocks.
-daemon_config=/etc/docker/daemon.json
-if sudo test -f "$daemon_config"; then
-  sudo cat "$daemon_config"
-else
-  echo '{}'
-fi | jq '.dns = ["1.1.1.1", "8.8.8.8"]' > "$root/daemon.json"
-sudo install -m 644 "$root/daemon.json" "$daemon_config"
-sudo systemctl restart docker
 
 docker build -t "$image" - <<'DOCKERFILE'
 FROM alpine:3.22
@@ -149,6 +145,9 @@ for address in "$private" "$metadata" "$public_peer"; do
   sudo ip route add table 247 "$address/32" via 198.19.64.2 dev sp-ci-host
 done
 sudo ip rule add from "$subnet" lookup 247 priority 10247
+sudo ip route add "$private/32" via 198.19.64.2 dev sp-ci-host
+sudo ip netns exec "$peer_ns" dnsmasq --keep-in-foreground --no-resolv --bind-interfaces \
+  --listen-address="$private" --address="/$internal_name/$private" >"$root/dns.log" 2>&1 &
 for port in 8080 8081; do
   sudo ip netns exec "$peer_ns" python3 -m http.server "$port" --directory "$root" >"$root/peer-$port.log" 2>&1 &
 done
@@ -181,9 +180,89 @@ assert_private_targets() {
   probe "$client" "$expected" 'routed private endpoint at unlisted port' "http://$private:8080/"
 }
 
-echo '=== No filter, internet enabled ==='
-require_refusal --internet
+delete_targets() {
+  for box in "${boxes[@]}"; do api -X DELETE "$api_url/v1/sandboxes/$box" >/dev/null; done
+  boxes=()
+}
+
+echo '=== Inherited and explicit private DNS ==='
+apply_firewall
+printf 'nameserver %s\nnameserver 1.1.1.1\n' "$private" >"$root/resolv.conf"
+while IFS= read -r path; do
+  [[ -f "$path" ]] || continue
+  sudo mount --bind "$root/resolv.conf" "$path"
+  resolver_mounts+=("$path")
+done < <(readlink -f /etc/resolv.conf /run/systemd/resolve/resolv.conf | sort -u)
 start_server --internet
+create_box
+guest "$box" "nslookup -type=A '$internal_name' 127.0.0.11" \
+  | jq -e --arg ip "$private" '.exit_code==0 and (.stdout | contains($ip))' >/dev/null
+echo 'allowed | Docker inherited the private DNS resolver'
+stop_server
+for path in "${resolver_mounts[@]}"; do sudo umount "$path"; done
+resolver_mounts=()
+
+require_refusal 'requires --sandbox-dns' --internet
+require_refusal 'must be recreated with the configured --sandbox-dns' --internet "${public_dns[@]}"
+start_server --internet "${public_dns[@]}"
+delete_targets
+stop_server
+
+start_server --internet --sandbox-dns "$private" --require-egress-filter
+create_box
+guest "$box" "timeout 6 nslookup -type=A '$internal_name' 127.0.0.11" \
+  | jq -e '.exit_code!=0' >/dev/null
+echo 'blocked | Explicit private DNS resolver on an unlisted port'
+sudo "$binary" firewall --docker-subnet "$subnet" --allow "$private:53" --apply
+guest "$box" "nslookup -type=A '$internal_name' 127.0.0.11" \
+  | jq -e --arg ip "$private" '.exit_code==0 and (.stdout | contains($ip))' >/dev/null
+echo 'allowed | Explicit private DNS resolver on allowlisted port 53'
+delete_targets
+stop_server
+sudo "$binary" firewall --remove --apply
+
+echo '=== Probe policy and leftovers ==='
+probe_failure='Host listener was reachable or the forward filter did not reply'
+sudo nft -f - <<EOF
+table inet sandport_ci_probe {
+    chain input {
+        type filter hook input priority -5;
+        ip saddr $subnet drop
+    }
+    chain forward {
+        type filter hook forward priority -5;
+        ip saddr $subnet ip daddr 198.18.0.0/15 tcp dport 1-65535 reject with icmp type prot-unreachable
+    }
+}
+EOF
+require_refusal "$probe_failure" --internet "${public_dns[@]}"
+sudo nft delete table inet sandport_ci_probe
+echo 'refused | Generic firewall rejection'
+sudo "$binary" firewall --docker-subnet 10.247.96.0/25 --apply
+require_refusal "$probe_failure" --internet "${public_dns[@]}"
+echo 'refused | Stale narrower firewall table'
+apply_firewall
+sudo ip route add unreachable 198.18.10.247/32
+require_refusal 'Cannot route to egress probe target' --internet "${public_dns[@]}"
+sudo ip route del unreachable 198.18.10.247/32
+probe_hash=$(printf '%s' "$(realpath "$root/data")" | sha256sum | cut -c1-32)
+probe_id=egress-probe-$probe_hash
+probe_name=sandport-$probe_id
+docker network create --label "sandport.id=$probe_id" --subnet 10.247.96.0/29 "$probe_name"
+docker create --label "sandport.id=$probe_id" --name "$probe_name" --network "$probe_name" "$image"
+start_server --internet "${public_dns[@]}" --require-egress-filter
+if docker container inspect "$probe_name" >/dev/null 2>&1 ||
+   docker network inspect "$probe_name" >/dev/null 2>&1; then
+  echo '::error::The disposable probe left Docker resources behind'
+  exit 1
+fi
+echo 'removed | Owned leftovers from a previous probe'
+stop_server
+sudo "$binary" firewall --remove --apply
+
+echo '=== No filter, internet enabled ==='
+require_refusal "$probe_failure" --internet "${public_dns[@]}"
+start_server --internet "${public_dns[@]}"
 create_targets
 client_net=/proc/$(docker inspect -f '{{.State.Pid}}' "sandport-$client")/ns/net
 bridge=$(docker network inspect -f '{{index .Options "com.docker.network.bridge.name"}}' "sandport-$client")
@@ -212,6 +291,16 @@ sudo "$binary" firewall --docker-subnet "$subnet" --apply
 sudo nft list table inet sandport_egress
 apply_firewall
 apply_firewall
+sudo "$binary" firewall --docker-subnet "$subnet" --allow "$private:8081" \
+  --allow "$public_peer:8080" --allow "$metadata:8080" >"$root/sandport.nft"
+cat >"$root/nftables.conf" <<EOF
+add table inet sandport_egress
+delete table inet sandport_egress
+include "$root/sandport.nft"
+EOF
+sudo nft -f "$root/nftables.conf"
+sudo nft -f "$root/nftables.conf"
+echo 'reloaded | Persisted Sandport ruleset'
 assert_private_targets blocked
 probe "$client" blocked 'host IPv6 listener' 'http://[fd96:247::1]:18081/'
 probe "$client" allowed 'routed private endpoint at the allowlisted port' "http://$private:8081/"
@@ -231,24 +320,22 @@ diff -u "$root/iptables-before" "$root/iptables-after"
 echo 'unchanged | Docker firewall after removal'
 assert_private_targets allowed
 stop_server
-require_refusal --internet
+require_refusal "$probe_failure" --internet "${public_dns[@]}"
 apply_firewall
-start_server --internet --require-egress-filter
+start_server --internet "${public_dns[@]}" --require-egress-filter
 echo 'passed | guarded startup with the filter and existing sandboxes'
-for box in "${boxes[@]}"; do api -X DELETE "$api_url/v1/sandboxes/$box" >/dev/null; done
-boxes=()
+delete_targets
 stop_server
 
 echo '=== No filter, internet disabled ==='
 sudo "$binary" firewall --remove --apply
-require_refusal
+require_refusal "$probe_failure"
 start_server
 create_targets
 probe "$client" allowed 'host listener via internal bridge gateway' "http://$gateway:18080/"
 check_offline
 preview "$peer"
-for box in "${boxes[@]}"; do api -X DELETE "$api_url/v1/sandboxes/$box" >/dev/null; done
-boxes=()
+delete_targets
 stop_server
 
 echo '=== Filter installed, internet disabled ==='

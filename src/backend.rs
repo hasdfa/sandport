@@ -489,6 +489,10 @@ impl Sandbox {
         if let Some(mount) = &resolver {
             args.extend(["--mount", mount]);
         }
+        let dns: Vec<_> = c.sandbox_dns.iter().map(|ip| ip.to_string()).collect();
+        if self.backend == "docker" && internet {
+            args.extend(dns.iter().flat_map(|ip| ["--dns", ip.as_str()]));
+        }
         let quota = format!("size={}G", self.disk);
         if c.limits.disk_quota_gb > 0 {
             args.extend(["--storage-opt", &quota]);

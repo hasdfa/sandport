@@ -24,7 +24,7 @@ jobs:
       - name: Install build and firewall tools
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y musl-tools nftables
+          sudo apt-get install -y musl-tools nftables dnsmasq-base
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --target "$TARGET"
       - name: Verify the Rust code
         run: |

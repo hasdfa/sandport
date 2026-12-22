@@ -150,7 +150,20 @@ fn main() -> io::Result<()> {
             .next()
             .and_then(|s| s.to_str()?.parse().ok())
             .ok_or_else(|| io::Error::other("Missing egress probe listener address"))?;
-        return egress::guest_probe(host);
+        let target = argv
+            .next()
+            .and_then(|s| s.to_str()?.parse().ok())
+            .ok_or_else(|| io::Error::other("Missing egress probe forwarding target"))?;
+        let result = egress::guest_probe(host, target);
+        if result.as_ref().is_err_and(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable
+            )
+        }) {
+            std::process::exit(egress::PROBE_NO_ROUTE);
+        }
+        return result;
     }
     if let Some(flag) = flag
         && argv.next().is_none()
@@ -240,7 +253,7 @@ async fn serve(args: Args, key: String, database: String) -> io::Result<()> {
     let (config, _lock) = config::init(&args, key, &database).await?;
     drop(database);
     if args.require_egress_filter {
-        backend::network::probe(&config).await?;
+        backend::network::probe(&config, args.docker_subnet.unwrap()).await?;
     }
     let templates = Templates::new(&config)
         .await
