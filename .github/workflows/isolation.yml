@@ -21,6 +21,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.99.1
       TARGET: x86_64-unknown-linux-musl
+      SANDBOX_IMAGE: python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -58,9 +59,9 @@ jobs:
       - name: Prepare the sandbox image and static build
         run: |
           docker version
-          docker pull python:3.13-alpine
+          docker pull "$SANDBOX_IMAGE"
           if [[ "${{ matrix.backend }}" == gvisor ]]; then
-            docker run --rm --runtime=runsc --network=none --entrypoint uname python:3.13-alpine -r
+            docker run --rm --runtime=runsc --network=none --entrypoint uname "$SANDBOX_IMAGE" -r
           fi
           sudo apt-get update -q
           sudo apt-get install -y musl-tools

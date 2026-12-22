@@ -4,7 +4,8 @@ mod network;
 mod runtime;
 
 use crate::{Config, Result, Sandbox, err};
-pub use engine::{check_kata, configure, engine, engine_command, host_resolv_conf};
+pub(crate) use engine::usable_resolver;
+pub use engine::{check_kata, configure, engine, engine_command};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::Permissions,
@@ -317,6 +318,18 @@ impl Sandbox {
             runtime::create(self, c, image, entry, env, mounts, internet).await?;
             return self.start_container().await;
         }
+        let resolver = if internet && container_runtime(&self.backend).is_some() {
+            let contents = engine::sandbox_resolv_conf(&c.sandbox_dns)?;
+            let path = self.path(c).join("resolv.conf");
+            tokio::fs::write(&path, contents).await?;
+            tokio::fs::set_permissions(&path, Permissions::from_mode(0o644)).await?;
+            Some(format!(
+                "type=bind,src={},target=/etc/resolv.conf,readonly",
+                path.display()
+            ))
+        } else {
+            None
+        };
         let name = self.container();
         let label = format!("sandport.id={}", self.id);
         let podman = self.backend == "podman";
@@ -371,18 +384,8 @@ impl Sandbox {
             runtime_arg = format!("--runtime={runtime}");
             args.push(&runtime_arg);
         }
-        let resolver;
-        if internet && container_runtime(&self.backend).is_some() {
-            let contents =
-                host_resolv_conf().map_err(|e| err(503, "resolver_unavailable", &e.to_string()))?;
-            let path = self.path(c).join("resolv.conf");
-            tokio::fs::write(&path, contents).await?;
-            tokio::fs::set_permissions(&path, Permissions::from_mode(0o644)).await?;
-            resolver = format!(
-                "type=bind,src={},target=/etc/resolv.conf,readonly",
-                path.display()
-            );
-            args.extend(["--mount", &resolver]);
+        if let Some(mount) = &resolver {
+            args.extend(["--mount", mount]);
         }
         let quota = format!("size={}G", self.disk);
         if c.limits.disk_quota_gb > 0 {

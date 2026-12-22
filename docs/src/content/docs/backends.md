@@ -75,7 +75,7 @@ docker run --rm --runtime=runsc --network=none --entrypoint uname alpine:3.22 -r
 
 ## Kata (experimental)
 
-Choose Kata when each sandbox needs a separate Linux guest kernel and your host can run KVM guests. Kata starts a QEMU VM for each sandbox. It needs hardware virtualization and runs a guest kernel alongside the workload. Sandport refuses `--builds` because Docker’s builder would execute submitted Dockerfiles outside the VM. Preload a trusted image and set `--image`. ARM64 is unverified.
+Choose Kata when each sandbox needs a separate Linux guest kernel and your host can run KVM guests. Kata starts a QEMU VM for each sandbox. It needs hardware virtualization. The VM uses host CPU and memory in addition to the sandbox reservation, outside the `--max-cpu` and `--max-memory-mb` admission limits. Sandport refuses `--builds` because Docker’s builder would execute submitted Dockerfiles outside the VM. Preload a trusted image and set `--image`. ARM64 is unverified.
 
 ### Install and verify Kata
 
@@ -89,7 +89,7 @@ sudo tar --zstd -xf kata.tar.zst -C / &&
 sudo ln -s /opt/kata/bin/containerd-shim-kata-v2 /usr/local/bin/containerd-shim-kata-v2
 ```
 
-Compare the guest and host kernel releases. Sandport also boots a guest using the configured image before opening the API. Startup fails if the guest cannot boot or its kernel release matches the host’s. Each sandbox’s runtime is checked before it starts.
+Compare the guest and host kernel releases. Sandport also boots a guest using the configured image before opening the API. Startup fails if the guest cannot boot or its kernel release matches the host’s. Sandport refuses a configured override that maps the runtime name to a different shim. Each sandbox’s runtime name is checked before it starts.
 
 ```bash
 docker pull alpine:3.22 &&
@@ -103,7 +103,9 @@ test -n "$guest_kernel" && test "$guest_kernel" != "$host_kernel"
 
 ## Start and verify gVisor or Kata
 
-[Build Sandport from the source revision you want to test](/sandport/build/). Run the static executable from a stable absolute path visible to Docker. The v1.1.0 release archive predates `--backend kata`. Run the following in Bash from `dist/source`, where the build guide places `sandport` and `quickstart.sh`. Use the preloaded default image and a free loopback port. Set `backend=kata` to select Kata. For a persistent installation, inject a private `SANDPORT_KEY` of at least 24 characters and reuse it across restarts.
+Keep `runsc` and `io.containerd.kata.v2` mapped to their original implementations while sandboxes exist. Docker resolves the runtime name at container start. Restart Sandport after changing Docker runtime configuration.
+
+[Build Sandport from the source revision you want to test](/sandport/build/). Run the static executable from a stable absolute path visible to Docker. Kata is available in v1.2.0 and later. Run the following in Bash from `dist/source`, where the build guide places `sandport` and `quickstart.sh`. Use the preloaded default image and a free loopback port. Set `backend=kata` to select Kata. For a persistent installation, inject a private `SANDPORT_KEY` of at least 24 characters and reuse it across restarts.
 
 ```bash
 backend=gvisor
@@ -131,7 +133,7 @@ Run `kill "$server_pid"` when finished. The CI suite also tests stop/start with 
 | Writable-layer disk quota | Requires Docker overlay2 on XFS with project quotas. Outside the isolation CI checks. | Refuses `--disk-quota-gb` |
 | Live mounts, warm pools and custom bridge subnet pools | Require `--backend docker` | Require `--backend docker` |
 
-Both backends use an internal Docker bridge by default. With `--internet`, Sandport copies non-loopback IPv4 nameservers from `/etc/resolv.conf`, falling back to `/run/systemd/resolve/resolv.conf`. The guest gets a read-only `/etc/resolv.conf`. At least one of those resolvers must be reachable over the bridge. A sandbox can still opt out with `allow_internet_access: false`.
+Both backends use an internal Docker bridge by default. To enable egress, start Sandport with `--internet`. Add `--sandbox-dns IP` once per upstream IPv4 resolver. Choose addresses reachable under your host’s egress policy. Without the flag, Sandport copies nameservers from `/etc/resolv.conf` or falls back to `/run/systemd/resolve/resolv.conf`. The guest can read the upstream addresses in its read-only `/etc/resolv.conf`. Sandport copies nameservers only, so host search domains stay on the host. A missing resolver fails online provisioning. Requests with `allow_internet_access: false` can still start offline sandboxes.
 
 ## Other experimental backends
 

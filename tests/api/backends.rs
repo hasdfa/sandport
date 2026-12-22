@@ -34,11 +34,20 @@ case "$1" in
         case "$MODE" in
             podman) echo '{"host":{"security":{"rootless":true},"serviceIsRemote":false,"cgroupVersion":"v2","cgroupControllers":["cpu","memory","pids"]}}' ;;
             gvisor) echo '{"runsc":{"path":"/usr/local/bin/runsc"}}' ;;
+            kata) echo '{}' ;;
             docker-remote) /bin/cat daemon ;;
         esac ;;
-    image|network|rm) : ;;
+    image|network) : ;;
+    rm)
+        if [ "$MODE" = kata ] && [ "$last" = 0000000000000000000000000000000000000000000000000000000000000002 ]; then
+            /bin/rm probe
+        fi ;;
     create)
         if [ "$MODE" = kata ] && [ "$last" = --kernel-release ]; then
+            test "$2" = --name && test "$4" = --label
+            case " $* " in *' --cap-drop=ALL --security-opt=no-new-privileges '*) : ;; *) exit 1 ;; esac
+            printf '%s\n%s\n' "$3" "${5#sandport.probe=}" > probe
+            test ! -e lost_probe_reply || exit 1
             printf '%064d\n' 2
         else
             /bin/cat > env
@@ -46,7 +55,12 @@ case "$1" in
         fi ;;
     inspect)
         case "$5" in
-            '{{.HostConfig.Runtime}}') echo io.containerd.kata.v2 ;;
+            *sandport.probe*)
+                if [ ! -e probe ]; then echo "No such container: $last" >&2; exit 1; fi
+                { read -r name; read -r marker; } < probe
+                test "$last" = "$name"
+                if [ -e foreign_probe ]; then marker=other; fi
+                printf '%s %064d io.containerd.kata.v2\n' "$marker" 2 ;;
             *State.Status*)
                 read -r state < state
                 case "$MODE" in
@@ -118,7 +132,7 @@ async fn unavailable_runtime_never_falls_back_to_another_backend() {
     let dir = TempDir::new().unwrap();
     refused(&dir, "podman", "rootless", |_| {}).await;
     refused(&dir, "gvisor", "runsc", |_| {}).await;
-    refused(&dir, "kata", "could not boot", |_| {}).await;
+    refused(&dir, "kata", "runtime configuration for Kata", |_| {}).await;
     refused(&dir, "docker-remote", "SSH context", |_| {}).await;
     fixture(&dir, "gvisor");
     fs::write(dir.path().join("info"), r#"{"runsc":{"path":"runc"}}"#).unwrap();
@@ -232,6 +246,109 @@ async fn kata_refuses_a_runtime_that_cannot_boot() {
     refused(&dir, "kata", "could not boot", |_| {}).await;
     let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
     assert!(calls.contains("start -a ") && calls.contains("rm -fv "));
+}
+
+#[tokio::test]
+async fn kata_cleans_up_a_lost_create_reply_by_name_and_label() {
+    for foreign in [false, true] {
+        let dir = TempDir::new().unwrap();
+        fixture(&dir, "kata");
+        fs::write(dir.path().join("lost_probe_reply"), "").unwrap();
+        if foreign {
+            fs::write(dir.path().join("foreign_probe"), "").unwrap();
+        }
+        refused(&dir, "kata", "could not boot", |_| {}).await;
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        let name = calls
+            .lines()
+            .find(|line| line.starts_with("create "))
+            .unwrap()
+            .split_whitespace()
+            .nth(2)
+            .unwrap();
+        assert!(name.starts_with("sandport-kata-probe-"));
+        assert!(
+            calls
+                .lines()
+                .any(|line| line.starts_with("inspect ") && line.ends_with(name))
+        );
+        assert!(!calls.lines().any(|line| line.starts_with("start ")));
+        assert_eq!(calls.contains("rm -fv "), !foreign, "{calls}");
+        assert_eq!(dir.path().join("probe").exists(), foreign);
+    }
+}
+
+#[tokio::test]
+async fn kata_checks_configured_runtime_overrides_before_probing() {
+    for entry in [
+        r#"{"path":"runc"}"#,
+        r#"{"runtimeType":"io.containerd.runc.v2"}"#,
+    ] {
+        let dir = TempDir::new().unwrap();
+        fixture(&dir, "kata");
+        fs::write(
+            dir.path().join("info"),
+            format!(r#"{{"io.containerd.kata.v2":{entry}}}"#),
+        )
+        .unwrap();
+        refused(&dir, "kata", "Docker remaps io.containerd.kata.v2", |_| {}).await;
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(!calls.contains("create "));
+    }
+    let dir = TempDir::new().unwrap();
+    fixture(&dir, "kata");
+    fs::write(
+        dir.path().join("info"),
+        r#"{"io.containerd.kata.v2":{"runtimeType":"/opt/kata/bin/containerd-shim-kata-v2"}}"#,
+    )
+    .unwrap();
+    let _server = Server::start_with(&dir, "kata", |cmd| configure(cmd, &dir, "kata")).await;
+}
+
+#[tokio::test]
+async fn isolated_backends_mount_explicit_resolvers_for_online_sandboxes_only() {
+    for backend in ["gvisor", "kata"] {
+        let dir = TempDir::new().unwrap();
+        fixture(&dir, backend);
+        let server = Server::start_with(&dir, backend, |cmd| {
+            configure(cmd, &dir, backend);
+            cmd.args([
+                "--internet",
+                "--sandbox-dns",
+                "1.1.1.1",
+                "--sandbox-dns",
+                "9.9.9.9",
+            ]);
+        })
+        .await;
+        for internet in [false, true] {
+            let row = server
+                .api(
+                    "POST",
+                    "",
+                    &format!(r#"{{"allow_internet_access":{internet}}}"#),
+                    201,
+                )
+                .await;
+            let id = row["id"].as_str().unwrap();
+            let resolver = dir.path().join("data/boxes").join(id).join("resolv.conf");
+            let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+            let mount = format!(
+                "type=bind,src={},target=/etc/resolv.conf,readonly",
+                resolver.display()
+            );
+            assert_eq!(calls.contains(&mount), internet, "{calls}");
+            if internet {
+                assert_eq!(
+                    fs::read_to_string(&resolver).unwrap(),
+                    "nameserver 1.1.1.1\nnameserver 9.9.9.9\n"
+                );
+            } else {
+                assert!(!resolver.exists());
+            }
+            server.api("DELETE", &format!("/{id}"), "", 200).await;
+        }
+    }
 }
 
 #[tokio::test]

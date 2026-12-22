@@ -3,7 +3,7 @@ use clap::Parser;
 use std::{
     fs::{self, File},
     io,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::PathBuf,
     sync::Arc,
@@ -20,6 +20,7 @@ pub struct Config {
     pub origin: String,
     pub builds: bool,
     pub internet: bool,
+    pub sandbox_dns: Vec<Ipv4Addr>,
     pub store: Arc<Store>,
     pub limits: Limits,
     pub volume_quota: u64,
@@ -86,6 +87,9 @@ pub struct Args {
     /// Enable outbound networking for containers. Rootless Podman requires pasta.
     #[arg(long)]
     internet: bool,
+    /// Upstream IPv4 resolver for online gVisor and Kata sandboxes. Repeat to set more than one.
+    #[arg(long, requires = "internet", value_name = "IP")]
+    sandbox_dns: Vec<Ipv4Addr>,
     #[command(flatten)]
     limits: Limits,
     /// Maximum live bytes per volume for API writes (0 disables). Mounts require filesystem quotas.
@@ -149,6 +153,21 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
             || (l.max_memory_mb != 0 && args.warm_pool > l.max_memory_mb / 4096)
         {
             return Err(invalid("Warm pool exceeds sandbox, CPU or memory limits"));
+        }
+    }
+    if !args.sandbox_dns.is_empty() {
+        if !matches!(args.backend.as_str(), "gvisor" | "kata") {
+            return Err(invalid("--sandbox-dns requires --backend gvisor or kata"));
+        }
+        if !args
+            .sandbox_dns
+            .iter()
+            .copied()
+            .all(crate::backend::usable_resolver)
+        {
+            return Err(invalid(
+                "--sandbox-dns requires a non-loopback unicast IPv4 address",
+            ));
         }
     }
     if args.backend == "kata" {
@@ -219,9 +238,6 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
     if args.warm_pool > 0 && !crate::backend::http::enabled() {
         return Err(invalid("Warm pools require the local Docker Engine API"));
     }
-    if args.internet && matches!(args.backend.as_str(), "gvisor" | "kata") {
-        crate::backend::host_resolv_conf()?;
-    }
     if args.backend == "kata" {
         crate::backend::check_kata(&args.image, &executable).await?;
     }
@@ -237,6 +253,7 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
             origin,
             builds: args.builds,
             internet: args.internet,
+            sandbox_dns: args.sandbox_dns.clone(),
             store,
             limits: args.limits.clone(),
             volume_quota: args.volume_quota,
@@ -292,6 +309,7 @@ impl Config {
             origin: args.origin.unwrap(),
             builds: true,
             internet: false,
+            sandbox_dns: Vec::new(),
             limits: args.limits,
             volume_quota: 0,
             live_mounts: false,

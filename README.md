@@ -138,9 +138,9 @@ The server also accepts the original flag-only syntax. Use `./sandport --help` f
 Choose one backend at startup and keep a separate data directory for it. API requests cannot switch backends or supply host mount paths.
 
 - **gVisor (`--backend gvisor`)** runs each sandbox through Docker’s `runsc` userspace kernel. It needs no KVM. Opt-in builds use Docker’s builder outside runsc.
-- **Kata (`--backend kata`)** runs each sandbox in a QEMU VM with its own Linux guest kernel. It requires KVM and a preloaded image. ARM64 is unverified. Kata refuses submitted builds, live mounts, warm pools and writable-layer quotas. Build from source to try Kata. The v1.1.0 release predates this backend.
+- **Kata (`--backend kata`)** runs each sandbox in a QEMU VM with its own Linux guest kernel. It requires KVM and a preloaded image. ARM64 is unverified. Kata refuses submitted builds, live mounts, warm pools and writable-layer quotas. Kata is available in v1.2.0 and later. Its per-VM CPU and memory overhead is outside `--max-cpu` and `--max-memory-mb` reservations.
 
-Both backends are experimental. x86-64 CI covers create-time named volumes and subfolders, private previews and Internet access with DNS when enabled. The operations guide also covers experimental Podman and Docker over SSH. [Backend setup and verification](https://hasdfa.github.io/sandport/backends/) · [Operations guide](docs/operations.md#choose-one-backend)
+Both backends are experimental. Restart Sandport after changing Docker runtime configuration and keep runtime names mapped to their original implementations while sandboxes exist. For online sandboxes, use repeatable `--sandbox-dns IP` to override the host’s upstream IPv4 nameservers. x86-64 CI covers create-time named volumes and subfolders, private previews and Internet access with DNS when enabled. The operations guide also covers experimental Podman and Docker over SSH. [Backend setup and verification](https://hasdfa.github.io/sandport/backends/) · [Operations guide](docs/operations.md#choose-one-backend)
 
 The same executable runs on the host and in the sandbox. Docker mounts it read-only at `/.sandport`. Keep it at a stable path visible to the local daemon. Local mode starts a new process in namespaces for every command or file operation. Run `./sandport --help` to see all options.
 
@@ -315,12 +315,12 @@ cargo test --locked --no-run
 
 For each executable printed by the last command, run `unshare --user --map-root-user --mount --propagation private <test-executable> --ignored isolated_mount_lifecycle` for the binary unit tests or replace the filter with `isolated_live_mounts` for the API suite.
 
-On a dedicated x86-64 test host with the required runtime installed, preload `python:3.13-alpine` for the gVisor or Kata API tests. Set `backend=kata` to test Kata.
+On a dedicated x86-64 test host with the required runtime installed, preload the pinned Python image for the gVisor or Kata API tests. Set `backend=kata` to test Kata.
 
 ```bash
 backend=gvisor
 target=x86_64-unknown-linux-musl
-docker pull python:3.13-alpine &&
+docker pull python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e &&
 cargo test --locked --release --target "$target" --test api -- --ignored "isolation::optional_runtime_$backend" --exact --nocapture
 ```
 

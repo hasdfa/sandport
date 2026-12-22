@@ -13,6 +13,9 @@ use std::{
 use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
 
+const IMAGE: &str =
+    "python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e";
+
 #[tokio::test]
 #[ignore = "requires Docker with runsc and python:3.13-alpine"]
 async fn optional_runtime_gvisor() {
@@ -149,6 +152,24 @@ assert "268435456" in memory, (group, memory)
     );
 }
 
+async fn verify_runtime(s: &Server, backend: &str, runtime: &str, id: &str) {
+    let name = format!("sandport-{id}");
+    let path = format!("/{id}");
+    let format = "{{.HostConfig.Runtime}} {{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.Id}}";
+    let inspection = docker(&["inspect", "--format", format, &name]);
+    let container_id = inspection
+        .strip_prefix(&format!("{runtime} 1000000000 268435456 "))
+        .unwrap_or_else(|| panic!("wrong runtime or Docker limits: {inspection}"));
+    let kernel = successful(s, &path, json!(["uname", "-r"])).await;
+    let host_kernel = rustix::system::uname();
+    assert_ne!(kernel, host_kernel.release().to_str().unwrap());
+    verify_limits(s, &path, backend, container_id).await;
+    println!(
+        "{backend}: guest kernel {kernel}; host kernel {}",
+        host_kernel.release().to_string_lossy()
+    );
+}
+
 async fn verify(backend: &str, runtime: &str) {
     let host = "api.github.com";
     let endpoint = (host, 443)
@@ -172,7 +193,7 @@ async fn verify(backend: &str, runtime: &str) {
     };
     let dir = TempDir::new().unwrap();
     let server = Server::start_with(&dir, backend, |c| {
-        c.args(["--image", "python:3.13-alpine"]);
+        c.args(["--image", IMAGE]);
     })
     .await;
     let volumes = server.base.replace("/sandboxes", "/volumes");
@@ -191,12 +212,7 @@ async fn verify(backend: &str, runtime: &str) {
         assert_eq!(row["runtime"], backend);
         let name = format!("sandport-{id}");
         let path = format!("/{id}");
-        let format =
-            "{{.HostConfig.Runtime}} {{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.Id}}";
-        let inspection = docker(&["inspect", "--format", format, &name]);
-        let container_id = inspection
-            .strip_prefix(&format!("{runtime} 1000000000 268435456 "))
-            .unwrap_or_else(|| panic!("wrong runtime or Docker limits: {inspection}"));
+        verify_runtime(&server, backend, runtime, id).await;
         assert_eq!(
             docker(&[
                 "network",
@@ -206,15 +222,6 @@ async fn verify(backend: &str, runtime: &str) {
                 &name
             ]),
             "bridge true"
-        );
-
-        let kernel = successful(&server, &path, json!(["uname", "-r"])).await;
-        let host_kernel = rustix::system::uname();
-        assert_ne!(kernel, host_kernel.release().to_str().unwrap());
-        verify_limits(&server, &path, backend, container_id).await;
-        println!(
-            "{backend}: guest kernel {kernel}; host kernel {}",
-            host_kernel.release().to_string_lossy()
         );
 
         let file = format!("{path}/files?path=/workspace/marker");
@@ -260,18 +267,39 @@ async fn verify(backend: &str, runtime: &str) {
         assert_eq!(sub.status(), 200, "{:?}", sub.body());
         assert_eq!(sub.body().as_ref(), b"subfolder");
         http_preview(&server, &path).await;
-        for script in [&connect, &resolve] {
-            let result = exec(&server, &path, network_probe(script)).await;
-            assert!(
-                result["timed_out"] == true
-                    || (result["exit_code"] == 0
-                        && result["stdout"]
-                            .as_str()
-                            .unwrap()
-                            .starts_with("network unavailable:")),
-                "offline sandbox reached the Internet or the test failed to run: {result}"
-            );
-        }
+        let result = exec(&server, &path, network_probe(&connect)).await;
+        assert_eq!(result["exit_code"], 0, "{result}");
+        assert!(
+            result["stdout"]
+                .as_str()
+                .unwrap()
+                .starts_with("network unavailable:"),
+            "offline TCP probe: {result}"
+        );
+        let result = exec(
+            &server,
+            &path,
+            json!(["nslookup", "-type=A", "-timeout=1", "-retry=1", host]),
+        )
+        .await;
+        assert_eq!(result["exit_code"], 1, "offline DNS probe: {result}");
+        let output = format!(
+            "{}{}",
+            result["stdout"].as_str().unwrap(),
+            result["stderr"].as_str().unwrap()
+        );
+        assert!(
+            [
+                "no servers could be reached",
+                "SERVFAIL",
+                "REFUSED",
+                "Network is unreachable",
+                "Connection refused"
+            ]
+            .iter()
+            .any(|message| output.contains(message)),
+            "offline DNS probe: {result}"
+        );
     })
     .await;
     for name in ["persistent", "subfolders"] {
@@ -286,10 +314,12 @@ async fn verify(backend: &str, runtime: &str) {
     }
     drop(server);
     let online = Server::start_with(&dir, backend, |c| {
-        c.args(["--image", "python:3.13-alpine", "--internet"]);
+        c.args(["--image", IMAGE, "--internet"]);
     })
     .await;
-    sandbox(&online, json!({"cpu":1,"ram_mb":256}), async |id, _| {
+    sandbox(&online, json!({"cpu":1,"ram_mb":256}), async |id, row| {
+        assert_eq!(row["runtime"], backend);
+        verify_runtime(&online, backend, runtime, id).await;
         let name = format!("sandport-{id}");
         let path = format!("/{id}");
         assert_eq!(
