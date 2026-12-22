@@ -1,0 +1,81 @@
+name: Container image
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published Sandport release tag
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency: ghcr-${{ inputs.tag }}
+
+env:
+  TAG: ${{ inputs.tag }}
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  image:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Fetch the published static binaries and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release view "$TAG" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease' | grep -qx false
+          gh release download "$TAG" -p 'sandport-*-unknown-linux-musl.tar.gz' -p SHA256SUMS -D dist/image
+          echo "REVISION=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" >> "$GITHUB_ENV"
+      - name: Build and test the native image
+        run: |
+          docker buildx build --load --provenance=false --platform "linux/$ARCH" \
+            --build-context release=dist/image --build-arg VERSION="${TAG#v}" \
+            --build-arg REVISION="$REVISION" -t "$IMAGE:$TAG-$ARCH" docker
+          test "$(docker run --rm "$IMAGE:$TAG-$ARCH" --version)" = "sandport ${TAG#v}"
+          docker pull alpine:3.22
+          bash scripts/test-image.sh "$IMAGE:$TAG-$ARCH"
+      - name: Push the tested architecture
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$TAG-$ARCH"
+
+  publish:
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Publish the multi-architecture tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          tags=(-t "$IMAGE:$TAG" -t "$IMAGE:${TAG#v}")
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [[ "$latest" == "$TAG" ]]; then tags+=(-t "$IMAGE:latest"); fi
+          docker buildx imagetools create "${tags[@]}" "$IMAGE:$TAG-amd64" "$IMAGE:$TAG-arm64"
+          docker buildx imagetools inspect "$IMAGE:$TAG" --raw |
+            jq -e '[.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64","linux/arm64"]'

@@ -107,3 +107,12 @@ jobs:
           sha256sum --check SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "Sandport $GITHUB_REF_NAME" \
             --notes-file "$GITHUB_WORKSPACE/RELEASE.md" "${archives[@]}" SHA256SUMS
+
+  container:
+    needs: publish
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/image.yml
+    with:
+      tag: ${{ github.ref_name }}
