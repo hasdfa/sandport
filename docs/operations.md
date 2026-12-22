@@ -24,9 +24,34 @@ Validate experimental backends on the intended host before relying on them. Sand
 
 ## Sandbox container privileges
 
-New sandbox containers use no-new-privileges and drop all capabilities. The built-in `default` template runs with zero capabilities. Preloaded non-default, built and patched image templates receive `CHOWN`, `DAC_OVERRIDE`, `FOWNER` and `FSETID` for ownership and filesystem work, `SETGID` and `SETUID` to switch users, `KILL` to signal processes and `NET_BIND_SERVICE` to bind low ports. Docker retains its default seccomp and AppArmor profiles where supported.
+Server builds with `--allow-setuid` support drop all capabilities before applying the template's profile. The built-in `default` template keeps zero. Preloaded non-default, built and patched templates get this list of capabilities for root processes.
 
-No-new-privileges prevents setuid tools such as `sudo` from elevating privileges. If an image requires them, start the server with `--allow-setuid` to omit no-new-privileges for new non-default template containers. The same capability limits apply, and the API cannot change this setting. Existing containers retain their original profile through restarts. Recreate those sandboxes to apply the new profile.
+| Capabilities | Purpose |
+| --- | --- |
+| `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID` | Change ownership, work with files across ownership and permission boundaries, and preserve set-ID mode bits. |
+| `SETGID`, `SETUID` | Switch groups and users. |
+| `KILL` | Signal processes running as other users. |
+| `NET_BIND_SERVICE` | Bind ports below 1024 when the kernel requires the capability. |
+
+Omitted capabilities include `NET_RAW` for raw and packet sockets, `MKNOD` for device nodes, `SYS_CHROOT` for changing a process's root directory, `AUDIT_WRITE` for writing to the kernel audit log, and `SETFCAP` and `SETPCAP` for managing file and process capabilities. These operations are outside the privileges Sandport grants to image templates.
+
+No-new-privileges is on by default for both template types, so an executable cannot gain privileges from setuid, setgid or file capabilities. Docker retains its default seccomp and AppArmor profiles where supported. These restrictions reduce attack surface. Docker still shares the host kernel and provides no boundary for hostile tenants.
+
+### Image compatibility
+
+| If the image relies on | Change to make |
+| --- | --- |
+| `sudo` or another setuid or setgid tool | Do privileged setup during the trusted image build, or run the required setup directly as the image's root user if the available capabilities suffice. |
+| `ping` that opens raw sockets | Use an HTTP or TCP check for application reachability. Ping behavior depends on the tool and the kernel's support for unprivileged ping sockets. |
+| `chroot` at runtime | Prepare the required filesystem during the image build, or configure the application to use a directory directly if it supports one. |
+
+For an image that must use setuid, an operator can start Sandport with `--allow-setuid`. This omits no-new-privileges for **all new non-default template containers** on that server. A setuid, setgid or file-capability executable can then grant privileges permitted by the runtime, increasing the impact of running untrusted code or a vulnerable helper. The capability list remains in force. The flag is off by default and unavailable through the API.
+
+### Replace containers without losing volume data
+
+Existing containers keep their original profile through upgrades and restarts. Pause writers and export required files from the writable layer, including any `/workspace` files stored there. The offline backup excludes the writable layer. Back up named volumes and start the upgraded server before deleting any old sandboxes. [Offline backup procedure](#back-up-and-restore-offline)
+
+Record the template and creation settings, and use `GET /v1/sandboxes/{id}/volumes` to record the mounts. Delete the old sandbox with `DELETE /v1/sandboxes/{id}` to release its private volume claims. Named volumes remain. Create a replacement with `POST /v1/sandboxes` using the same volume names, paths, sharing modes, subdirectories and read-only settings. Restore exported files and check the volume contents before resuming work. [Volume walkthrough](volumes.md)
 
 ## Start and monitor
 
