@@ -58,12 +58,14 @@ cleanup() {
 trap cleanup EXIT
 
 start_server() {
+  local cidr=${SANDPORT_CI_SUBNET-$subnet} flag network_args=()
+  if [[ -n "$cidr" ]]; then network_args=(--docker-subnet "$cidr"); fi
   online=false
   for flag in "$@"; do
     if [[ "$flag" == --internet ]]; then online=true; fi
   done
   "$binary" serve --backend "$backend" --listen 127.0.0.1:18787 --data "$root/data" --image "$image" \
-    --docker-subnet "$subnet" "$@" >"$root/server.log" 2>&1 &
+    "${network_args[@]}" "$@" >"$root/server.log" 2>&1 &
   server=$!
   for _ in {1..225}; do
     if curl -qsSf "$api_url/healthz" >/dev/null 2>&1; then return; fi
@@ -155,7 +157,7 @@ apply_firewall() {
 snapshot_docker_rules() {
   sudo iptables-save | sed -E '/^#/d; s/ \[[0-9]+:[0-9]+\]$//'
   sudo ip6tables-save | sed -E '/^#/d; s/ \[[0-9]+:[0-9]+\]$//'
-  sudo nft list tables | sort
+  sudo nft list tables | sed '/^table inet sandport_egress$/d' | sort
 }
 check_dns() {
   guest "$client" "nslookup -type=A example.com $dns_server" \
@@ -249,8 +251,17 @@ if [[ "$backend" == docker ]]; then
     sudo install -m 644 "$root/daemon.json" "$daemon_config"
   fi
   sudo systemctl restart docker
-  apply_firewall
 fi
+apply_firewall
+start_server --require-egress-filter
+create_box
+guest "$box" "timeout 6 nslookup -type=A '$internal_name' $dns_server" \
+  | jq -e --arg ip "$private" '.exit_code != 0 and (.stdout | contains($ip) | not)' >/dev/null
+echo 'blocked | Inherited private DNS resolver on the guarded internal bridge'
+delete_targets
+stop_server
+if [[ "$backend" != docker ]]; then sudo "$binary" firewall --remove --apply; fi
+
 start_server --internet
 create_box
 if ! guest "$box" "nslookup -type=A '$internal_name' $dns_server" \
@@ -320,6 +331,31 @@ if docker container inspect "$probe_name" >/dev/null 2>&1 ||
 fi
 echo 'removed | Owned leftovers from a previous probe'
 stop_server
+
+if [[ "$backend" == docker ]]; then
+  echo '=== Clean up an incompatible warm spare ==='
+  SANDPORT_CI_SUBNET= start_server --warm-pool 1
+  for _ in {1..100}; do
+    if api "$api_url/v1/diagnostics" | jq -e '.warm_pool.ready == 1' >/dev/null; then break; fi
+    sleep .2
+  done
+  api "$api_url/v1/diagnostics" | jq -e '.warm_pool.ready == 1' >/dev/null
+  api "$api_url/v1/sandboxes" | jq -e 'length == 0' >/dev/null
+  spare=$(docker ps --filter label=sandport.id --format '{{.Names}}')
+  [[ "$spare" == sandport-sbx_* ]]
+  docker network inspect "$spare" | jq -e '.[0].Options["com.docker.network.bridge.name"] == null' >/dev/null
+  kill -KILL "$server"
+  wait "$server" || [[ $? == 137 ]]
+  server=
+  start_server --require-egress-filter
+  if docker container inspect "$spare" >/dev/null 2>&1 ||
+     docker network inspect "$spare" >/dev/null 2>&1; then
+    echo '::error::The incompatible warm spare survived guarded startup'
+    exit 1
+  fi
+  echo 'removed | Incompatible warm spare before startup validation'
+  stop_server
+fi
 sudo "$binary" firewall --remove --apply
 
 docker run --name sandport-ci-published -d -p "$public_host:18082:80" "$image" \
@@ -344,6 +380,12 @@ probe "$client" allowed 'public name resolving to the routed private endpoint' "
 check_dns
 probe "$client" allowed 'public HTTPS' 'https://example.com/'
 preview "$peer"
+# Keep the distribution's table definitions and remove the global flush before any load.
+flush_rule='^[[:space:]]*flush[[:space:]]+ruleset([[:space:];]|$)'
+sudo cat /etc/nftables.conf >"$root/nftables-stock.conf"
+grep -Eq "$flush_rule" "$root/nftables-stock.conf"
+sed -E "/$flush_rule/d" "$root/nftables-stock.conf" >"$root/nftables.conf"
+sudo nft -f "$root/nftables.conf"
 snapshot_docker_rules >"$root/iptables-before"
 
 echo '=== Filter installed, internet enabled ==='
@@ -360,14 +402,16 @@ apply_firewall
 apply_firewall
 sudo "$binary" firewall --docker-subnet "$subnet" --allow "$private:8081" \
   --allow "$public_peer:8080" --allow "$metadata:8080" >"$root/sandport.nft"
-cat >"$root/nftables.conf" <<EOF
+cat >>"$root/nftables.conf" <<EOF
 add table inet sandport_egress
 delete table inet sandport_egress
 include "$root/sandport.nft"
 EOF
 sudo nft -f "$root/nftables.conf"
 sudo nft -f "$root/nftables.conf"
-echo 'reloaded | Persisted Sandport ruleset'
+snapshot_docker_rules >"$root/iptables-reloaded"
+diff -u "$root/iptables-before" "$root/iptables-reloaded"
+echo 'unchanged | Docker firewall after reload of the edited stock nftables config'
 assert_private_targets blocked
 probe_ipv6 blocked
 probe "$client" allowed 'routed private endpoint at the allowlisted port' "http://$private:8081/"
