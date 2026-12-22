@@ -34,6 +34,7 @@ Remote Docker has the isolation of the Docker daemon it connects to. The network
 - The host needs hardware virtualization. Many VPS plans do not offer it.
 - Each sandbox also uses CPU and memory for its VM. Sandport's `--max-cpu` and `--max-memory-mb` do not count that overhead, so leave headroom.
 - `--builds`, live mounts, warm pools and `--disk-quota-gb` are unavailable. Load images onto the host in advance.
+- The network appears shortly after the guest starts, 20 to 75 ms later in our CI measurements. An image entrypoint that connects immediately should retry.
 - The VM monitor, the Kata shim and the shared file system are still exposed to the guest. Kata 4.5.0 fixed [several security issues](https://github.com/kata-containers/kata-containers/security/advisories), so do not run an older version.
 
 ### gVisor
