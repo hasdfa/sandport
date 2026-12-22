@@ -104,7 +104,7 @@ require_refusal() {
   timeout 30 "$binary" serve --listen 127.0.0.1:18787 --data "$root/data" --image "$image" \
     --docker-subnet "$subnet" --require-egress-filter "$@" >"$root/server-refusal.log" 2>&1 || status=$?
   [[ "$status" == 1 ]]
-  grep -F 'Egress filter startup probe failed' "$root/server-refusal.log"
+  grep -F 'Host listener was reachable or the forward filter did not reply' "$root/server-refusal.log"
 }
 
 docker build -t "$image" - <<'DOCKERFILE'

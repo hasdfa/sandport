@@ -132,7 +132,10 @@ pub(super) async fn create(b: &Sandbox, internet: bool) -> Result<String> {
     timeout(Duration::from_secs(20), async {
         for attempt in 0..attempts {
             if let Some(subnet) = candidates.get(attempt) {
-                payload["IPAM"] = json!({"Config":[{"Subnet": format!("{subnet}/29")}]});
+                let gateway = Ipv4Addr::from_bits(subnet.to_bits() + 1);
+                payload["IPAM"] = json!({"Config":[{
+                    "Subnet":format!("{subnet}/29"), "Gateway":gateway
+                }]});
                 payload["EnableIPv6"] = false.into();
                 payload["Options"] = json!({"com.docker.network.bridge.name": bridge(*subnet)});
             } else if attempt != 0 {
