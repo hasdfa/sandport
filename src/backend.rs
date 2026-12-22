@@ -45,7 +45,7 @@ impl Sandbox {
     }
 
     fn local_command(&self, c: &Config, mode: &str) -> Result<Command> {
-        let mut cmd = Command::new(c.dir.join("guest"));
+        let mut cmd = Command::new("/proc/self/exe");
         cmd.arg(mode)
             .env_clear()
             .env("SANDPORT_ENV", serde_json::to_string(&self.env)?)
@@ -153,8 +153,8 @@ impl Sandbox {
         let cpu = self.cpu.to_string();
         let ram = format!("{}m", self.ram);
         let guest = format!(
-            "type=bind,source={}/guest,target=/.sandport,readonly",
-            c.dir.display()
+            "type=bind,source={},target=/.sandport,readonly",
+            c.executable.display()
         );
         let mut args = vec![
             "create",

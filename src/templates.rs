@@ -643,6 +643,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let config = Config {
             dir: root.path().to_owned(),
+            executable: std::env::current_exe().unwrap(),
             key: id(),
             backend: "docker".into(),
             template: "default".into(),

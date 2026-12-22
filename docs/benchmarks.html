@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Sandport benchmarks · Go, Rust and four Bun 1.5 builds</title>
-  <meta name="description" content="Compare Sandport on Docker and local Linux namespaces. Explore six rounds of throughput, latency, CPU, memory, capacity and compatibility tests.">
+  <title>Sandport benchmarks · Rust v0.3.0 on Docker and local Linux namespaces</title>
+  <meta name="description" content="Compare Sandport on Docker and local Linux namespaces. See throughput, latency, memory use and capacity checks for the static Rust release.">
   <script>
     let theme;
     try { theme = localStorage.getItem("sandport-theme"); } catch {}
@@ -15,7 +15,6 @@
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="benchmarks.css">
   <script defer src="site.js"></script>
-  <script defer src="benchmarks.js"></script>
 </head>
 <body>
   <a class="skip" href="#summary">Skip to content</a>
@@ -74,12 +73,10 @@
     <nav id="sections" aria-label="Performance report">
       <h2>Benchmarks</h2>
       <a href="#summary" aria-current="location"><svg class="icon" aria-hidden="true"><use href="#book"/></svg>Overview</a>
-      <a href="#comparison"><svg class="icon" aria-hidden="true"><use href="#chart"/></svg>Compare builds</a>
-      <a href="#results"><svg class="icon" aria-hidden="true"><use href="#grid"/></svg>Workload results</a>
-      <a href="#resources"><svg class="icon" aria-hidden="true"><use href="#layers"/></svg>Size and memory</a>
+      <a href="#results"><svg class="icon" aria-hidden="true"><use href="#grid"/></svg>Backend results</a>
       <a href="#checks"><svg class="icon" aria-hidden="true"><use href="#check"/></svg>Stress and API tests</a>
       <a href="#method"><svg class="icon" aria-hidden="true"><use href="#cycle"/></svg>Methodology</a>
-      <a href="#downloads"><svg class="icon" aria-hidden="true"><use href="#download"/></svg>Data and source</a>
+      <a href="#downloads"><svg class="icon" aria-hidden="true"><use href="#download"/></svg>Reproduce the tests</a>
       <h2>Documentation</h2>
       <a href="index.html#quick-start"><svg class="icon" aria-hidden="true"><use href="#terminal"/></svg>Quick start</a>
       <a href="index.html#examples"><svg class="icon" aria-hidden="true"><use href="#code"/></svg>Examples</a>
@@ -87,181 +84,101 @@
     </nav>
     <main class="report">
       <section id="summary" tabindex="-1">
-        <p class="kicker">Linux x86-64 &nbsp; / &nbsp; 21 December 2026</p>
+        <p class="kicker">v0.3.0 &nbsp; / &nbsp; Linux x86-64 &nbsp; / &nbsp; 22 Dec 2026</p>
         <h1>Sandport benchmarks</h1>
-        <p class="lede">Go, Rust and four standalone Bun 1.5.0 builds ran the same sandbox workloads on Docker and local Linux namespaces. Each build ran six times per backend.</p>
-        <p class="summary"><strong>Bun bytecode had the highest Docker mixed median at 30.95 ops/s.</strong> Rust reached 28.80 ops/s with about one-third the peak server memory. Go had the smallest executable at 7.6 MiB. The six builds’ throughput ranges overlap on this shared host.</p>
-      </section>
-
-      <section id="comparison">
-        <h2>Compare builds</h2>
-        <p>The mixed workload gives equal weight to listing, inspecting, running a command and writing then reading a file. Choose a single operation to see where the servers differ.</p>
-        <p class="fallback">The <a href="#results">result tables</a> and <a href="#downloads">data files</a> are also available without the interactive chart.</p>
-        <div class="interactive" hidden>
-          <form aria-label="Chart settings">
-            <label>Backend<select name="backend">
-              <option value="docker">Docker</option>
-              <option value="local">Local</option>
-            </select></label>
-            <label>Workload<select name="workload"></select></label>
-            <label>Metric<select name="metric">
-              <option value="okOpsPerSec">Throughput</option>
-              <option value="p50Ms">p50 latency</option>
-              <option value="p95Ms">p95 latency</option>
-              <option value="p99Ms">p99 latency</option>
-              <option value="cpu">Server CPU</option>
-            </select></label>
-          </form>
-          <div aria-live="polite" aria-atomic="true">
-            <div class="chart-head"><span>Build</span><span>Median and range</span><span class="unit"></span><span>vs Go</span></div>
-            <div class="series"></div>
-            <p class="chart-caption"></p>
-          </div>
-          <template id="build-row">
-            <div class="build-row">
-              <strong></strong>
-              <div class="track" aria-hidden="true"><div class="fill"></div><div class="extent"></div></div>
-              <div class="value"><b></b><small></small></div>
-              <span class="delta"></span>
+        <p class="lede">How quickly can one sandbox handle four concurrent operations? We tested the same 7.8 MiB Rust executable on Docker and local Linux namespaces. All 1,920 timed operations passed.</p>
+        <div class="charts">
+          <div class="metric">
+            <h3>Throughput</h3>
+            <p>Operations per second · higher is better</p>
+            <div class="reading">
+              <strong>Docker</strong><span>44.19</span>
+              <div class="track" aria-hidden="true"><div style="width:7.37%"></div></div>
             </div>
-          </template>
+            <div class="reading">
+              <strong>Local</strong><span>580.56</span>
+              <div class="track" aria-hidden="true"><div style="width:96.76%"></div></div>
+            </div>
+          </div>
+          <div class="metric">
+            <h3>p95 latency</h3>
+            <p>Milliseconds per operation · lower is better</p>
+            <div class="reading">
+              <strong>Docker</strong><span>213.90</span>
+              <div class="track" aria-hidden="true"><div style="width:95.07%"></div></div>
+            </div>
+            <div class="reading">
+              <strong>Local</strong><span>18.56</span>
+              <div class="track" aria-hidden="true"><div style="width:8.25%"></div></div>
+            </div>
+          </div>
         </div>
+        <p class="aside">Medians across six trials per backend. <a href="measurements.csv" download>Download the 12 trials as CSV</a></p>
       </section>
 
       <section id="results">
-        <h2>Workload results</h2>
-        <p>Each column shows one workload. The number after × is the worker count. Higher throughput is better. A list reads one sandbox from the server’s inventory. A Docker detail request also runs <code>docker inspect</code>.</p>
-        <div class="scroller" tabindex="0" role="region" aria-label="Docker · median operations per second">
-          <table>
-            <caption>Docker · median operations per second</caption>
-            <thead><tr><th scope="col">Build</th><th scope="col">List ×64</th><th scope="col">Detail ×16</th><th scope="col">Exec ×4</th><th scope="col">File ×1</th><th scope="col">Mixed ×4</th></tr></thead>
-            <tbody>
-              <tr><th scope="row">Go</th><td>10,111</td><td>19.96</td><td>25.20</td><td>3.81</td><td>25.72</td></tr>
-              <tr><th scope="row">Rust</th><td>19,735</td><td>23.93</td><td>25.66</td><td>4.00</td><td>28.80</td></tr>
-              <tr><th scope="row">Bun minify</th><td>20,230</td><td>20.14</td><td>25.58</td><td>4.19</td><td>28.44</td></tr>
-              <tr><th scope="row">Bun bytecode</th><td>20,697</td><td>20.91</td><td>27.49</td><td>4.25</td><td>30.95</td></tr>
-              <tr><th scope="row">Bun AOT</th><td>18,830</td><td>22.69</td><td>26.48</td><td>4.02</td><td>30.13</td></tr>
-              <tr><th scope="row">Bun AOT + trim</th><td>16,558</td><td>22.57</td><td>23.17</td><td>3.86</td><td>24.62</td></tr>
-            </tbody>
-          </table>
-        </div>
-        <p>Bun bytecode beat Go in five of six rounds on the mixed workload. Its median was 20.3% higher than Go’s and 8.8% higher than Bun minify’s. The median mixed p95 latency was 307 ms for bytecode, 341 ms for Rust and 397 ms for Go. AOT came close to bytecode on throughput but varied from 16.02 to 36.84 ops/s.</p>
-        <p>Listing scaled much better than Docker inspection. With 16 workers, the median p95 for a detail request reached 697–856 ms across builds. If a client repeatedly polls one sandbox, reducing those lookups is worth testing before changing languages.</p>
-        <div class="scroller" tabindex="0" role="region" aria-label="Local · median operations per second">
-          <table>
-            <caption>Local · median operations per second</caption>
-            <thead><tr><th scope="col">Build</th><th scope="col">List ×64</th><th scope="col">Detail ×16</th><th scope="col">Exec ×4</th><th scope="col">File ×1</th><th scope="col">Mixed ×4</th></tr></thead>
-            <tbody>
-              <tr><th scope="row">Go</th><td>15,554</td><td>8,559</td><td>148.46</td><td>25.21</td><td>171.13</td></tr>
-              <tr><th scope="row">Rust</th><td>22,080</td><td>21,046</td><td>174.04</td><td>29.80</td><td>231.38</td></tr>
-              <tr><th scope="row">Bun minify</th><td>23,418</td><td>20,051</td><td>171.94</td><td>26.07</td><td>219.52</td></tr>
-              <tr><th scope="row">Bun bytecode</th><td>23,698</td><td>21,724</td><td>162.16</td><td>29.23</td><td>228.83</td></tr>
-              <tr><th scope="row">Bun AOT</th><td>22,240</td><td>19,217</td><td>155.89</td><td>29.31</td><td>220.60</td></tr>
-              <tr><th scope="row">Bun AOT + trim</th><td>21,330</td><td>20,109</td><td>186.65</td><td>30.11</td><td>224.36</td></tr>
-            </tbody>
-          </table>
-        </div>
-        <p>Rust led the local mixed workload at 231.38 ops/s, 35.2% above Go and 1.1% above Bun bytecode. Its slowest trial still exceeded Go’s fastest. Rust and bytecode were close on mixed p95 latency at 48.35 and 48.98 ms. Trimmed AOT had the highest command throughput at four workers, 186.65 ops/s.</p>
-        <p><strong>For Kortix, focus on Docker.</strong> The local backend runs offline commands with a persistent workspace. Kortix also needs a long-running agent, template builds, mounts and private previews.</p>
-      </section>
-
-      <section id="resources">
-        <h2>Size, memory and startup</h2>
-        <p>The tables show uncompressed executable sizes and six-trial medians. Idle resident memory (RSS) was sampled after the first successful health check, before creating the first sandbox. Peak RSS is the high-water mark for the whole trial. Ready time includes process startup and health polling at roughly 2 ms intervals.</p>
-        <div class="scroller" tabindex="0" role="region" aria-label="Docker · server process and sandbox lifecycle">
-          <table>
-            <caption>Docker · server process and sandbox lifecycle</caption>
-            <thead><tr><th scope="col">Build</th><th scope="col">Binary MiB</th><th scope="col">Idle MiB</th><th scope="col">Peak MiB</th><th scope="col">Ready ms</th><th scope="col">Create ms</th><th scope="col">Delete ms</th></tr></thead>
-            <tbody>
-              <tr><th scope="row">Go</th><td>7.6</td><td>9.0</td><td>18.2</td><td>136.3</td><td>634.6</td><td>731.2</td></tr>
-              <tr><th scope="row">Rust</th><td>9.9</td><td>10.1</td><td>19.0</td><td>143.4</td><td>587.9</td><td>577.0</td></tr>
-              <tr><th scope="row">Bun minify</th><td>156.2</td><td>38.5</td><td>55.7</td><td>200.2</td><td>627.3</td><td>583.1</td></tr>
-              <tr><th scope="row">Bun bytecode</th><td>159.2</td><td>38.5</td><td>56.1</td><td>170.7</td><td>639.1</td><td>583.9</td></tr>
-              <tr><th scope="row">Bun AOT</th><td>81.1</td><td>35.5</td><td>45.2</td><td>149.8</td><td>610.9</td><td>647.5</td></tr>
-              <tr><th scope="row">Bun AOT + trim</th><td>63.6</td><td>32.7</td><td>45.3</td><td>209.2</td><td>820.3</td><td>625.1</td></tr>
-            </tbody>
-          </table>
-        </div>
-        <div class="scroller" tabindex="0" role="region" aria-label="Local · server process and sandbox lifecycle">
-          <table>
-            <caption>Local · server process and sandbox lifecycle</caption>
-            <thead><tr><th scope="col">Build</th><th scope="col">Binary MiB</th><th scope="col">Idle MiB</th><th scope="col">Peak MiB</th><th scope="col">Ready ms</th><th scope="col">Create ms</th><th scope="col">Delete ms</th></tr></thead>
-            <tbody>
-              <tr><th scope="row">Go</th><td>7.6</td><td>8.7</td><td>17.9</td><td>8.5</td><td>13.6</td><td>4.9</td></tr>
-              <tr><th scope="row">Rust</th><td>9.9</td><td>10.0</td><td>18.6</td><td>9.1</td><td>15.4</td><td>5.6</td></tr>
-              <tr><th scope="row">Bun minify</th><td>156.2</td><td>38.1</td><td>66.0</td><td>67.4</td><td>24.7</td><td>6.1</td></tr>
-              <tr><th scope="row">Bun bytecode</th><td>159.2</td><td>37.1</td><td>66.3</td><td>38.5</td><td>20.1</td><td>5.6</td></tr>
-              <tr><th scope="row">Bun AOT</th><td>81.1</td><td>34.8</td><td>54.4</td><td>25.2</td><td>17.3</td><td>5.2</td></tr>
-              <tr><th scope="row">Bun AOT + trim</th><td>63.6</td><td>33.2</td><td>53.5</td><td>25.4</td><td>18.0</td><td>4.8</td></tr>
-            </tbody>
-          </table>
-        </div>
-        <p><strong>For a TypeScript deployment, try bytecode first.</strong> It delivered the highest mixed Docker median, at the cost of a 159.2 MiB executable. AOT with trimming cut 59% from the minified binary’s size, but it had the lowest mixed Docker median. AOT alone kept most of bytecode’s throughput in an 81.1 MiB file.</p>
-        <p>Go is the simplest installation because the Go toolchain builds it directly. Rust is a promising alternative for a memory-constrained host. Its Docker peak RSS was 19.0 MiB, close to Go’s 18.2 MiB. Rust also used the least server CPU in the mixed Docker phase, 1.38 ms per operation compared with 4.06 for Go and 2.38 for bytecode. These figures exclude work done by Docker and by child processes.</p>
-        <h3>What each executable contains</h3>
-        <p>Go 1.26.12 uses a stripped static build and runs its own binary for guest operations. The experimental Rust 1.99.1 server uses Tokio and Axum in a stripped Cargo release build. Rust and Bun each embed the same static Go helper for commands and files, extract it at startup and use an extra launcher in local mode.</p>
-        <p>All four TypeScript builds use <code>bun build --compile</code> with automatic loading of dotenv and bunfig disabled. Each uses one flag set from the table. To build just the bytecode version, use <code>bun run build:bun bytecode</code> after installing dependencies. The AOT compiler reported runtime compilation for ten regular expressions in Zod. Trimming retained some APIs because the dependency uses dynamic code.</p>
-        <div class="scroller" tabindex="0" role="region" aria-label="Build flags and filenames">
-          <table>
-            <thead><tr><th scope="col">Build</th><th scope="col">Additional flags</th><th scope="col">Executable</th></tr></thead>
-            <tbody>
-              <tr><th scope="row">Bun minify</th><td><code>--minify</code></td><td>sandport-bun</td></tr>
-              <tr><th scope="row">Bun bytecode</th><td><code>--bytecode</code></td><td>sandport-bytecode</td></tr>
-              <tr><th scope="row">Bun AOT</th><td><code>--aot</code></td><td>sandport-aot</td></tr>
-              <tr><th scope="row">Bun AOT + trim</th><td><code>--aot --trim</code></td><td>sandport-trim</td></tr>
-            </tbody>
-          </table>
-        </div>
+        <h2>Backend results</h2>
+        <p><strong>Choose Docker for Kortix.</strong> Docker runs the session agent, builds templates, mounts volumes and forwards private previews. Local mode handled short commands and file transfers faster, but only supports offline work in a persistent workspace.</p>
+        <table>
+          <caption>Mixed workload with four concurrent operations</caption>
+          <thead><tr><th scope="col">Measurement</th><th scope="col">Docker</th><th scope="col">Local</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Operations per trial</th><td>80</td><td>240</td></tr>
+            <tr><th scope="row">Median throughput</th><td>44.19 ops/s</td><td>580.56 ops/s</td></tr>
+            <tr><th scope="row">Throughput range (ops/s)</th><td>42.10–47.12</td><td>510.06–618.61</td></tr>
+            <tr><th scope="row">p50 latency</th><td>45.30 ms</td><td>2.89 ms</td></tr>
+            <tr><th scope="row">p95 latency</th><td>213.90 ms</td><td>18.56 ms</td></tr>
+            <tr><th scope="row">Peak server memory</th><td>6.65 MiB</td><td>6.90 MiB</td></tr>
+          </tbody>
+        </table>
+        <p class="aside">The latency and memory rows show the median of the six trial values. Memory covers the Sandport server process alone. Budget separately for Docker, the CLI, guest processes, images and the client.</p>
       </section>
 
       <section id="checks">
         <h2>Stress and API tests</h2>
-        <p><strong>All 3,124,512 timed operations passed.</strong> The client validated 3,130,272 HTTP responses across 684 phases in 72 trials. Atomic file round trips and create/delete pairs each use two requests. These totals exclude startup, warm-up, cleanup and the separate capacity test.</p>
-        <h3>What happened at the limit</h3>
-        <p>Each build received 80 unique local create requests from 16 workers. All six accepted exactly 64 and returned the expected 16 HTTP 409 capacity responses. All 32 concurrent retries for an accepted key returned its original ID. After deletion, each server accepted 64 new sandboxes and returned 404 for all 128 deleted IDs after the final cleanup.</p>
-        <p>That adds 446 requests per build outside the timed trials. The 64-slot limit was tested on local namespaces. Docker’s bridge pool and available host resources can reduce practical capacity.</p>
-        <h3>Integration checks on each build</h3>
+        <h3>Filling all 64 slots</h3>
+        <p>Sixteen concurrent clients requested 80 local sandboxes. Sandport accepted 64 and rejected the remaining 16 with HTTP 409 and code <code>capacity</code>. All 32 concurrent retries of one accepted request returned the original ID, even at capacity.</p>
+        <p>The test paged through the inventory, deleted every sandbox, filled the 64 slots again and deleted them. All 128 old IDs then returned 404. The check made 446 API requests in total, excluding the initial health probe. Docker bridge limits and host resources can reduce capacity on Docker.</p>
+        <h3>What else passed</h3>
         <ul>
-          <li>53 assertions against the compiled local API, including retries, limits, expiration settings, timeouts and process restart. A separate verified HTTPS test checked authentication and a byte-for-byte 16 MiB atomic write and read.</li>
-          <li>Platinum SDK 0.13.7 exercised both backends, including file ranges and stop/start persistence. Docker also handled live pause and resume.</li>
-          <li>23 assertions exercised the <a href="https://github.com/kortix-ai/CompanyOS/blob/38afee6c84fcf48c0edb2466aa4b27d287a59c30/apps/api/src/platform/providers/platinum.ts">Kortix Platinum provider</a> with deployment settings, logging and two database lookups replaced. Requests went to the real sandbox service.</li>
-          <li>The real Kortix agent and entrypoint ran in a minimal Docker image as UID 1000. Private ingress, <code>runtimeReady</code> and a mounted workspace file survived a stop and start. No live model call or full desktop session was attempted.</li>
+          <li>The Rust suite passed 16 unit tests and five API tests, including namespace isolation, timeouts, command output limits, persistence and Docker pause, resume, stop and start.</li>
+          <li>Platinum SDK 0.13.7 exercised both backends. A separate HTTPS check validated the certificate, authentication and a byte-for-byte 16 MiB file transfer.</li>
+          <li>The <a href="https://github.com/kortix-ai/CompanyOS/blob/38afee6c84fcf48c0edb2466aa4b27d287a59c30/apps/api/src/platform/providers/platinum.ts">Kortix Platinum provider</a> passed 23 assertions, including private previews and a template build. The test substituted deployment settings, logging and two database lookups. An earlier run returned HTTP 503 on Docker restart. Five consecutive retries and the final build passed. The cause remains unknown.</li>
+          <li>The Kortix agent and entrypoint ran as UID 1000 in a minimal Docker image. Private ingress, <code>runtimeReady</code> and mounted workspace data survived a stop and start. Live model turns and a full desktop session remain untested.</li>
         </ul>
-        <p>These checks exercise selected workflows. The <a href="compatibility.csv">API checklist</a> records partial coverage for 42 Docker and 23 local operations across five Platinum route groups.</p>
+        <p>See the <a href="compatibility.csv">API checklist</a> for partial support across 42 Docker and 23 local operations in the five Platinum groups reviewed.</p>
       </section>
 
       <section id="method">
         <h2>Methodology</h2>
-        <p>A shared Debian 13.7 x86-64 VM with 16 QEMU virtual CPUs ran Linux 6.12.107+deb13-amd64 and Docker Engine 29.8.1. A Bun 1.5.0 client used loopback HTTP. Each process started with a fresh key and data directory. Docker used the cached <code>caddy:2.10.2-alpine</code> image.</p>
-        <p>Each backend ran six rounds, one process at a time. The order rotated so every executable occupied every position once. Each trial created one sandbox, warmed up with 128 lists, one detail, one command and a file round trip, then ran the same sequence of measured phases.</p>
+        <p>The test host was a shared Debian 13.7 x86-64 VM with 16 virtual CPUs, Linux 6.12.107 and Docker Engine 29.8.1. Rust 1.99.1 built the server for <code>x86_64-unknown-linux-musl</code>. The Rust test client used loopback HTTP.</p>
+        <p>Each of six rounds ran Docker first, then local. Each trial started a new server, generated a key and created one sandbox with fresh storage. Docker used a cached <code>alpine:3.22</code> image. The test ran each operation once to warm up, then kept up to four operations in flight with equal numbers of each kind.</p>
         <ul>
-          <li><strong>Inventory.</strong> Each trial ran 2,000 lists with one worker, 10,000 with 16 and 25,000 with 64. Detail ran with one and 16 workers. Docker uses a serialized inspection step.</li>
-          <li><strong>Guest work.</strong> One or four workers ran <code>sh -c 'printf ok'</code>. A file operation combined an atomic PUT and verified GET of a 64 KiB binary payload. Four workers shared the mixed workload.</li>
-          <li><strong>Lifecycle.</strong> Local mode also ran 24 create/delete pairs with four workers. The resource tables report the initial create and final delete, measured separately from these pairs.</li>
+          <li>List sandboxes and verify the returned ID.</li>
+          <li>Inspect the sandbox and verify its ID and running state. The Docker backend also runs <code>docker inspect</code>.</li>
+          <li>Execute <code>printf ok</code> and verify the exit code and output.</li>
+          <li>Write 64 KiB atomically and read it back, checking every byte. This counts as one operation and two HTTP requests.</li>
         </ul>
-        <p>Each worker waited for its operation to finish before starting another. Throughput counts successful validated operations per second. Trial latency percentiles use nearest ranks. The chart shows the median of six per-trial values and their minimum and maximum. It gives each trial equal weight.</p>
-        <p>CPU time comes from Linux process accounting at 10 ms resolution, divided by the operations in each phase. Memory and CPU cover only the server process. The Docker daemon, CLI, guest helpers, sandboxes and load generator consume additional resources.</p>
+        <p>The timed runs covered 2,400 HTTP requests. Each trial divides validated operations by elapsed time and uses nearest ranks for latency percentiles. The memory reading comes from <code>VmHWM</code> in the server’s Linux process status before cleanup.</p>
         <aside>
           <svg class="icon" aria-hidden="true"><use href="#warning"/></svg>
-          <div><strong>Use these results for a first comparison.</strong> Background load varied. Short phases make p99 sensitive to individual requests. Most requests tested listing. The trials exclude image pulls, public network and TLS latency, prolonged load and fleets of concurrent Kortix sessions.</div>
+          <div><strong>These are short bursts on a shared host.</strong> The trials exclude sandbox creation, deletion, image pulls, HTTPS and external network latency. They do not predict how many simultaneous Kortix sessions a host can support.</div>
         </aside>
       </section>
 
       <section id="downloads">
-        <h2>Data and source</h2>
-        <p>Each JSON file includes executable sizes and SHA-256 fingerprints. The CSV contains a row per timed phase, with the server measurements repeated for that trial.</p>
-        <div class="files">
-          <a href="measurements.csv" download>Measurements CSV</a>
-          <a href="docker.json" download>Docker JSON</a>
-          <a href="local.json" download>Local JSON</a>
-          <a href="capacity.json" download>Capacity JSON</a>
-        </div>
-        <p>See <a href="https://github.com/hasdfa/sandport#performance-and-stress-checks">how to reproduce the experiment</a> or <a href="https://github.com/hasdfa/sandport/archive/refs/heads/main.zip">download the source and tests</a>. After cloning the repository, run the following to validate the checked-in trials and regenerate the CSV.</p>
+        <h2>Reproduce the tests</h2>
+        <p>Start in the root of the <a href="https://github.com/hasdfa/sandport/tree/v0.3.0">v0.3.0 source</a> with the <a href="index.html#build">musl build tools</a> installed. Use a disposable Linux host with local Docker, a non-root account and unprivileged user namespaces enabled.</p>
         <figure>
           <figcaption><svg class="icon" aria-hidden="true"><use href="#terminal"/></svg>Bash</figcaption>
-          <pre><code><span class="cmd">bun</span> scripts/results.ts docs &gt; measurements.csv
-<span class="cmd">cmp</span> measurements.csv docs/measurements.csv</code></pre>
+          <pre><code><span class="cmd">docker</span> pull alpine:3.22
+<span class="var">target</span>=x86_64-unknown-linux-musl
+<span class="cmd">cargo</span> test <span class="flag">--locked --release --target</span> <span class="str">"$target"</span> \
+  -- <span class="flag">--include-ignored --skip</span> workload <span class="flag">--test-threads=1</span>
+<span class="cmd">cargo</span> test <span class="flag">--locked --release --target</span> <span class="str">"$target"</span> \
+  <span class="flag">--test</span> api workload::mixed -- <span class="flag">--ignored --nocapture</span></code></pre>
         </figure>
+        <p>The second Cargo command prints one CSV row per trial. Compare it with the <a href="measurements.csv" download>published measurements</a> or inspect the <a href="https://github.com/hasdfa/sandport/tree/v0.3.0/tests/api">Rust test harness</a>. The external SDK, provider and agent checks ran separately.</p>
       </section>
 
       <footer>

@@ -1,3 +1,6 @@
+mod exec;
+mod files;
+
 use crate::{ApiError, Result, err, query, read_json, unsupported};
 use axum::{
     Json,
@@ -24,10 +27,10 @@ use tokio_util::sync::CancellationToken;
 const FILE_LIMIT: usize = 16 << 20;
 const WIRE_LIMIT: usize = 24 << 20;
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Operation {
-    op: &'static str,
+    op: String,
     cmd: Vec<String>,
     #[serde(rename = "TimeoutMS")]
     timeout_ms: u64,
@@ -82,7 +85,7 @@ async fn execute(req: Request) -> Result<Operation> {
         _ => return Err(err(400, "invalid_timeout", "Use 100–300000 ms")),
     };
     Ok(Operation {
-        op: "exec",
+        op: "exec".into(),
         cmd,
         timeout_ms,
         ..Default::default()
@@ -150,7 +153,7 @@ pub async fn operation(req: Request, action: &str) -> Result<Operation> {
         None
     };
     Ok(Operation {
-        op,
+        op: op.into(),
         path,
         mode,
         recurse,
@@ -163,6 +166,37 @@ pub async fn operation(req: Request, action: &str) -> Result<Operation> {
 
 fn failed() -> ApiError {
     err(502, "guest_failed", "Guest helper failed")
+}
+
+// Called only by the copy of the binary running inside the sandbox.
+pub fn serve() -> io::Result<()> {
+    use std::io::{BufWriter, Read, Write};
+    let mut input = Vec::new();
+    io::stdin()
+        .lock()
+        .take(WIRE_LIMIT as u64 + 1)
+        .read_to_end(&mut input)?;
+    if input.len() > WIRE_LIMIT {
+        return Err(io::Error::other("Guest request too large"));
+    }
+    let op: Operation = serde_json::from_slice(&input)?;
+    drop(input);
+    let result = if op.op == "exec" {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(exec::run(&op))
+    } else {
+        files::run(&op)
+    };
+    let reply = result.unwrap_or_else(|e| {
+        serde_json::json!({
+            "Status":e.status, "Body":{"code":e.code,"error":e.message}, "Data":null, "Total":0
+        })
+    });
+    let mut out = BufWriter::new(io::stdout().lock());
+    serde_json::to_writer(&mut out, &reply)?;
+    out.flush()
 }
 
 fn response(op: &Operation, output: &[u8]) -> Result<Response> {

@@ -1,6 +1,9 @@
 [package]
-name = "sandport-rust"
-version = "0.2.0"
+name = "sandport"
+version = "0.3.0"
+description = "Single-executable Linux sandbox service for self-hosted Kortix"
+repository = "https://github.com/hasdfa/sandport"
+documentation = "https://hasdfa.github.io/sandport/"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -23,7 +26,7 @@ hyper-util = { version = "0.1", features = ["tokio", "client", "client-legacy", 
 libc = "0.2"
 regex = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["fs", "process", "mount", "thread", "system"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

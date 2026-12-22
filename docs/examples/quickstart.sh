@@ -5,15 +5,15 @@ set -euo pipefail
 origin=${SANDPORT_URL:-http://127.0.0.1:8787}
 base="${origin%/}/v1/sandboxes"
 
-sandport() {
+sandport_request() {
   curl -q -fsS --header @- "$@" <<< "Authorization: Bearer $SANDPORT_KEY"
 }
 
-id=$(sandport --json '{"template":"default","ttl_seconds":300}' "$base" | jq -er '.id')
-trap 'sandport -X DELETE "$base/$id" >/dev/null' EXIT
+id=$(sandport_request --json '{"template":"default","ttl_seconds":300}' "$base" | jq -er '.id')
+trap 'sandport_request -X DELETE "$base/$id" >/dev/null' EXIT
 
-sandport --json '{"cmd":"echo Hello from Sandport > /workspace/hello.txt"}' "$base/$id/exec" |
+sandport_request --json '{"cmd":"echo Hello from Sandport > /workspace/hello.txt"}' "$base/$id/exec" |
   jq -e '.result.exit_code == 0' >/dev/null
-sandport "$base/$id/files?path=/workspace/hello.txt" |
+sandport_request "$base/$id/files?path=/workspace/hello.txt" |
   jq -Rse '. == "Hello from Sandport\n"' >/dev/null
 echo "Verified /workspace/hello.txt"
