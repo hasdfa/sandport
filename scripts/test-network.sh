@@ -36,6 +36,7 @@ cleanup() {
   local status=$?
   if (( status != 0 )); then
     cat "$root"/server*.log || true
+    cat "$root/dns.log" || true
     sudo nft list table inet sandport_egress || true
   fi
   for box in "${boxes[@]}"; do api -X DELETE "$api_url/v1/sandboxes/$box" >/dev/null || true; done
@@ -152,12 +153,6 @@ for port in 8080 8081; do
   sudo ip netns exec "$peer_ns" python3 -m http.server "$port" --directory "$root" >"$root/peer-$port.log" 2>&1 &
 done
 sudo ip addr add "$public_host/32" dev lo
-docker run --name sandport-ci-published -d -p "$public_host:18082:80" "$image" \
-  sh -c 'mkdir -p /tmp/www; echo fixture > /tmp/www/index.html; exec python3 -m http.server 80 --directory /tmp/www'
-sudo iptables -w -t nat -I PREROUTING -d "$public_host" -p tcp --dport 18083 \
-  -j DNAT --to-destination "$public_peer:8080"
-# Make cross-bridge traffic reachable in the baseline despite Docker's bridge isolation.
-sudo iptables -w -I FORWARD -s "$subnet" -d "$subnet" -j ACCEPT
 
 create_targets() {
   create_box
@@ -186,17 +181,27 @@ delete_targets() {
 }
 
 echo '=== Inherited and explicit private DNS ==='
-apply_firewall
 printf 'nameserver %s\nnameserver 1.1.1.1\n' "$private" >"$root/resolv.conf"
 while IFS= read -r path; do
   [[ -f "$path" ]] || continue
   sudo mount --bind "$root/resolv.conf" "$path"
   resolver_mounts+=("$path")
 done < <(readlink -f /etc/resolv.conf /run/systemd/resolve/resolv.conf | sort -u)
+# Start Docker with the fixture's host resolver and no daemon-level DNS override.
+daemon_config=/etc/docker/daemon.json
+if sudo test -f "$daemon_config"; then
+  sudo cat "$daemon_config" | jq 'del(.dns)' >"$root/daemon.json"
+  sudo install -m 644 "$root/daemon.json" "$daemon_config"
+fi
+sudo systemctl restart docker
+apply_firewall
 start_server --internet
 create_box
-guest "$box" "nslookup -type=A '$internal_name' 127.0.0.11" \
-  | jq -e --arg ip "$private" '.exit_code==0 and (.stdout | contains($ip))' >/dev/null
+if ! guest "$box" "nslookup -type=A '$internal_name' 127.0.0.11" \
+  | jq -e --arg ip "$private" 'if .exit_code==0 and (.stdout | contains($ip)) then true else error(.stdout + .stderr) end' >/dev/null; then
+  guest "$box" 'cat /etc/resolv.conf'
+  exit 1
+fi
 echo 'allowed | Docker inherited the private DNS resolver'
 stop_server
 for path in "${resolver_mounts[@]}"; do sudo umount "$path"; done
@@ -259,6 +264,13 @@ fi
 echo 'removed | Owned leftovers from a previous probe'
 stop_server
 sudo "$binary" firewall --remove --apply
+
+docker run --name sandport-ci-published -d -p "$public_host:18082:80" "$image" \
+  sh -c 'mkdir -p /tmp/www; echo fixture > /tmp/www/index.html; exec python3 -m http.server 80 --directory /tmp/www'
+sudo iptables -w -t nat -I PREROUTING -d "$public_host" -p tcp --dport 18083 \
+  -j DNAT --to-destination "$public_peer:8080"
+# Make cross-bridge traffic reachable in the baseline despite Docker's bridge isolation.
+sudo iptables -w -I FORWARD -s "$subnet" -d "$subnet" -j ACCEPT
 
 echo '=== No filter, internet enabled ==='
 require_refusal "$probe_failure" --internet "${public_dns[@]}"
