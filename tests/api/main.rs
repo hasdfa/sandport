@@ -1,6 +1,10 @@
+mod backends;
 mod database;
 mod local;
+mod operator;
+mod processes;
 mod recovery;
+mod search;
 mod workload;
 
 use axum::{

@@ -1,5 +1,9 @@
 mod exec;
 mod files;
+mod search;
+mod watch;
+
+pub(crate) use exec::is_helper;
 
 use crate::{ApiError, Result, err, query, read_json, unsupported};
 use axum::{
@@ -13,6 +17,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     io,
     path::{Component, Path},
     process::Stdio,
@@ -32,6 +37,8 @@ const WIRE_LIMIT: usize = 24 << 20;
 pub struct Operation {
     op: String,
     cmd: Vec<String>,
+    #[serde(default)]
+    env_delta: BTreeMap<String, Option<String>>,
     #[serde(rename = "TimeoutMS")]
     timeout_ms: u64,
     path: String,
@@ -40,6 +47,24 @@ pub struct Operation {
     data: Option<String>,
     offset: u64,
     limit: u64,
+    #[serde(default)]
+    pattern: String,
+    #[serde(default)]
+    replace: String,
+    #[serde(default)]
+    glob: String,
+    #[serde(default)]
+    interval_ms: u64,
+}
+
+impl Operation {
+    pub fn apply_env(&mut self, delta: &BTreeMap<String, Option<String>>) {
+        if self.op == "exec" && !delta.is_empty() {
+            // Older bind-mounted helpers must reject the command instead of ignoring EnvDelta.
+            self.op = "exec_env".into();
+            self.env_delta.clone_from(delta);
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -110,6 +135,10 @@ pub async fn operation(req: Request, action: &str) -> Result<Operation> {
         ("GET", "files") => "get",
         ("GET", "files/stat") => "stat",
         ("GET", "files/list") => "list",
+        ("GET", "files/find" | "files/grep" | "files/watch") => {
+            return search::operation(req, &action["files/".len()..]);
+        }
+        ("POST", "files/replace") => return search::replace_operation(req).await,
         ("POST", "files/mkdir") => "mkdir",
         ("PUT", "files") => "put",
         ("PUT", "files/atomic") => "atomic",
@@ -170,24 +199,29 @@ fn failed() -> ApiError {
 
 // Called only by the copy of the binary running inside the sandbox.
 pub fn serve() -> io::Result<()> {
-    use std::io::{BufWriter, Read, Write};
+    use std::io::{BufRead, BufWriter, Read, Write};
+    if io::stdin().lock().fill_buf()?.first() == Some(&0) {
+        io::stdin().lock().consume(1);
+        return crate::processes::serve();
+    }
     let mut input = Vec::new();
     io::stdin()
         .lock()
         .take(WIRE_LIMIT as u64 + 1)
-        .read_to_end(&mut input)?;
+        .read_until(b'\n', &mut input)?;
     if input.len() > WIRE_LIMIT {
         return Err(io::Error::other("Guest request too large"));
     }
     let op: Operation = serde_json::from_slice(&input)?;
     drop(input);
-    let result = if op.op == "exec" {
-        tokio::runtime::Builder::new_current_thread()
+    let result = match op.op.as_str() {
+        "exec" | "exec_env" => tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(exec::run(&op))
-    } else {
-        files::run(&op)
+            .block_on(exec::run(&op)),
+        "watch" => return watch::serve(&op),
+        "find" | "grep" | "replace" => search::run(&op),
+        _ => files::run(&op),
     };
     let reply = result.unwrap_or_else(|e| {
         serde_json::json!({
@@ -247,6 +281,9 @@ pub async fn run(
         .map_err(|_| err(503, "unavailable", "Cannot start guest helper"))?;
     let mut stdin = child.stdin.take().ok_or_else(failed)?;
     let stdout = child.stdout.take().ok_or_else(failed)?;
+    if op.op == "watch" {
+        return watch::stream(child, stdin, stdout, token, input, op.timeout_ms).await;
+    }
     let mut output = Vec::new();
     let write = async move { stdin.write_all(&input).await };
     let read = async {
@@ -289,12 +326,17 @@ mod tests {
 
     #[tokio::test]
     async fn command_and_file_protocol() {
-        let exec = operation(request("POST", "/", r#"{"cmd":"echo ok"}"#), "exec")
+        let mut exec = operation(request("POST", "/", r#"{"cmd":"echo ok"}"#), "exec")
             .await
             .unwrap();
         let wire = serde_json::to_value(&exec).unwrap();
         assert_eq!(wire["TimeoutMS"], 30_000);
         assert_eq!(wire["Cmd"], serde_json::json!(["/bin/sh", "-c", "echo ok"]));
+        assert_eq!(wire["Op"], "exec");
+        exec.apply_env(&BTreeMap::from([("REMOVE".into(), None)]));
+        let wire = serde_json::to_value(&exec).unwrap();
+        assert_eq!(wire["Op"], "exec_env");
+        assert_eq!(wire["EnvDelta"], serde_json::json!({"REMOVE": null}));
         let file = request("PUT", "/?path=/workspace/a&mode=0000", vec![0, 255, 1]);
         let op = operation(file, "files/atomic").await.unwrap();
         assert_eq!(op.op, "atomic");

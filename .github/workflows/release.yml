@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            prior: 3c9b65e996f009e89b9bfed2dec0cdbca1430558c36d074ba0d55b140513e912
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            prior: 274044dbdccac7cfdaf74f084b934c0fb7f248481f8312946b5267accdeec43c
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      TARGET: ${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: 1.99.1
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install native build tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y musl-tools
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --target "$TARGET"
+          echo "RUSTFLAGS=--remap-path-prefix=$HOME/.cargo/registry=/cargo/registry" >> "$GITHUB_ENV"
+      - name: Check and test the release binary
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets --target "$TARGET" -- -D warnings
+          cargo test --locked --release --target "$TARGET"
+          cargo build --locked --release --target "$TARGET"
+          binary="$PWD/target/$TARGET/release/sandport"
+          version=$("$binary" --version)
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$GITHUB_REF_NAME" == "v${version#sandport }" ]]
+          fi
+          echo "SANDPORT_BIN=$binary" >> "$GITHUB_ENV"
+      - name: Exercise Docker sandboxes and template builds
+        run: |
+          docker pull alpine:3.22
+          cargo test --locked --release --target "$TARGET" --test api -- --ignored docker_ --test-threads=1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.5.0
+      - name: Verify the Platinum SDK and upgrade from v0.6.0
+        env:
+          PRIOR_SHA256: ${{ matrix.prior }}
+        run: |
+          prior="sandport-v0.6.0-$TARGET.tar.gz"
+          curl -fsSL --retry 3 "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.6.0/$prior" -o "$RUNNER_TEMP/old.tar.gz"
+          echo "$PRIOR_SHA256  $RUNNER_TEMP/old.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/old.tar.gz" -C "$RUNNER_TEMP" sandport
+          export SANDPORT_PREVIOUS_BIN="$RUNNER_TEMP/sandport"
+          (cd tests/sdk && bun install --frozen-lockfile --ignore-scripts)
+          bun tests/sdk/conformance.mjs docker
+          if unshare --user --map-root-user --mount true; then
+            bun tests/sdk/conformance.mjs local
+          else
+            echo "::warning::Local SDK test requires unprivileged user and mount namespaces"
+          fi
+      - name: Package and verify
+        run: |
+          bash scripts/package.sh "$TARGET"
+          tar -xOf dist/v*/sandport-*-"$TARGET".tar.gz sandport | cmp "$SANDPORT_BIN" -
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sandport-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: sandport-*
+          path: dist
+          merge-multiple: true
+      - name: Publish both archives and their SHA-256 checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "dist/$GITHUB_REF_NAME"
+          archives=("sandport-$GITHUB_REF_NAME-"{aarch64,x86_64}"-unknown-linux-musl.tar.gz")
+          sha256sum "${archives[@]}" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Sandport $GITHUB_REF_NAME" \
+            --notes-file "$GITHUB_WORKSPACE/RELEASE.md" "${archives[@]}" SHA256SUMS

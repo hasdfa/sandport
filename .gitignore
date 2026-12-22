@@ -2,6 +2,7 @@
 /sandport-data*/
 /dist/
 /target/
+/tests/sdk/node_modules/
 .env*
 *.key
 *.pem

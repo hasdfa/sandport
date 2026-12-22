@@ -17,7 +17,7 @@ POST,/v1/sandboxes/{id}/backup,No,No,No handler implementing this operation
 GET,/v1/sandboxes/{id}/children,No,No,No handler implementing this operation
 POST,/v1/sandboxes/{id}/clone,No,No,No handler implementing this operation
 POST,/v1/sandboxes/{id}/egress-policy,No,No,No handler implementing this operation
-PATCH,/v1/sandboxes/{id}/env,No,No,No handler implementing this operation
+PATCH,/v1/sandboxes/{id}/env,Subset,Subset,SDK 0.13.7 env map with null removals. Applies to new commands only.
 GET,/v1/sandboxes/{id}/events,No,No,No handler implementing this operation
 POST,/v1/sandboxes/{id}/exec,Subset,Subset,Synchronous shell or argv with bounded output
 POST,/v1/sandboxes/{id}/expose,Subset,No,"Private HTTP, event streams and WebSocket previews"
@@ -27,34 +27,34 @@ GET,/v1/sandboxes/{id}/files,Subset,Subset,"Guest files, 16 MiB per transfer and
 PUT,/v1/sandboxes/{id}/files,Subset,Subset,"Guest files, 16 MiB per transfer and up to 10000 entries"
 DELETE,/v1/sandboxes/{id}/files,Subset,Subset,"Guest files, 16 MiB per transfer and up to 10000 entries"
 PUT,/v1/sandboxes/{id}/files/atomic,Subset,Subset,"Guest files, 16 MiB per transfer and up to 10000 entries"
-GET,/v1/sandboxes/{id}/files/find,No,No,No handler implementing this operation
-GET,/v1/sandboxes/{id}/files/grep,No,No,No handler implementing this operation
+GET,/v1/sandboxes/{id}/files/find,Subset,Subset,Filename glob search up to 10000 entries
+GET,/v1/sandboxes/{id}/files/grep,Subset,Subset,Line-oriented Rust regex with bounded text results
 GET,/v1/sandboxes/{id}/files/list,Subset,Subset,"Guest files, 16 MiB per transfer and up to 10000 entries"
 POST,/v1/sandboxes/{id}/files/mkdir,Subset,Subset,"Guest files, 16 MiB per transfer and up to 10000 entries"
-POST,/v1/sandboxes/{id}/files/replace,No,No,No handler implementing this operation
+POST,/v1/sandboxes/{id}/files/replace,Subset,Subset,Line-oriented regex substitution with atomic replacement per file
 GET,/v1/sandboxes/{id}/files/stat,Subset,Subset,"Guest files, 16 MiB per transfer and up to 10000 entries"
-GET,/v1/sandboxes/{id}/files/watch,No,No,No handler implementing this operation
+GET,/v1/sandboxes/{id}/files/watch,Subset,Subset,Polling directory tree over SSE for up to 300 seconds
 POST,/v1/sandboxes/{id}/fork,No,No,No handler implementing this operation
 POST,/v1/sandboxes/{id}/keys,No,No,No handler implementing this operation
 GET,/v1/sandboxes/{id}/keys,No,No,No handler implementing this operation
 DELETE,/v1/sandboxes/{id}/keys/{keyId},No,No,No handler implementing this operation
-GET,/v1/sandboxes/{id}/logs,No,No,No handler implementing this operation
-GET,/v1/sandboxes/{id}/metrics,No,No,No handler implementing this operation
+GET,/v1/sandboxes/{id}/logs,Subset,No,Combined app output with a tail of up to 2000 lines or 1 MiB
+GET,/v1/sandboxes/{id}/metrics,Subset,Subset,Resource specification and available usage. Local live counters are null.
 POST,/v1/sandboxes/{id}/migrate,No,No,No handler implementing this operation
 POST,/v1/sandboxes/{id}/move,No,No,No handler implementing this operation
 GET,/v1/sandboxes/{id}/network,No,No,No handler implementing this operation
 POST,/v1/sandboxes/{id}/network,No,No,No handler implementing this operation
 GET,/v1/sandboxes/{id}/network/blocked,No,No,No handler implementing this operation
 POST,/v1/sandboxes/{id}/pause,Subset,No,Live Docker pause only
-POST,/v1/sandboxes/{id}/processes,No,No,No handler implementing this operation
-GET,/v1/sandboxes/{id}/processes,No,No,No handler implementing this operation
-GET,/v1/sandboxes/{id}/processes/{handle},No,No,No handler implementing this operation
-DELETE,/v1/sandboxes/{id}/processes/{handle},No,No,No handler implementing this operation
-GET,/v1/sandboxes/{id}/processes/{handle}/logs,No,No,No handler implementing this operation
-POST,/v1/sandboxes/{id}/processes/{handle}/resize,No,No,No handler implementing this operation
-POST,/v1/sandboxes/{id}/processes/{handle}/signal,No,No,No handler implementing this operation
-POST,/v1/sandboxes/{id}/processes/{handle}/stdin,No,No,No handler implementing this operation
-GET,/v1/sandboxes/{id}/processes/{handle}/stream,No,No,No handler implementing this operation
+POST,/v1/sandboxes/{id}/processes,Subset,Subset,Shell or argv with optional PTY and deadline
+GET,/v1/sandboxes/{id}/processes,Subset,Subset,In-memory handles for the current sandbox session
+GET,/v1/sandboxes/{id}/processes/{handle},Subset,Subset,Status and optional wait up to 55 seconds
+DELETE,/v1/sandboxes/{id}/processes/{handle},Subset,Subset,Kill a running group and retain its exit record
+GET,/v1/sandboxes/{id}/processes/{handle}/logs,Subset,Subset,Byte offsets and up to 256 KiB retained per stream
+POST,/v1/sandboxes/{id}/processes/{handle}/resize,Subset,Subset,PTY dimensions from 1 to 1000
+POST,/v1/sandboxes/{id}/processes/{handle}/signal,Subset,Subset,POSIX names or numbers and optional process group
+POST,/v1/sandboxes/{id}/processes/{handle}/stdin,Subset,Subset,Text or base64 up to 64 KiB with optional EOF
+GET,/v1/sandboxes/{id}/processes/{handle}/stream,Subset,Subset,SSE with byte offsets and exit event
 POST,/v1/sandboxes/{id}/recreate,No,No,No handler implementing this operation
 POST,/v1/sandboxes/{id}/resize,No,No,No handler implementing this operation
 POST,/v1/sandboxes/{id}/restart,Subset,Subset,Cold lifecycle on this host. Docker may resume a live paused container.
@@ -75,7 +75,7 @@ DELETE,/v1/sandboxes/{id}/snapshots/{snapId},No,No,No handler implementing this 
 POST,/v1/sandboxes/{id}/ssh-keys,No,No,No handler implementing this operation
 POST,/v1/sandboxes/{id}/start,Subset,Subset,Cold lifecycle on this host. Docker may resume a live paused container.
 POST,/v1/sandboxes/{id}/stop,Subset,Subset,Cold lifecycle on this host. Docker may resume a live paused container.
-GET,/v1/sandboxes/{id}/terminal,No,No,No handler implementing this operation
+GET,/v1/sandboxes/{id}/terminal,Subset,Subset,Bearer-authenticated WebSocket shell with binary output and resize events
 GET,/v1/sandboxes/{id}/usage,No,No,No handler implementing this operation
 GET,/v1/sandboxes/{id}/volumes,Subset,Subset,Lists sandbox mounts. Local always returns an empty list.
 GET,/v1/sandboxes/{id}/volumes/{mount},Subset,No,Inspect one mount by URL-encoded target.
@@ -88,7 +88,7 @@ POST,/v1/templates,No,No,No handler implementing this operation
 POST,/v1/templates/from-build,Subset,No,"Requires builds enabled, signed gzip uploads and local Docker"
 POST,/v1/templates/from-build/presign,Subset,No,"Requires builds enabled, signed gzip uploads and local Docker"
 POST,/v1/templates/from-image,No,No,No handler implementing this operation
-POST,/v1/templates/from-patch,501 fallback,No,Kortix can retry with a complete build
+POST,/v1/templates/from-patch,Subset,No,Requires builds enabled and an owned ready image. Add 1 to 4 signed gzip files.
 POST,/v1/templates/from-snapshot,No,No,No handler implementing this operation
 POST,/v1/templates/from-spec,No,No,No handler implementing this operation
 GET,/v1/templates/{id},Subset,Subset,Local exposes the configured template only

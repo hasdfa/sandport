@@ -22,7 +22,7 @@ async fn capture(mut pipe: impl AsyncRead + Unpin, output: &mut Vec<u8>) -> io::
     Ok(())
 }
 
-fn is_helper(program: &str) -> bool {
+pub(crate) fn is_helper(program: &str) -> bool {
     let path = Path::new(program);
     let target = if program.contains('/') {
         path.to_owned()
@@ -53,6 +53,12 @@ pub(super) async fn run(req: &Operation) -> Result<Value> {
     }
 
     let mut command = Command::new(program);
+    for (name, value) in &req.env_delta {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
     command
         .args(args)
         .stdin(Stdio::null())

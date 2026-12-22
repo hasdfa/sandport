@@ -1,6 +1,9 @@
+mod engine;
+
 use crate::{Config, Result, Sandbox, err};
+pub use engine::{configure, engine, engine_command};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::IpAddr,
     process::{Output, Stdio},
     time::Duration,
@@ -8,12 +11,21 @@ use std::{
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
 fn unavailable() -> crate::ApiError {
-    err(503, "unavailable", "Docker operation failed")
+    err(503, "unavailable", "Container operation failed")
+}
+
+fn missing_object(stderr: &[u8], name: &str) -> bool {
+    let reason = String::from_utf8_lossy(stderr);
+    reason.contains("No such container")
+        || reason.contains("No such object")
+        || reason.contains("No such network")
+        || reason.contains(&format!("network {name} not found"))
+        || (engine() == "podman" && reason.contains("no such container") && reason.contains(name))
 }
 
 async fn invoke(args: &[&str], stdin: &[u8]) -> Result<Output> {
     let run = async {
-        let mut child = Command::new("docker")
+        let mut child = engine_command()
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -76,13 +88,34 @@ impl Sandbox {
         if self.backend == "local" {
             return self.local_command(c, "--local");
         }
-        let mut cmd = Command::new("docker");
+        let mut cmd = engine_command();
         cmd.args(["exec", "-i", &self.container(), "/.sandport", "--guest"]);
         Ok(cmd)
     }
 
+    pub(crate) async fn container_env_keys(&self) -> Result<BTreeSet<String>> {
+        let output = docker(&[
+            "inspect", "--type", "container", "--format",
+            r#"{{println (index .Config.Labels "sandport.id")}}{{range .Config.Env}}{{println (index (split . "=") 0)}}{{end}}"#,
+            &self.container(),
+        ]).await?;
+        let mut lines = output.lines();
+        if lines.next() != Some(&self.id) {
+            return Err(unavailable());
+        }
+        Ok(lines.map(str::to_owned).collect())
+    }
+
     pub async fn inspect(&mut self) -> Result<()> {
-        let format = r#"{{index .Config.Labels "sandport.id"}} {{.State.Status}} {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}"#;
+        let format = match self.backend.as_str() {
+            "podman" => r#"{{index .Config.Labels "sandport.id"}} {{.State.Status}}"#,
+            "gvisor" => {
+                r#"{{index .Config.Labels "sandport.id"}} {{.State.Status}} {{.HostConfig.Runtime}} {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}"#
+            }
+            _ => {
+                r#"{{index .Config.Labels "sandport.id"}} {{.State.Status}} {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}"#
+            }
+        };
         let output = invoke(
             &[
                 "inspect",
@@ -96,7 +129,7 @@ impl Sandbox {
         )
         .await?;
         if !output.status.success() {
-            if !String::from_utf8_lossy(&output.stderr).contains("No such") {
+            if !missing_object(&output.stderr, &self.container()) {
                 return Err(unavailable());
             }
             self.observed(false);
@@ -111,13 +144,22 @@ impl Sandbox {
             return Err(unavailable());
         }
         let state = values.next().ok_or_else(unavailable)?;
+        if self.backend == "gvisor" && values.next() != Some("runsc") {
+            return Err(err(
+                503,
+                "unavailable",
+                "Container is not configured for runsc",
+            ));
+        }
         self.paused = state == "paused";
         if state == "running" {
-            self.ip = values
-                .next()
-                .and_then(|s| s.parse::<IpAddr>().ok())
-                .ok_or_else(unavailable)?
-                .to_string();
+            if self.backend != "podman" {
+                self.ip = values
+                    .next()
+                    .and_then(|s| s.parse::<IpAddr>().ok())
+                    .ok_or_else(unavailable)?
+                    .to_string();
+            }
             self.observed(true);
         } else {
             self.observed(false);
@@ -204,12 +246,18 @@ impl Sandbox {
         }
         let name = self.container();
         let label = format!("sandport.id={}", self.id);
-        let mut network = vec!["network", "create", "--label", &label];
-        if !internet {
-            network.push("--internal");
-        }
-        network.push(&name);
-        docker(&network).await?;
+        let podman = self.backend == "podman";
+        let network = if podman {
+            if internet { "pasta" } else { "none" }
+        } else {
+            let mut network = vec!["network", "create", "--label", &label];
+            if !internet {
+                network.push("--internal");
+            }
+            network.push(&name);
+            docker(&network).await?;
+            &name
+        };
         let cpu = self.cpu.to_string();
         let ram = format!("{}m", self.ram);
         let guest = format!(
@@ -223,7 +271,7 @@ impl Sandbox {
             "--label",
             &label,
             "--network",
-            &name,
+            network,
             "--pull=never",
             "--init",
             "--cap-drop=MKNOD",
@@ -235,23 +283,38 @@ impl Sandbox {
             "512",
             "--log-opt",
             "max-size=10m",
-            "--log-opt",
-            "max-file=2",
             "--env-file",
             "/dev/stdin",
             "--mount",
             &guest,
         ];
+        if podman {
+            args.extend(["--http-proxy=false", "--log-driver=k8s-file"]);
+        } else {
+            args.extend(["--log-opt", "max-file=2"]);
+        }
+        if self.backend == "gvisor" {
+            args.push("--runtime=runsc");
+        }
         let quota = format!("size={}G", self.disk);
         if c.limits.disk_quota_gb > 0 {
             args.extend(["--storage-opt", &quota]);
         }
         args.extend(mounts.iter().map(String::as_str));
+        let workspace;
         if !entry.is_empty() {
             let mut words = entry.split_whitespace();
             args.extend(["--entrypoint", words.next().ok_or_else(unavailable)?, image]);
             args.extend(words);
         } else if self.template == "default" && c.template == "default" {
+            // Podman requires an existing workdir. Bind the sandbox's private directory.
+            if podman && !self.mounts.iter().any(|m| m["mount_path"] == "/workspace") {
+                workspace = format!(
+                    "type=bind,src={},target=/workspace",
+                    self.path(c).join("workspace").display()
+                );
+                args.extend(["--mount", &workspace]);
+            }
             args.extend([
                 "--security-opt=no-new-privileges",
                 "--cap-drop=ALL",
@@ -288,24 +351,35 @@ impl Sandbox {
             }
             return Err(unavailable());
         }
+        if self.backend == "gvisor" {
+            self.inspect().await?;
+            if self.state != "stopped" {
+                return Err(unavailable());
+            }
+        }
         self.start_container().await
     }
 
     pub async fn cleanup(&self) -> Result<()> {
-        if self.backend == "docker" {
+        if self.backend != "local" {
             let name = self.container();
             for (kind, label) in [("container", ".Config.Labels"), ("network", ".Labels")] {
-                let format = format!(r#"{{{{index {label} "sandport.id"}}}} {{{{.Id}}}}"#);
+                if self.backend == "podman" && kind == "network" {
+                    continue;
+                }
+                let id = if self.backend == "podman" {
+                    ".ID"
+                } else {
+                    ".Id"
+                };
+                let format = format!(r#"{{{{index {label} "sandport.id"}}}} {{{{{id}}}}}"#);
                 let out = invoke(
                     &["inspect", "--type", kind, "--format", &format, &name],
                     &[],
                 )
                 .await?;
                 if !out.status.success() {
-                    let reason = String::from_utf8_lossy(&out.stderr);
-                    if reason.contains("No such")
-                        || reason.contains(&format!("network {name} not found"))
-                    {
+                    if missing_object(&out.stderr, &name) {
                         continue;
                     }
                     return Err(unavailable());
@@ -317,13 +391,8 @@ impl Sandbox {
                     ["network", "rm", object]
                 };
                 let removed = invoke(&args, &[]).await?;
-                if !removed.status.success() {
-                    let reason = String::from_utf8_lossy(&removed.stderr);
-                    if !reason.contains("No such")
-                        && !reason.contains(&format!("network {object} not found"))
-                    {
-                        return Err(unavailable());
-                    }
+                if !removed.status.success() && !missing_object(&removed.stderr, object) {
+                    return Err(unavailable());
                 }
             }
         }

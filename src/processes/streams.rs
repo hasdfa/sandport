@@ -1,0 +1,234 @@
+use super::{
+    Control, Process, Record, Size,
+    routes::{Query, number},
+};
+use crate::{Result, err};
+use axum::{
+    extract::ws::{Message, WebSocket},
+    response::{
+        IntoResponse, Response, Sse,
+        sse::{Event, KeepAlive},
+    },
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::{SinkExt, StreamExt, stream};
+use serde_json::{Value, json};
+use std::{convert::Infallible, time::Duration};
+use tokio::{
+    sync::watch,
+    time::{Instant, timeout, timeout_at},
+};
+
+const CHUNK: usize = 64 << 10;
+
+struct Cursor {
+    stdout: u64,
+    stderr: u64,
+    base64: bool,
+}
+
+impl Cursor {
+    fn new(q: &Query) -> Result<Self> {
+        Ok(Self {
+            stdout: number(q, "stdout_offset", 0, 0, i64::MAX as u64)?,
+            stderr: number(q, "stderr_offset", 0, 0, i64::MAX as u64)?,
+            base64: match q.get("encoding").map(String::as_str) {
+                Some("base64") => true,
+                None | Some("utf8") => false,
+                _ => return Err(err(400, "invalid_encoding", "Expected utf8 or base64")),
+            },
+        })
+    }
+
+    fn encode(&self, bytes: &[u8]) -> String {
+        if self.base64 {
+            STANDARD.encode(bytes)
+        } else {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+    }
+
+    fn offsets(&self, mut v: Value) -> Value {
+        v["stdout_offset"] = self.stdout.into();
+        v["stderr_offset"] = self.stderr.into();
+        v
+    }
+}
+
+struct Stream {
+    rx: watch::Receiver<Record>,
+    cursor: Cursor,
+    stderr_first: bool,
+    deadline: Instant,
+}
+
+impl Stream {
+    async fn next(&mut self) -> (&'static str, Value) {
+        while Instant::now() < self.deadline {
+            {
+                let r = self.rx.borrow_and_update();
+                for stderr in [self.stderr_first, !self.stderr_first] {
+                    let (name, log, offset) = if stderr {
+                        ("stderr", &r.stderr, &mut self.cursor.stderr)
+                    } else {
+                        ("stdout", &r.stdout, &mut self.cursor.stdout)
+                    };
+                    let (bytes, dropped) = log.read(offset, CHUNK);
+                    if !bytes.is_empty() {
+                        self.stderr_first = !stderr;
+                        let offset = *offset;
+                        return (
+                            name,
+                            json!({"data":self.cursor.encode(&bytes),"offset":offset,"dropped":dropped}),
+                        );
+                    }
+                }
+                if !r.running() {
+                    return ("exit", self.cursor.offsets(r.status()));
+                }
+            }
+            if !matches!(
+                timeout_at(self.deadline, self.rx.changed()).await,
+                Ok(Ok(()))
+            ) {
+                break;
+            }
+        }
+        ("end", self.cursor.offsets(json!({})))
+    }
+}
+
+impl Process {
+    pub(super) fn logs(&self, q: Query) -> Result<Value> {
+        let mut cursor = Cursor::new(&q)?;
+        let limit = number(&q, "limit", CHUNK as u64, 1, 4 << 20)? as usize;
+        let (out, out_gap, errors, err_gap, status) = {
+            let r = self.record.borrow();
+            let (out, out_gap) = r.stdout.read(&mut cursor.stdout, limit);
+            let (errors, err_gap) = r.stderr.read(&mut cursor.stderr, limit);
+            (out, out_gap, errors, err_gap, r.status())
+        };
+        let mut v = cursor.offsets(status);
+        v["handle"] = self.handle.clone().into();
+        v["drained"] = (v["running"] == false).into();
+        v["stdout"] = cursor.encode(&out).into();
+        v["stderr"] = cursor.encode(&errors).into();
+        v["stdout_dropped"] = out_gap.into();
+        v["stderr_dropped"] = err_gap.into();
+        v["encoding"] = if cursor.base64 { "base64" } else { "utf8" }.into();
+        Ok(v)
+    }
+
+    pub(super) fn stream(&self, q: Query) -> Result<Response> {
+        let seconds = number(&q, "max_seconds", 1800, 5, 1800)?;
+        let stream = Stream {
+            rx: self.record.subscribe(),
+            cursor: Cursor::new(&q)?,
+            stderr_first: false,
+            deadline: Instant::now() + Duration::from_secs(seconds),
+        };
+        let events = stream::unfold(Some(stream), |state| async move {
+            let mut s = state?;
+            let (name, data) = s.next().await;
+            let event = Event::default().event(name).data(data.to_string());
+            Some((
+                Ok::<_, Infallible>(event),
+                matches!(name, "stdout" | "stderr").then_some(s),
+            ))
+        });
+        Ok(Sse::new(events)
+            .keep_alive(KeepAlive::default())
+            .into_response())
+    }
+
+    pub(super) async fn terminal(&self, socket: WebSocket) {
+        let (mut writer, mut reader) = socket.split();
+        let receive = async {
+            while let Some(Ok(msg)) = reader.next().await {
+                let action = match msg {
+                    Message::Binary(bytes) => self.stdin(&bytes, false).await,
+                    Message::Text(text) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&text)
+                            && v["type"] == "resize"
+                        {
+                            let Ok(size) = serde_json::from_value::<Size>(v) else {
+                                break;
+                            };
+                            if size.valid().is_err() {
+                                break;
+                            }
+                            self.control(Control::Resize(size)).await
+                        } else {
+                            self.stdin(text.as_bytes(), false).await
+                        }
+                    }
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    Message::Close(_) => break,
+                };
+                if action.is_err() {
+                    break;
+                }
+            }
+        };
+        let send = async {
+            let mut rx = self.record.subscribe();
+            let mut offset = 0;
+            loop {
+                let ((bytes, dropped), running) = {
+                    let r = rx.borrow_and_update();
+                    (r.stdout.read(&mut offset, CHUNK), r.running())
+                };
+                if dropped != 0 {
+                    break;
+                }
+                if bytes.is_empty() {
+                    if !running || rx.changed().await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                let send = writer.send(Message::Binary(bytes.into()));
+                if !matches!(timeout(Duration::from_secs(5), send).await, Ok(Ok(()))) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! { _ = send => (), _ = receive => () }
+        let _ = timeout(Duration::from_secs(1), writer.send(Message::Close(None))).await;
+    }
+}
+
+#[tokio::test]
+async fn stream_replays_offsets_then_observes_live_exit() {
+    let (tx, rx) = watch::channel(Record::default());
+    let mut s = Stream {
+        rx,
+        cursor: Cursor {
+            stdout: 3,
+            stderr: 0,
+            base64: true,
+        },
+        stderr_first: false,
+        deadline: Instant::now() + Duration::from_secs(2),
+    };
+    tx.send_modify(|r| r.stdout.append(b"oldnew"));
+    let (event, v) = s.next().await;
+    assert_eq!(event, "stdout");
+    assert_eq!(v, json!({"data":"bmV3","offset":6,"dropped":0}));
+    tokio::spawn(async move {
+        tx.send_modify(|r| {
+            r.stderr.append(&[255]);
+            r.exited_at = 1;
+            r.exit_code = 7;
+        });
+    });
+    let (event, v) = s.next().await;
+    assert_eq!(event, "stderr");
+    assert_eq!(v["data"], "/w==");
+    let (event, v) = s.next().await;
+    assert_eq!(event, "exit");
+    assert_eq!(v["exit_code"], 7);
+    assert_eq!(v["stdout_offset"], 6);
+    assert_eq!(v["stderr_offset"], 1);
+}

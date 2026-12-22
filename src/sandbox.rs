@@ -1,3 +1,5 @@
+mod telemetry;
+
 use crate::{
     App, Config, Result, err, guest, header, id, mounts,
     preview::{self, Exposure},
@@ -17,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::PathBuf,
     sync::{Arc, LazyLock},
@@ -66,6 +68,10 @@ fn valid_name(name: &str) -> bool {
 fn ttl(seconds: u32) -> bool {
     (60..=86400).contains(&seconds)
 }
+fn valid_variable(name: &str, value: &str, local: bool) -> bool {
+    static VAR: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[A-Za-z_][A-Za-z_0-9]*$").unwrap());
+    VAR.is_match(name) && !value.contains('\0') && (local || !value.contains(['\n', '\r']))
+}
 fn now() -> i64 {
     Utc::now().timestamp_millis()
 }
@@ -96,6 +102,10 @@ pub struct Sandbox {
     last: i64,
     expires: i64,
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    env_keys: Option<BTreeSet<String>>,
+    #[serde(default)]
+    pub(crate) env_delta: BTreeMap<String, Option<String>>,
     metadata: BTreeMap<String, Value>,
     pub ports: BTreeMap<u16, String>,
     pub revoked: BTreeMap<String, i64>,
@@ -105,7 +115,9 @@ pub struct Sandbox {
     failures: Vec<Value>,
     pub ip: String,
     #[serde(skip)]
-    token: CancellationToken,
+    pub(crate) token: CancellationToken,
+    #[serde(skip)]
+    pub(crate) processes: crate::processes::Processes,
     #[serde(skip)]
     gate: Arc<Mutex<()>>,
 }
@@ -143,7 +155,7 @@ pub async fn load(c: &Config, volumes: &Volumes) -> Result<Boxes> {
                     return Ok(None);
                 }
                 b.state = "deleting".into();
-            } else if b.backend == "docker" {
+            } else if b.backend != "local" {
                 if b.live_mounts {
                     mounts::recover(c, volumes, &b).await?;
                 }
@@ -174,7 +186,9 @@ impl Sandbox {
         }
     }
     pub(crate) fn observed(&mut self, running: bool) {
-        if running && (self.state != "running" || self.token.is_cancelled()) {
+        if running && self.state == "unavailable" && !self.token.is_cancelled() {
+            self.state = "running".into();
+        } else if running && (self.state != "running" || self.token.is_cancelled()) {
             self.running();
         } else if !running {
             self.token.cancel();
@@ -207,6 +221,7 @@ impl Sandbox {
 
     fn running(&mut self) {
         self.token.cancel();
+        self.processes = Default::default();
         self.token = CancellationToken::new();
         self.state = "running".into();
         self.started = now();
@@ -218,7 +233,7 @@ impl Sandbox {
             "stopped" | "archived" => {}
             _ => return Err(err(503, "unavailable", "Cannot start sandbox")),
         }
-        if self.backend == "docker" {
+        if self.backend != "local" {
             return self.start_container().await;
         }
         self.running();
@@ -229,7 +244,7 @@ impl Sandbox {
             self.start().await?;
         }
         if self.state == "running" {
-            if self.backend == "docker" {
+            if self.backend != "local" {
                 self.transition("stop").await?;
             }
             self.stopped(false);
@@ -295,7 +310,7 @@ impl App {
         if matches!(b.state.as_str(), "deleting" | "provisioning") {
             return b.ready();
         }
-        if b.backend == "docker" {
+        if b.backend != "local" {
             b.inspect().await?;
         }
         if resume && b.state != "running" {
@@ -323,15 +338,16 @@ impl App {
         {
             return self.remove(&mut b).await;
         }
-        let prior = (b.state.clone(), b.ip.clone(), b.paused);
-        if b.backend == "docker" {
+        let prior = (b.state.clone(), b.ip.clone(), b.paused, b.last);
+        if b.backend != "local" {
             b.reconcile().await;
         }
+        b.last = b.last.max(b.processes.last_input());
         if b.state == "running" && b.auto_stop > 0 && t - b.last >= i64::from(b.auto_stop) * 60_000
         {
             b.stop().await?;
         }
-        if prior != (b.state.clone(), b.ip.clone(), b.paused) {
+        if prior != (b.state.clone(), b.ip.clone(), b.paused, b.last) {
             self.publish(&b).await?;
         }
         Ok(())
@@ -354,8 +370,6 @@ impl App {
     }
 
     async fn create(&self, req: Request) -> Result<Response> {
-        static VAR: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new("^[A-Za-z_][A-Za-z_0-9]*$").unwrap());
         let c = &self.config;
         let local = c.backend == "local";
         let key = header(&req, "idempotency-key").to_owned();
@@ -394,12 +408,20 @@ impl App {
         {
             return Err(unsupported());
         }
+        if (!matches!(c.backend.as_str(), "docker" | "gvisor") && !input.expose.is_empty())
+            || (c.backend == "docker-remote" && !input.volumes.is_empty())
+            || (c.backend == "podman"
+                && input
+                    .volumes
+                    .values()
+                    .any(|m| !matches!(m.subdir.as_str(), "" | "/")))
+        {
+            return Err(unsupported());
+        }
         let hash = hex::encode(Sha256::digest(serde_json::to_vec(&input)?));
         let mut env = input.env;
         env.extend(input.env_vars);
-        if env.iter().any(|(k, v)| {
-            !VAR.is_match(k) || v.contains('\0') || (!local && v.contains(['\n', '\r']))
-        }) {
+        if env.iter().any(|(k, v)| !valid_variable(k, v, local)) {
             return Err(err(400, "invalid_env", "Invalid environment"));
         }
         if serde_json::to_vec(&env)?.len() > 96 << 10 {
@@ -521,6 +543,7 @@ impl App {
             } else {
                 created + i64::from(input.ttl_seconds) * 1000
             },
+            env_keys: Some(env.keys().cloned().collect()),
             env: if local { env.clone() } else { BTreeMap::new() },
             metadata: input.metadata,
             mounts: mounts.mounts,
@@ -632,21 +655,26 @@ impl App {
                 _ => Err(unsupported()),
             };
         };
+        if matches!(rest.first(), Some(&"processes" | &"terminal")) {
+            return self.process_route(req, sid, rest).await;
+        }
         if matches!(rest.first(), Some(&"exec") | Some(&"files")) {
             let resume = rest == ["exec"] && query(&req).get("resume").is_some_and(|s| s == "true");
-            let op = guest::operation(req, &rest.join("/")).await?;
+            let mut op = guest::operation(req, &rest.join("/")).await?;
             let (cmd, token) = {
                 let (_lease, mut b) = self.checkout(sid).await?;
                 self.access(&mut b, resume).await?;
+                op.apply_env(&b.env_delta);
                 (b.command(c)?, b.token.clone())
             };
             return guest::run(cmd, token, op).await;
         }
         if let ["volumes", target] = rest
-            && c.backend == "docker"
+            && matches!(c.backend.as_str(), "docker" | "gvisor" | "podman")
         {
             return self.mount_route(req, sid, target).await;
         }
+        let params = query(&req);
         let body: Value =
             if method == "PATCH" || (method == "POST" && rest.first() == Some(&"expose")) {
                 read_json(req, false).await?
@@ -657,7 +685,7 @@ impl App {
         if matches!(b.state.as_str(), "deleting" | "provisioning") && method != "DELETE" {
             return Err(err(409, "sandbox_busy", "Sandbox is being reconciled"));
         }
-        if b.backend == "docker"
+        if b.backend != "local"
             && (method == "GET"
                 || matches!(
                     rest,
@@ -670,13 +698,58 @@ impl App {
                 self.publish(&b).await?;
             }
         }
-        let _admission = if method == "PATCH" {
+        let _admission = if method == "PATCH" && rest.is_empty() {
             Some(self.admission.lock().await)
         } else {
             None
         };
         let mut answer = None;
         match (method, rest) {
+            ("GET", ["metrics"]) => return Ok(Json(b.metrics().await?).into_response()),
+            ("GET", ["logs"]) if b.backend != "local" => {
+                return Ok(Json(b.logs(&params).await?).into_response());
+            }
+            ("PATCH", ["env"]) => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct EnvPatch {
+                    env: BTreeMap<String, Option<String>>,
+                }
+                let patch: EnvPatch = serde_json::from_value(body)?;
+                for (key, value) in patch.env {
+                    if !valid_variable(
+                        &key,
+                        value.as_deref().unwrap_or_default(),
+                        b.backend == "local",
+                    ) {
+                        return Err(err(400, "invalid_env", "Invalid environment"));
+                    }
+                    b.env_delta.insert(key, value);
+                }
+                if serde_json::to_vec(&b.env_delta)?.len() > 96 << 10 {
+                    return Err(err(413, "invalid_env", "Environment update too large"));
+                }
+                if b.env_keys.is_none() {
+                    // v0.6 Docker rows omitted the initial key names. Never retrieve values.
+                    b.env_keys = Some(if b.backend == "local" {
+                        b.env.keys().cloned().collect()
+                    } else {
+                        b.container_env_keys().await?
+                    });
+                }
+                let mut keys = b.env_keys.clone().unwrap_or_default();
+                for (key, value) in &b.env_delta {
+                    if value.is_some() {
+                        keys.insert(key.clone());
+                    } else {
+                        keys.remove(key);
+                    }
+                }
+                answer = Some(
+                    json!({"id":sid,"env_var_keys":keys,"applies":"new_commands",
+                    "detail":"Applies to new exec, process and terminal commands. The container entrypoint keeps its original environment."}),
+                );
+            }
             ("GET", [] | ["volumes"]) => {
                 return Ok(Json(if rest.is_empty() {
                     b.view(c)
@@ -733,14 +806,14 @@ impl App {
                 self.publish(&b).await?;
                 b.start().await?;
             }
-            ("POST", ["pause"]) if b.backend == "docker" => {
+            ("POST", ["pause"]) if b.backend != "local" => {
                 if !b.paused {
                     b.ready()?;
                     b.transition("pause").await?;
                     b.stopped(true);
                 }
             }
-            ("POST", ["expose"]) if b.backend == "docker" => {
+            ("POST", ["expose"]) if matches!(b.backend.as_str(), "docker" | "gvisor") => {
                 let p: Exposure = serde_json::from_value(body)?;
                 if !p.valid() {
                     return Err(unsupported());
@@ -767,4 +840,19 @@ impl App {
         self.publish(&b).await?;
         Ok(Json(answer.unwrap_or_else(|| b.view(c))).into_response())
     }
+}
+
+#[test]
+fn transient_inspection_failure_preserves_running_commands() {
+    let mut b = Sandbox::default();
+    b.running();
+    let active = b.token.clone();
+    b.state = "unavailable".into();
+    b.observed(true);
+    assert_eq!(b.state, "running");
+    assert!(!active.is_cancelled());
+    b.observed(false);
+    assert!(active.is_cancelled());
+    b.observed(true);
+    assert!(!b.token.is_cancelled());
 }

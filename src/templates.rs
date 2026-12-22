@@ -14,7 +14,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, Read, Seek},
     os::unix::{
@@ -28,7 +28,6 @@ use std::{
 };
 use tokio::{
     io::AsyncWriteExt,
-    process::Command,
     sync::{Mutex, Semaphore, watch},
     time::{sleep, timeout},
 };
@@ -37,6 +36,8 @@ const MAX_UPLOAD: u64 = 1 << 30;
 const MAX_EXPANDED: u64 = 4 << 30;
 const DEADLINE: Duration = Duration::from_secs(600);
 const MAX_AGE: Duration = Duration::from_secs(900);
+static NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new("^[a-z0-9][a-z0-9._-]{0,127}$").unwrap());
 
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Template {
@@ -54,6 +55,8 @@ pub struct Template {
     pub ram: u32,
     #[serde(default, rename = "default_disk_gb", skip_serializing_if = "is_zero")]
     pub disk: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    source_template_id: String,
     #[serde(skip)]
     pub image: String,
 }
@@ -84,12 +87,20 @@ struct Region {
 #[derive(Deserialize)]
 struct PatchFile {
     s3_key: String,
+    guest_path: String,
+    mode: Option<u16>,
 }
 
 #[derive(Deserialize)]
 struct Patch {
-    #[serde(default)]
+    name: String,
+    source_template_name: String,
     files: Vec<PatchFile>,
+}
+
+enum Context {
+    Full(File, String),
+    Layer(String, Vec<(PatchFile, File)>),
 }
 
 struct Upload {
@@ -128,7 +139,7 @@ impl Templates {
             .mode(0o700)
             .create(&dir)?;
         let mut rows = HashMap::new();
-        if c.backend == "docker" {
+        if c.backend != "local" {
             for entry in fs::read_dir(&dir)? {
                 let path = entry?.path();
                 let Some(file) = path
@@ -231,19 +242,13 @@ impl Templates {
                 let rows = self.rows.lock().await;
                 Ok(Json(rows.get(*key).ok_or_else(missing)?).into_response())
             }
-            _ if self.config.backend != "docker" => Err(unsupported()),
+            _ if self.config.backend == "local" => Err(unsupported()),
             (Method::PUT, ["", "upload", key]) => self.upload(req, key, param("signature")).await,
             (Method::POST, ["", "v1", "templates", "from-patch"]) => {
-                let body: Patch = read_json(req, true).await?;
-                let mut uploads = self.uploads.lock().await;
-                for f in body.files {
-                    uploads.remove(&f.s3_key);
+                if !self.config.builds {
+                    return Err(err(501, "builds_disabled", "Template builds are disabled"));
                 }
-                Err(err(
-                    501,
-                    "not_supported",
-                    "Template patching is unavailable. Use a full build.",
-                ))
+                self.start_patch(read_json(req, false).await?).await
             }
             (Method::POST, ["", "v1", "templates", "from-build", tail @ ..]) => {
                 if !self.config.builds {
@@ -286,6 +291,16 @@ impl Templates {
             (Method::DELETE, ["", "v1", "templates", key]) => {
                 let mut rows = self.rows.lock().await;
                 let row = rows.get(*key).ok_or_else(missing)?;
+                if rows
+                    .values()
+                    .any(|other| other.state == "building" && other.source_template_id == row.id)
+                {
+                    return Err(err(
+                        409,
+                        "template_in_use",
+                        "A patch is using this template",
+                    ));
+                }
                 if row.id == self.config.template {
                     return Err(err(
                         409,
@@ -400,8 +415,6 @@ impl Templates {
     }
 
     async fn start_build(&self, req: Request) -> Result<Response> {
-        static NAME: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new("^[a-z0-9][a-z0-9._-]{0,127}$").unwrap());
         static FILE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new("^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,254}$").unwrap());
         let mut body: Build = read_json(req, false).await?;
@@ -450,7 +463,7 @@ impl Templates {
             file
         };
         let id = format!("tpl_{}", id());
-        let mut row = Template {
+        let row = Template {
             image: image_name(&id),
             id,
             name: body.name,
@@ -461,18 +474,112 @@ impl Templates {
             cpu: body.default_cpu,
             ram: body.default_ram_mb,
             disk: body.default_disk_gb,
+            source_template_id: String::new(),
         };
+        self.enqueue(row, Context::Full(file, body.dockerfile), permit)
+            .await
+    }
+
+    async fn start_patch(&self, body: Patch) -> Result<Response> {
+        let bad = || {
+            err(
+                400,
+                "invalid_patch",
+                "Use a new name, unique uploaded files and clean absolute guest paths",
+            )
+        };
+        let mut paths = HashSet::new();
+        let mut keys = HashSet::new();
+        if !NAME.is_match(&body.name)
+            || body.name == self.config.template
+            || !(1..=4).contains(&body.files.len())
+            || body.files.iter().any(|f| {
+                !valid_patch_file(f) || !paths.insert(&f.guest_path) || !keys.insert(&f.s3_key)
+            })
+        {
+            return Err(bad());
+        }
+        let source = self
+            .resolve(&body.source_template_name)
+            .await
+            .filter(|t| t.id != self.config.template && t.image == image_name(&t.id))
+            .ok_or_else(|| {
+                err(
+                    404,
+                    "template_not_found",
+                    "Use a ready Sandport build as the patch source",
+                )
+            })?;
+        if !available(&source.image).await {
+            return Err(err(
+                409,
+                "template_not_ready",
+                "Source template image is unavailable on this host",
+            ));
+        }
+        let permit = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| err(429, "rate_limited", "Too many concurrent builds"))?;
+        let files = {
+            let mut uploads = self.uploads.lock().await;
+            if body
+                .files
+                .iter()
+                .any(|f| uploads.get(&f.s3_key).is_none_or(|u| u.data.is_none()))
+            {
+                return Err(bad());
+            }
+            body.files
+                .into_iter()
+                .map(|f| {
+                    let file = uploads
+                        .remove(&f.s3_key)
+                        .and_then(|u| u.data)
+                        .ok_or_else(bad)?;
+                    Ok((f, file))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        let id = format!("tpl_{}", id());
+        let row = Template {
+            image: image_name(&id),
+            id,
+            name: body.name,
+            source_template_id: source.id,
+            cpu: source.cpu,
+            ram: source.ram,
+            disk: source.disk,
+            entrypoint: source.entrypoint,
+            state: "building".into(),
+            created_at: Utc::now(),
+            ..Template::default()
+        };
+        self.enqueue(row, Context::Layer(source.image, files), permit)
+            .await
+    }
+
+    async fn enqueue(
+        &self,
+        mut row: Template,
+        context: Context,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<Response> {
         let path = self.dir.join(format!("{}.json", row.id));
         let rows = self.rows.clone();
         let dir = self.dir.clone();
         let mut records = rows.lock().await;
+        if !row.source_template_id.is_empty() && !records.contains_key(&row.source_template_id) {
+            return Err(err(409, "template_not_found", "Source template removed"));
+        }
         save_json(&path, &row)?;
         records.insert(row.id.clone(), row.clone());
         drop(records);
         let response = Json(&row).into_response();
         tokio::spawn(async move {
             let _slot = permit;
-            let result = timeout(DEADLINE, build(&dir, &row, file, body.dockerfile)).await;
+            let result = timeout(DEADLINE, build(&dir, &row, context)).await;
             match result.unwrap_or(Err("Docker build deadline exceeded")) {
                 Ok(()) => row.state = "ready".into(),
                 Err(reason) => {
@@ -518,25 +625,82 @@ async fn receive(req: Request, dir: &Path) -> Result<File> {
     Ok(file)
 }
 
+fn valid_patch_file(file: &PatchFile) -> bool {
+    let path = &file.guest_path;
+    let mode = file.mode.unwrap_or(0o644);
+    path.len() <= 4096
+        && path.starts_with('/')
+        && !path.starts_with("/.sandport")
+        && path[1..].split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part.len() <= 255
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
+        })
+        && matches!(mode & !0o777, 0 | 0o100000)
+}
+
+fn layer(dir: &Path, image: String, files: Vec<(PatchFile, File)>) -> io::Result<(File, String)> {
+    let mut archive = tar::Builder::new(tempfile::tempfile_in(dir)?);
+    let mut instructions = format!("FROM {image}\n");
+    let mut remaining = MAX_EXPANDED;
+    for (i, (f, mut data)) in files.into_iter().enumerate() {
+        data.rewind()?;
+        let mut file = tempfile::tempfile_in(dir)?;
+        let size = io::copy(
+            &mut MultiGzDecoder::new(data).take(remaining + 1),
+            &mut file,
+        )?;
+        remaining = remaining
+            .checked_sub(size)
+            .ok_or_else(|| io::Error::other("Patch too large"))?;
+        file.rewind()?;
+        let name = format!("file-{i}");
+        let mut header = tar::Header::new_ustar();
+        header.set_size(size);
+        header.set_mode(0o600);
+        archive.append_data(&mut header, &name, file)?;
+        let mode = f.mode.unwrap_or(0o644) & 0o777;
+        instructions.push_str(&format!(
+            "COPY --chmod={mode:04o} {name} {}\n",
+            f.guest_path
+        ));
+    }
+    let mut header = tar::Header::new_ustar();
+    header.set_mode(0o644);
+    header.set_size(instructions.len() as u64);
+    archive.append_data(&mut header, "Dockerfile", instructions.as_bytes())?;
+    let mut tar = archive.into_inner()?;
+    tar.rewind()?;
+    Ok((tar, "Dockerfile".into()))
+}
+
 async fn build(
     dir: &Path,
     row: &Template,
-    file: File,
-    dockerfile: String,
+    input: Context,
 ) -> std::result::Result<(), &'static str> {
-    let (context, name) = tokio::task::spawn_blocking(move || {
-        validate(file, &dockerfile, MAX_EXPANDED).map(|file| (file, dockerfile))
+    let temp = dir.to_owned();
+    let (context, name) = tokio::task::spawn_blocking(move || match input {
+        Context::Full(file, dockerfile) => {
+            validate(file, &dockerfile, MAX_EXPANDED).map(|file| (file, dockerfile))
+        }
+        Context::Layer(image, files) => layer(&temp, image, files),
     })
     .await
     .ok()
     .and_then(|f| f.ok())
-    .ok_or("invalid or oversized tar.gz context, or missing Dockerfile")?;
+    .ok_or("invalid or oversized gzip input, or missing Dockerfile")?;
     let cwd = tempfile::tempdir_in(dir).map_err(|_| "Cannot create isolated directory")?;
     // Keep Docker's relative file lookups isolated and avoid logging credentials from RUN.
-    let status = Command::new("docker")
+    let mut engine = crate::backend::engine_command();
+    engine.arg("build");
+    if crate::backend::engine() == "docker" {
+        engine.arg("--load");
+    }
+    let status = engine
         .args([
-            "build",
-            "--load",
             "--tag",
             &row.image,
             "--label",
@@ -651,7 +815,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signed_upload_is_single_use_and_patch_discards_it() {
+    async fn signed_upload_is_single_use_and_bad_patch_does_not_consume_it() {
         let root = tempfile::tempdir().unwrap();
         let config = Config::test(root.path().to_owned());
         let store = Templates::new(&config).await.unwrap();
@@ -682,6 +846,6 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(store.uploads.lock().await.is_empty());
+        assert_eq!(store.uploads.lock().await.len(), 1);
     }
 }

@@ -1,0 +1,14 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "dependencies": {
+        "@platinum-dev/sdk": "0.13.7",
+      },
+    },
+  },
+  "packages": {
+    "@platinum-dev/sdk": ["@platinum-dev/sdk@0.13.7", "", {}, "sha512-Uw3ywZqsS28p2PaHuOn+dMTETRA8u5rhXHsAfkiFfCepBqCA+CViukgoWDh01iLrnhn7tUkqRmGDbyUBjZa1pw=="],
+  }
+}

@@ -31,10 +31,10 @@ pub struct Limits {
     /// Maximum number of sandboxes including stopped and archived ones.
     #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=4096))]
     pub max_sandboxes: u32,
-    /// Total reserved Docker CPUs, including stopped sandboxes (0 disables).
+    /// Total reserved container CPUs, including stopped sandboxes (0 disables).
     #[arg(long, default_value_t = 0)]
     pub max_cpu: u32,
-    /// Total reserved Docker memory in MiB (0 disables).
+    /// Total reserved container memory in MiB (0 disables).
     #[arg(long, default_value_t = 0)]
     pub max_memory_mb: u32,
     /// Limit new Docker writable layers in GiB. Requires overlay2 with XFS project quotas.
@@ -45,10 +45,13 @@ pub struct Limits {
 #[derive(Parser)]
 #[command(
     version,
+    args_conflicts_with_subcommands = true,
     about = "Sandport Linux sandbox API. Set SANDPORT_KEY to a fresh service secret.",
-    after_help = "Sandbox metadata uses embedded SQLite by default. Set SANDPORT_DATABASE_URL to a dedicated PostgreSQL connection URL to use PostgreSQL. Both modes also require a persistent --data directory."
+    after_help = "Start the API with sandport serve [OPTIONS] or sandport [OPTIONS].\nPodman requires delegated cgroup v2 controllers and supports whole-volume mounts.\nPodman and remote Docker lack previews. Remote Docker also lacks builds and volumes.\nSandbox metadata uses embedded SQLite by default. Set SANDPORT_DATABASE_URL to a dedicated PostgreSQL connection URL to use PostgreSQL. Both modes also require a persistent --data directory."
 )]
 pub struct Args {
+    #[command(subcommand)]
+    pub action: Option<crate::admin::Action>,
     /// Bind address for the management API and previews.
     #[arg(long, default_value = "127.0.0.1:8787")]
     pub listen: SocketAddr,
@@ -58,19 +61,22 @@ pub struct Args {
     /// Private directory for persistent state and workspaces.
     #[arg(long, default_value = "./sandport-data")]
     pub data: PathBuf,
-    /// Run containers with Docker or offline commands in local namespaces.
-    #[arg(long, default_value="docker",value_parser=["local","docker"])]
+    /// Select Docker, Docker with runsc, rootless Podman, remote Docker over SSH, or local namespaces.
+    #[arg(long, default_value="docker",value_parser=["docker","gvisor","podman","docker-remote","local"])]
     backend: String,
-    /// Preloaded Docker image for the configured template.
+    /// Trusted SSH context for docker-remote. Start with empty data and the same executable at the identical remote path.
+    #[arg(long)]
+    docker_context: Option<String>,
+    /// Preloaded container image for the configured template.
     #[arg(long, default_value = "alpine:3.22")]
     image: String,
     /// Name of the preloaded template. The default runs an idle container.
     #[arg(long, default_value = "default")]
     template: String,
-    /// Allow trusted clients to submit Docker build contexts.
+    /// Allow trusted clients to submit image build contexts to the local engine.
     #[arg(long)]
     builds: bool,
-    /// Enable outbound networking for Docker sandboxes.
+    /// Enable outbound networking for containers. Rootless Podman requires pasta.
     #[arg(long)]
     internet: bool,
     #[command(flatten)]
@@ -115,11 +121,27 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
             || args.volume_quota != 0)
     {
         return Err(invalid(
-            "Docker is required for builds, networking, mounts and resource quotas",
+            "Local mode does not support builds, networking, mounts or resource quotas",
         ));
     }
     if args.backend == "local" && rustix::process::geteuid().is_root() {
         return Err(invalid("Local mode requires an unprivileged user"));
+    }
+    if args.backend != "docker" && args.live_mounts {
+        return Err(invalid("Live mounts require --backend docker"));
+    }
+    if args.backend == "podman" && args.limits.disk_quota_gb != 0 {
+        return Err(invalid("Rootless Podman does not support --disk-quota-gb"));
+    }
+    if args.backend == "docker-remote" {
+        if args.docker_context.is_none() {
+            return Err(invalid("docker-remote requires --docker-context"));
+        }
+        if args.builds || args.volume_quota != 0 {
+            return Err(invalid("docker-remote does not support builds or volumes"));
+        }
+    } else if args.docker_context.is_some() {
+        return Err(invalid("--docker-context requires --backend docker-remote"));
     }
     if args.image.is_empty() || args.image.starts_with('-') || args.template.is_empty() {
         return Err(invalid("Invalid image or template"));
@@ -148,14 +170,15 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
     }
     let (dir, lock) = lock_directory(args)?;
     let executable = std::env::current_exe()?;
-    if args.backend == "docker"
+    if args.backend != "local"
         && [&dir, &executable].iter().any(|path| {
             path.to_str()
                 .is_none_or(|s| s.contains([',', '"', '\r', '\n']) || s.trim() != s)
         })
     {
-        return Err(invalid("Unsafe Docker mount path"));
+        return Err(invalid("Unsafe container mount path"));
     }
+    crate::backend::configure(&args.backend, args.docker_context.as_deref(), &dir).await?;
     let store = Arc::new(Store::connect(&dir, &args.backend, database).await?);
     Ok((
         Config {

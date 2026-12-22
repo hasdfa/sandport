@@ -110,6 +110,15 @@ fn setup_root() -> io::Result<()> {
     for dir in ["dev", "proc", "tmp", "workspace"] {
         fs::create_dir(format!("/tmp/{dir}"))?;
     }
+    fs::create_dir("/tmp/dev/pts")?;
+    mount(
+        "devpts",
+        "/tmp/dev/pts",
+        "devpts",
+        Mount::NOSUID | Mount::NOEXEC,
+        c"newinstance,ptmxmode=0666,mode=0620",
+    )?;
+    symlink("pts/ptmx", "/tmp/dev/ptmx")?;
     for dir in ["/usr/bin", "/usr/lib", "/usr/lib64", "/etc/alternatives"] {
         if matches!(dir, "/usr/lib64" | "/etc/alternatives") && !Path::new(dir).try_exists()? {
             continue;

@@ -1,3 +1,4 @@
+mod admin;
 mod api;
 mod backend;
 mod backup;
@@ -6,6 +7,7 @@ mod guest;
 mod local;
 mod mounts;
 mod preview;
+mod processes;
 mod sandbox;
 mod store;
 mod templates;
@@ -158,7 +160,11 @@ fn main() -> io::Result<()> {
         }
     }
 
-    let args = Args::parse_from(std::env::args().map(|s| {
+    let mut argv = std::env::args().collect::<Vec<_>>();
+    if argv.get(1).is_some_and(|s| s == "serve") {
+        argv.remove(1);
+    }
+    let mut args = Args::parse_from(argv.into_iter().map(|s| {
         if s.starts_with('-') && !s.starts_with("--") && s.len() > 2 {
             format!("-{s}")
         } else {
@@ -175,6 +181,20 @@ fn main() -> io::Result<()> {
     unsafe {
         std::env::remove_var("SANDPORT_KEY");
         std::env::remove_var("SANDPORT_DATABASE_URL");
+    }
+    if let Some(action) = args.action.take() {
+        match action {
+            admin::Action::Backup { archive, data } => {
+                args.data = data;
+                args.backup = Some(archive);
+            }
+            admin::Action::Restore { archive, data } => {
+                args.data = data;
+                args.restore = Some(archive);
+            }
+            admin::Action::VerifyBackup { archive } => args.verify_backup = Some(archive),
+            action => return admin::run(action, key),
+        }
     }
     if let Some(archive) = &args.verify_backup {
         return backup::verify(archive);
@@ -231,6 +251,7 @@ async fn serve(args: Args, key: String, database: String) -> io::Result<()> {
     tokio::spawn(async move {
         tokio::select! { _ = term.recv() => (), _ = interrupt.recv() => () }
         eprintln!("{}", json!({"event":"shutdown_requested"}));
+        processes::shutdown();
         drain.graceful_shutdown(Some(Duration::from_secs(30)));
     });
     eprintln!(

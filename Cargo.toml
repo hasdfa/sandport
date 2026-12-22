@@ -1,6 +1,6 @@
 [package]
 name = "sandport"
-version = "0.6.0"
+version = "1.0.0"
 description = "Single-executable Linux sandbox service for self-hosted Kortix"
 repository = "https://github.com/hasdfa/sandport"
 documentation = "https://hasdfa.github.io/sandport/"
@@ -12,7 +12,7 @@ publish = false
 strip = true
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
@@ -22,6 +22,7 @@ futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
 hyper = { version = "1", features = ["http1", "client", "server"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12", "webpki-roots"] }
 hyper-util = { version = "0.1", features = ["tokio", "client", "client-legacy", "http1"] }
 libc = "0.2"
 percent-encoding = "2"
@@ -41,3 +42,6 @@ tokio-postgres-rustls = { version = "0.14", features = ["ring", "webpki-roots"] 
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"

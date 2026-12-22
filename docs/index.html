@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Sandport docs · Linux sandboxes for self-hosted Kortix</title>
-  <meta name="description" content="Download Sandport v0.6.0 for Linux x86-64 or ARM64, create a sandbox, choose SQLite or PostgreSQL and connect a private Kortix instance.">
+  <meta name="description" content="Download Sandport v1.0.0 for Linux x86-64 or ARM64, create a sandbox, choose SQLite or PostgreSQL and connect a private Kortix instance.">
   <script>
     let theme;
     try { theme = localStorage.getItem("sandport-theme"); } catch {}
@@ -73,6 +73,7 @@
       <a href="#quick-start"><svg class="icon" aria-hidden="true"><use href="#terminal"/></svg>Quick start</a>
       <a href="#examples"><svg class="icon" aria-hidden="true"><use href="#code"/></svg>Examples</a>
       <h2>Reference</h2>
+      <a href="#tools"><svg class="icon" aria-hidden="true"><use href="#terminal"/></svg>Developer tools</a>
       <a href="#backends"><svg class="icon" aria-hidden="true"><use href="#layers"/></svg>Backends</a>
       <a href="#architecture"><svg class="icon" aria-hidden="true"><use href="#diagram"/></svg>Architecture</a>
       <a href="#api"><svg class="icon" aria-hidden="true"><use href="#braces"/></svg>HTTP API</a>
@@ -90,7 +91,7 @@
           <p>Run Linux sandboxes for self-hosted Kortix. One static Rust executable serves a subset of the Platinum API on Docker or local Linux namespaces.</p>
           <div class="actions">
             <a class="primary" href="#quick-start">Quick start<svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
-            <a href="https://github.com/hasdfa/sandport/releases/tag/v0.6.0"><svg class="icon" aria-hidden="true"><use href="#download"/></svg>Get v0.6.0</a>
+            <a href="https://github.com/hasdfa/sandport/releases/tag/v1.0.0"><svg class="icon" aria-hidden="true"><use href="#download"/></svg>Get v1.0.0</a>
           </div>
         </div>
         <svg class="machine" viewBox="0 0 400 280" aria-hidden="true">
@@ -151,20 +152,20 @@
         <ol class="steps">
           <li>
             <h3>Download and verify Sandport</h3>
-            <p>Start in a writable location. These commands create a fresh directory, select the <a href="https://github.com/hasdfa/sandport/releases/download/v0.6.0/sandport-v0.6.0-x86_64-unknown-linux-musl.tar.gz">x86-64</a> or <a href="https://github.com/hasdfa/sandport/releases/download/v0.6.0/sandport-v0.6.0-aarch64-unknown-linux-musl.tar.gz">ARM64</a> archive for your host and verify its <a href="https://github.com/hasdfa/sandport/releases/download/v0.6.0/SHA256SUMS">SHA-256 checksum</a> before extraction.</p>
+            <p>Start in a writable location. These commands create a fresh directory, select the <a href="https://github.com/hasdfa/sandport/releases/download/v1.0.0/sandport-v1.0.0-x86_64-unknown-linux-musl.tar.gz">x86-64</a> or <a href="https://github.com/hasdfa/sandport/releases/download/v1.0.0/sandport-v1.0.0-aarch64-unknown-linux-musl.tar.gz">ARM64</a> archive for your host and verify its <a href="https://github.com/hasdfa/sandport/releases/download/v1.0.0/SHA256SUMS">SHA-256 checksum</a> before extraction.</p>
             <figure>
               <figcaption><svg class="icon" aria-hidden="true"><use href="#terminal"/></svg>Bash</figcaption>
-              <pre><code><span class="var">release</span>=https://github.com/hasdfa/sandport/releases/download/v0.6.0
-<span class="var">archive</span>=<span class="str">"sandport-v0.6.0-$(uname -m)-unknown-linux-musl.tar.gz"</span>
-<span class="cmd">mkdir</span> <span class="flag">-m 700</span> sandport-v0.6.0 &amp;&amp;
-<span class="cmd">cd</span> sandport-v0.6.0 &amp;&amp;
+              <pre><code><span class="var">release</span>=https://github.com/hasdfa/sandport/releases/download/v1.0.0
+<span class="var">archive</span>=<span class="str">"sandport-v1.0.0-$(uname -m)-unknown-linux-musl.tar.gz"</span>
+<span class="cmd">mkdir</span> <span class="flag">-m 700</span> sandport-v1.0.0 &amp;&amp;
+<span class="cmd">cd</span> sandport-v1.0.0 &amp;&amp;
 <span class="cmd">curl</span> <span class="flag">-fLO</span> <span class="str">"$release/$archive"</span> &amp;&amp;
 <span class="cmd">curl</span> <span class="flag">-fLO</span> <span class="str">"$release/SHA256SUMS"</span> &amp;&amp;
 <span class="cmd">sha256sum</span> <span class="flag">--check --ignore-missing</span> SHA256SUMS &amp;&amp;
 <span class="cmd">tar</span> <span class="flag">-xzf</span> <span class="str">"$archive"</span> &amp;&amp;
 <span class="cmd">./sandport</span> <span class="flag">--version</span></code></pre>
             </figure>
-            <p class="aside">Continue when you see <code>OK</code> and <code>sandport 0.6.0</code>. You can also <a href="#build">build the executable from source</a>.</p>
+            <p class="aside">Continue when you see <code>OK</code> and <code>sandport 1.0.0</code>. You can also <a href="#build">build the executable from source</a>.</p>
           </li>
           <li>
             <h3 id="start">Start Sandport</h3>
@@ -173,7 +174,7 @@
               <figcaption><svg class="icon" aria-hidden="true"><use href="#terminal"/></svg>Bash</figcaption>
               <pre><code><span class="cmd">docker</span> pull alpine:3.22
 <span class="cmd">export</span> <span class="var">SANDPORT_KEY</span>=<span class="str">"$(openssl rand -hex 32)"</span>
-<span class="cmd">./sandport</span> <span class="flag">--backend</span> docker <span class="flag">--data</span> ./sandport-data-docker &amp;
+<span class="cmd">./sandport</span> serve <span class="flag">--backend</span> docker <span class="flag">--data</span> ./sandport-data-docker &amp;
 <span class="var">server_pid</span>=$!</code></pre>
             </figure>
             <p class="aside">For a persistent installation, generate the key once, store it privately and reuse it on restart. The key must be at least 24 characters and grants full control of all sandboxes.</p>
@@ -235,6 +236,36 @@
         <p>Expect <code>10</code> bytes written, then <code>stopped</code>, <code>running</code> and <code>still here</code>. The exit trap requests deletion even if a later step fails.</p>
       </section>
 
+      <section id="tools">
+        <h2>Developer tools</h2>
+        <p>Use the same executable to manage the server. These read-only commands use the <code>SANDPORT_KEY</code> and <code>SANDPORT_URL</code> from the quick start. Remote connections require trusted HTTPS.</p>
+        <figure>
+          <figcaption><svg class="icon" aria-hidden="true"><use href="#terminal"/></svg>Bash · Admin CLI</figcaption>
+          <pre><code><span class="cmd">./sandport</span> doctor
+<span class="cmd">./sandport</span> list <span class="flag">--limit</span> 20 <span class="flag">--offset</span> 0</code></pre>
+        </figure>
+        <p>Copy an ID from <code>rows</code> into <code>SID</code>. Use <code>./sandport inspect "$SID"</code> for state, <code>./sandport metrics "$SID"</code> for usage and <code>./sandport logs "$SID" --tail 50</code> for container output. Use <code>stop</code> and <code>start</code> with the same ID. An empty list is normal after the quick start cleans up.</p>
+        <h3 id="background">Stream a background command</h3>
+        <p>This example creates a disposable sandbox, starts a command in its workspace and follows the output until it exits. Look for <code>hello</code> and an <code>exit</code> event with code zero.</p>
+        <figure>
+          <figcaption><svg class="icon" aria-hidden="true"><use href="#terminal"/></svg>Bash · Event stream</figcaption>
+          <pre><code>(
+  <span class="cmd">set</span> <span class="flag">-euo pipefail</span>
+  <span class="cmd">sandport_request</span>() {
+    <span class="cmd">curl</span> <span class="flag">-q -fsS --header</span> @- <span class="str">"$@"</span> &lt;&lt;&lt; <span class="str">"Authorization: Bearer $SANDPORT_KEY"</span>
+  }
+  <span class="var">base</span>=<span class="str">"$SANDPORT_URL/v1/sandboxes"</span>
+  <span class="var">id</span>=$(sandport_request <span class="flag">--json</span> <span class="str">'{"ttl_seconds":300}'</span> <span class="str">"$base"</span> | jq <span class="flag">-er</span> .id)
+  <span class="var">box</span>=<span class="str">"$base/$id"</span>
+  <span class="cmd">trap</span> <span class="str">'sandport_request -X DELETE "$box" &gt;/dev/null'</span> EXIT
+  <span class="var">job</span>=$(sandport_request <span class="flag">--json</span> <span class="str">'{"cmd":"echo hello","cwd":"/workspace"}'</span> \
+    <span class="str">"$box/processes"</span> | jq <span class="flag">-er</span> .handle)
+  <span class="cmd">sandport_request</span> <span class="flag">-N</span> <span class="str">"$box/processes/$job/stream?max_seconds=5"</span>
+)</code></pre>
+        </figure>
+        <p>Each sandbox keeps 16 process records in memory and 256 KiB per output stream. Process handles expire on restart. Use the <a href="https://github.com/hasdfa/sandport/blob/v1.0.0/docs/developer-tools.md">developer API examples</a> to send stdin, resize a terminal, watch a directory, edit multiple files or build an incremental template.</p>
+      </section>
+
       <section id="backends">
         <h2>Backends</h2>
         <p><strong>Choose Docker for Kortix.</strong> Use local mode for trusted, offline development. The <code>--backend</code> flag selects one backend for the whole process. Requests cannot switch it or mount arbitrary host paths.</p>
@@ -245,10 +276,11 @@
             <tr><th scope="row">Isolation</th><td>One container and bridge per sandbox</td><td>New Linux namespaces for each command</td></tr>
             <tr><th scope="row">Files</th><td>Container filesystem and optional named volumes</td><td>Only <code>/workspace</code> persists</td></tr>
             <tr><th scope="row">Network</th><td>Internal bridge by default. Opt into egress with <code>--internet</code>.</td><td>Offline</td></tr>
-            <tr><th scope="row">Services</th><td>Image entrypoint, template builds, private previews and drives</td><td>Commands and files only</td></tr>
+            <tr><th scope="row">Services</th><td>Image entrypoint, template builds, private previews and drives</td><td>Terminal, processes and file tools</td></tr>
             <tr><th scope="row">Limits</th><td>Defaults to 2 CPUs, 4 GiB RAM and 512 processes. Up to 8 CPUs and 16 GiB RAM.</td><td>No cgroup resource limits</td></tr>
           </tbody>
         </table>
+        <p>Experimental backends include rootless <code>podman</code>, Docker with <code>gvisor</code> and <code>docker-remote</code> over SSH. Podman and remote Docker have no private previews. Remote Docker also excludes volumes and builds. Check the <a href="https://github.com/hasdfa/sandport/blob/v1.0.0/docs/operations.md">requirements and operating guide</a> before selecting one.</p>
         <h3 id="local">Run without Docker</h3>
         <p>After downloading the release, use these commands in place of quick start step 2. Stop any previous server on the same port first. If namespace creation fails, Sandport refuses to run the command.</p>
         <figure>
@@ -291,7 +323,13 @@
           <dt><span>POST</span> <code>/v1/sandboxes/{id}/exec</code></dt>
           <dd>Pass <code>cmd</code> as a shell string or argument array. Set <code>timeout_ms</code> between 100 and 300,000. The default is 30 seconds. Each output stream is limited to 1 MiB. A timed-out command can return HTTP 200 with <code>result.timed_out</code> and exit code 124.</dd>
           <dt><span>GET</span> <span>PUT</span> <span>DELETE</span> <code>/v1/sandboxes/{id}/files</code></dt>
-          <dd>Specify a guest path with <code>?path=/workspace/note.txt</code>. Read or write up to 16 MiB per request. Use <code>offset</code> and <code>limit</code> for ranges. Append <code>/atomic</code> for atomic writes, <code>/mkdir</code> for POST, or <code>/list</code> and <code>/stat</code> for GET.</dd>
+          <dd>Specify a guest path with <code>?path=/workspace/note.txt</code>. Read or write up to 16 MiB per request. Use <code>offset</code> and <code>limit</code> for ranges. Append <code>/atomic</code> for atomic writes, <code>/mkdir</code> for POST, or <code>/list</code> and <code>/stat</code> for GET. Search with <code>GET …/files/find</code> or <code>…/grep</code>, edit text with <code>POST …/files/replace</code> and receive polled changes with <code>GET …/files/watch</code> over SSE.</dd>
+          <dt><span>PATCH</span> <code>/v1/sandboxes/{id}/env</code></dt>
+          <dd>Send <code>{"env":{"COLOR":"blue","OLD":null}}</code> to update future commands, processes and terminals. Existing processes and image entrypoints keep their original values. Treat the database and backups as sensitive.</dd>
+          <dt><span>GET</span> <span>POST</span> <code>/v1/sandboxes/{id}/processes</code></dt>
+          <dd>List processes or launch a command. Use the returned handle for logs, stdin, streaming, signals and resizing. For an <a href="https://github.com/hasdfa/sandport/blob/v1.0.0/docs/developer-tools.md#open-an-interactive-terminal">interactive terminal</a>, open an authenticated WebSocket at <code>/v1/sandboxes/{id}/terminal</code>.</dd>
+          <dt><span>GET</span> <code>/v1/sandboxes/{id}/metrics</code></dt>
+          <dd>Read capacity, timestamps and available runtime counters. Local live counters are null. On containers, <code>GET …/logs?tail=50</code> returns recent app output.</dd>
           <dt><span>GET</span> <code>/v1/templates</code></dt>
           <dd>List templates. The default Docker template runs an idle process in the preloaded <code>--image</code>. Set <code>--template</code> to a different name to use the image’s entrypoint.</dd>
           <dt><span>POST</span> <code>/v1/sandboxes/{id}/expose</code></dt>
@@ -299,7 +337,8 @@
           <dt><span>PUT</span> <span>GET</span> <span>DELETE</span> <code>/v1/volumes/{name}</code></dt>
           <dd>Open, inspect or delete a named Docker volume. Attach it at sandbox creation. A private mount allows one sandbox. Shared read-only mounts and subfolders are supported. Upload up to 64 MiB directly or 1 GiB in a block batch. Use conditional writes and <a href="#drives">revision history</a> to protect shared files.</dd>
         </dl>
-        <p>The <a href="compatibility.csv" download>compatibility checklist</a> covers 154 operations from the sandbox, template, volume, region and runtime groups of the <a href="https://api.platinum.dev/openapi.json">Platinum API</a>. Sandport v0.6.0 partially supports 58 on Docker and 23 on local Linux. One more Docker operation returns 501 to trigger a full template build. VM snapshots, forks, SSH, PTYs, background process APIs and multiple regions are unavailable.</p>
+        <p>The <a href="compatibility.csv" download>compatibility checklist</a> covers 154 operations from the sandbox, template, volume, region and runtime groups of the <a href="https://api.platinum.dev/openapi.json">Platinum API</a>. Sandport v1.0.0 supports a subset of 76 operations on Docker and 39 on local Linux. VM snapshots, forks, guest SSH, Firecracker and multiple regions remain outside this release.</p>
+        <p>During v1.x, clients can rely on <a href="https://github.com/hasdfa/sandport/blob/v1.0.0/README.md#compatibility-and-limits">documented Docker and local fields and flags</a>. Accept new JSON fields and match failures by status and <code>code</code>. We test the published Platinum SDK 0.13.7 against both backends.</p>
       </section>
 
       <section id="lifecycle">
@@ -319,6 +358,7 @@
 
       <section id="storage">
         <h2>Data and recovery</h2>
+        <p><strong>Upgrading from v0.6.0?</strong> Stop running and paused containers through the API before replacing the binary. A running container can retain the old helper. Stop the service and verify an offline backup with the old executable. Keep it for rollback. Follow the <a href="https://github.com/hasdfa/sandport/blob/v1.0.0/docs/operations.md#upgrade-v060-to-v100">upgrade and rollback procedure</a>.</p>
         <p><strong>Upgrading from Rust v0.3.0?</strong> Stop all writers and back up your data before the first start. Keep the same backend and absolute paths for the data directory and executable so existing Docker bindings still work. Sandport imports valid JSON sandbox records once. Check the startup log for skipped records. Run one server per private data directory.</p>
         <h3 id="database">Choose SQLite or PostgreSQL</h3>
         <p>Leave <code>SANDPORT_DATABASE_URL</code> unset or set it to <code>sqlite</code> to use embedded SQLite. To switch, stop Sandport, create an empty dedicated PostgreSQL database and supply its URL in the service environment. A direct session is required for the exclusive database lock.</p>
@@ -331,7 +371,7 @@
         <h3 id="drives">Keep a workspace across replacements</h3>
         <p>Open a private workspace with <code>PUT /v1/volumes/session-a</code> and <code>{"type":"block"}</code>. Include <code>{"volumes":{"/workspace":{"volume":"session-a"}}}</code> when creating each replacement. A block workspace is a single-writer directory on the Docker host. Delete the old sandbox first to release its claim.</p>
         <p>Use <code>{"type":"sharedfs"}</code> and <code>share: node</code> for shared drives. Add <code>subdir</code> to expose a single folder. The optional <code>--live-mounts</code> mode requires host mount privileges, Docker mount propagation and direct children of a read-only <code>/drives</code>. Use fixed mounts elsewhere.</p>
-        <p>Sandport keeps 32 local revisions. Guest writes enter history on the next API commit. Use the <a href="https://github.com/hasdfa/sandport/blob/v0.6.0/docs/volumes.md">volume walkthrough</a> to test conditional writes, block uploads, usage, mounts and revision restore.</p>
+        <p>Sandport keeps 32 local revisions. Guest writes enter history on the next API commit. Use the <a href="https://github.com/hasdfa/sandport/blob/v1.0.0/docs/volumes.md">volume walkthrough</a> to test conditional writes, block uploads, usage, mounts and revision restore.</p>
         <h3 id="capacity">Set limits and check capacity</h3>
         <p>Use <code>--max-sandboxes</code>, <code>--max-cpu</code> and <code>--max-memory-mb</code> for reservations. The authenticated <code>GET /v1/diagnostics</code> shows limits, reservations and state counts. Sandport checks Docker state at startup and every ten seconds. Lifecycle operations on different sandboxes can run concurrently.</p>
         <p><code>--disk-quota-gb</code> requires Docker overlay2 with XFS project quotas. Unsupported drivers return 503. With this flag unset, disk sizes are metadata only. <code>--volume-quota</code> limits live bytes per volume for API writes. Direct guest writes and revision storage require separate filesystem quotas.</p>
@@ -339,9 +379,9 @@
         <p>Stop all writers, including the Docker sandboxes, then stop Sandport. Stop and start actions preserve the writable layer, but a backup excludes Docker images and writable layers. Keep the database URL available during a PostgreSQL backup.</p>
         <figure>
           <figcaption><svg class="icon" aria-hidden="true"><use href="#terminal"/></svg>Bash · Offline</figcaption>
-          <pre><code><span class="cmd">./sandport</span> <span class="flag">--data</span> ./sandport-data-docker <span class="flag">--backup</span> ./snapshot.tar &amp;&amp;
-<span class="cmd">./sandport</span> <span class="flag">--verify-backup</span> ./snapshot.tar &amp;&amp;
-<span class="cmd">./sandport</span> <span class="flag">--data</span> ./restored <span class="flag">--restore</span> ./snapshot.tar</code></pre>
+          <pre><code><span class="cmd">./sandport</span> backup ./snapshot.tar <span class="flag">--data</span> ./sandport-data-docker &amp;&amp;
+<span class="cmd">./sandport</span> verify-backup ./snapshot.tar &amp;&amp;
+<span class="cmd">./sandport</span> restore ./snapshot.tar <span class="flag">--data</span> ./restored</code></pre>
         </figure>
         <p>The verified tar contains portable SQLite metadata, local workspaces, volumes, history and template records. It accepts regular files and directories only. Protect the unencrypted archive and restore only trusted copies. A restore requires an empty destination with a writable parent. Keep the original absolute paths for existing Docker bindings. Avoid running two copies against the same containers.</p>
       </section>
@@ -374,15 +414,15 @@
         </figure>
         <p><code>prod</code> selects the standard URL and key variables. <code>local</code> selects <code>PLATINUM_API_URL_LOCAL</code> and <code>PLATINUM_API_KEY_LOCAL</code>. The Sandport backend stays fixed. Leave region and residential proxy options disabled. Set <code>PLATINUM_TEMPLATE</code> only for a registered fallback image that runs the Kortix agent.</p>
         <h3 id="session">Verify a session</h3>
-        <p>Kortix uploads the compressed context, registers a build and polls for readiness. Builds allow 1 GiB compressed, 4 GiB expanded and 10 minutes. The default Alpine image alone cannot run a session.</p>
+        <p>Kortix uploads the compressed context, registers a build and polls for readiness. Builds allow 1 GiB compressed, 4 GiB expanded and 10 minutes. With a ready Sandport build, <code>POST /v1/templates/from-patch</code> layers up to four signed gzip file uploads on a new image. The default Alpine image alone cannot run a session.</p>
         <p>Proxy the agent’s private port 8000 through Kortix. Forward WebSocket upgrades and event streams. Keep signed URLs out of logs and privileged cookies off the shared preview origin.</p>
-        <p>The <a href="https://github.com/hasdfa/sandport/tree/v0.6.0/tests/kortix">isolated agent check</a> uses an operator-supplied Kortix agent and entrypoint. It checks a scripted tool call and can run a separate local model turn. It stores the test transcript on a workspace volume. The complete CompanyOS UI and desktop flow still require separate testing.</p>
+        <p>The <a href="https://github.com/hasdfa/sandport/tree/v1.0.0/tests/kortix">isolated agent check</a> uses an operator-supplied Kortix agent and entrypoint. The v1.0.0 check used the CompanyOS 1.4.4-slim agent revision <code>38afee6</code>, a scripted tool call and a separate local Qwen3 model turn. It stores the test transcript on a workspace volume. The complete CompanyOS UI and desktop flow still require separate testing.</p>
         <p>Confirm <code>runtimeReady</code> on the agent’s <code>/kortix/health</code> endpoint. The sandbox’s <code>agent_ready</code> field only means the sandbox is running. Run a real model turn, save a workspace file, stop and reopen the session. Verify both the file and conversation. To roll back, stop provisioning on the test instance, delete only its disposable sandboxes and restore the prior provider settings.</p>
       </section>
 
       <section id="build">
         <h2>Build from source</h2>
-        <p>On Linux x86-64, install rustup, Cargo and a C toolchain with musl. Debian and Ubuntu provide the compiler and headers in <code>build-essential</code> and <code>musl-tools</code>. We tested Rust 1.99.1. Start at the repository root. Check that the selected source prints <code>sandport 0.6.0</code> before using the data and recovery guide.</p>
+        <p>On Linux x86-64, install rustup, Cargo and a C toolchain with musl. Debian and Ubuntu provide the compiler and headers in <code>build-essential</code> and <code>musl-tools</code>. We tested Rust 1.99.1. Start at the repository root. Check that the selected source prints <code>sandport 1.0.0</code> before using the data and recovery guide.</p>
         <figure>
           <figcaption><svg class="icon" aria-hidden="true"><use href="#terminal"/></svg>Bash</figcaption>
           <pre><code><span class="cmd">rustup</span> target add x86_64-unknown-linux-musl &amp;&amp;
@@ -405,8 +445,8 @@
           <dd>Check that the client and server use the same service key. For a preview, request a fresh token for that sandbox and port. Forward the preview header through the proxy.</dd>
           <dt>409 when creating or running a command</dt>
           <dd>For <code>capacity</code>, delete unused sandboxes. For <code>idempotency_conflict</code>, check the original request body. For <code>sandbox_not_running</code>, start the sandbox before retrying.</dd>
-          <dt>501 on a template patch</dt>
-          <dd>Retry with a full build on Docker with <code>--builds</code>. Kortix uses this response to fall back to a full rebuild.</dd>
+          <dt>409 or 501 on a template patch</dt>
+          <dd>For 409, verify the ready source image still exists on the engine. Reload missing images after an offline restore. For 501, check that the backend supports builds and the operator enabled <code>--builds</code>.</dd>
           <dt>502 from the preview proxy</dt>
           <dd>Check that the guest process is listening on its container interface at the exposed port. Confirm the application has finished starting.</dd>
           <dt>503 during provisioning</dt>

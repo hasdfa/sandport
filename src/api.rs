@@ -34,8 +34,11 @@ impl App {
             return Ok(Json(json!({"status":"ok","backend":c.backend})).into_response());
         }
         let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
-        if c.backend == "docker" {
-            if let ["preview", sid, p, ..] = parts.as_slice() {
+        let volumes = matches!(c.backend.as_str(), "docker" | "gvisor" | "podman");
+        if volumes {
+            if let ["preview", sid, p, ..] = parts.as_slice()
+                && c.backend != "podman"
+            {
                 let denied = || err(403, "invalid_preview_token", "Preview access denied");
                 let port = p.parse::<u16>().map_err(|_| denied())?;
                 let q = query(&req);
@@ -94,21 +97,20 @@ impl App {
                 self.templates.handle(req).await
             }
             (_, ["v1", "templates", ..]) => self.templates.handle(req).await,
-            ("GET", ["v1", "volumes", name, "mounts"]) if c.backend == "docker" => {
-                self.volume_mounts(name).await
-            }
+            ("GET", ["v1", "volumes", name, "mounts"]) if volumes => self.volume_mounts(name).await,
             ("DELETE", ["v1", "volumes", name]) | ("POST", ["v1", "volumes", name, "restore"])
-                if c.backend == "docker" =>
+                if volumes =>
             {
                 let _guard = self.admission.lock().await;
                 let in_use = sandbox::busy(&*self.boxes.lock().await, name, false);
                 self.volumes.handle(req, in_use).await
             }
-            (_, ["v1", "volumes", ..]) if c.backend == "docker" => {
-                self.volumes.handle(req, false).await
-            }
+            (_, ["v1", "volumes", ..]) if volumes => self.volumes.handle(req, false).await,
             ("POST" | "PATCH" | "DELETE", ["v1", "sandboxes", rest @ ..])
-                if !matches!(rest.get(1), Some(&"exec" | &"files")) =>
+                if !matches!(
+                    rest.get(1),
+                    Some(&"exec" | &"files" | &"processes" | &"terminal")
+                ) =>
             {
                 // A disconnected client must not cancel a partially committed transition.
                 let app = self.clone();

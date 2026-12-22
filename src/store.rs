@@ -219,8 +219,10 @@ fn identity(dir: &Path) -> io::Result<Option<Identity>> {
         data => {
             let m: Identity = serde_json::from_slice(&data?)
                 .map_err(|_| Error::other("Invalid database marker"))?;
-            if !matches!(m.backend.as_str(), "local" | "docker")
-                || uuid::Uuid::parse_str(&m.id).is_err()
+            if !matches!(
+                m.backend.as_str(),
+                "local" | "docker" | "podman" | "gvisor" | "docker-remote"
+            ) || uuid::Uuid::parse_str(&m.id).is_err()
             {
                 return Err(Error::other("Invalid database marker"));
             }

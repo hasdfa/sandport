@@ -1,6 +1,6 @@
 # Volumes and Kortix Files
 
-**Sandport v0.6.0 · Linux and Docker**
+**Sandport v1.0.0 · Linux and Docker**
 
 Use a private volume for a session's `/workspace`. Use a shared volume for project Files and personal folders. Both keep data on the Docker host after a sandbox is deleted. The local backend only preserves its own sandbox workspace.
 

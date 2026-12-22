@@ -9,9 +9,9 @@ use std::{
     path::Path,
 };
 
-const ENTRY_LIMIT: usize = 10_000;
+pub(super) const ENTRY_LIMIT: usize = 10_000;
 
-fn file_error(error: io::Error) -> ApiError {
+pub(super) fn file_error(error: io::Error) -> ApiError {
     match error.kind() {
         ErrorKind::NotFound => err(404, "file_not_found", "File not found"),
         ErrorKind::PermissionDenied => err(403, "permission_denied", "Permission denied"),
@@ -77,6 +77,15 @@ fn read(req: &Operation) -> io::Result<Value> {
     Ok(reply)
 }
 
+pub(super) fn atomic_write(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
+    let temp = tempfile::NamedTempFile::new_in(path.parent().ok_or(ErrorKind::InvalidInput)?)?;
+    temp.as_file().write_all(data)?;
+    temp.as_file()
+        .set_permissions(Permissions::from_mode(mode))?;
+    temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 fn write(path: &Path, req: &Operation) -> io::Result<Value> {
     let data = STANDARD
         .decode(req.data.as_deref().unwrap_or_default())
@@ -101,16 +110,10 @@ fn write(path: &Path, req: &Operation) -> io::Result<Value> {
         .recursive(true)
         .mode(0o755)
         .create(parent)?;
-    let store = |mut file: &File| -> io::Result<()> {
-        file.write_all(&data)?;
-        file.set_permissions(Permissions::from_mode(mode))
-    };
     if req.op == "atomic" {
-        let temp = tempfile::NamedTempFile::new_in(parent)?;
-        store(temp.as_file())?;
-        temp.persist(path).map_err(|e| e.error)?;
+        atomic_write(path, &data, mode)?;
     } else {
-        let file = File::options()
+        let mut file = File::options()
             .create(true)
             .write(true)
             .mode(0o600)
@@ -119,7 +122,8 @@ fn write(path: &Path, req: &Operation) -> io::Result<Value> {
         // Check the opened descriptor before truncation in case the path changed.
         regular(&file.metadata()?)?;
         file.set_len(0)?;
-        store(&file)?;
+        file.write_all(&data)?;
+        file.set_permissions(Permissions::from_mode(mode))?;
     }
     Ok(json!({"ok": true, "size": data.len(), "bytes": data.len(), "mode": mode}))
 }
