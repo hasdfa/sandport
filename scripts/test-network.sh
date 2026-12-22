@@ -212,11 +212,22 @@ docker network create --ipv6 --subnet 10.247.96.248/29 --subnet fd96:247::/64 \
   --opt com.docker.network.bridge.name=sp-eg-0af760f8 sandport-ci-ipv6
 ipv6_caps=()
 if [[ "$backend" == kata ]]; then ipv6_caps=(--cap-add NET_ADMIN); fi
-docker run -d --name sandport-ci-ipv6 --runtime "$runtime" --network sandport-ci-ipv6 \
+docker create --init --name sandport-ci-ipv6 --runtime "$runtime" --network sandport-ci-ipv6 \
   --ip6 fd96:247::2 "${ipv6_caps[@]}" "$image" sleep 3600
+docker start sandport-ci-ipv6
 if [[ "$backend" == kata ]]; then
-  # Kata installed IPv6 routes but the VM lacked Docker's assigned IPv6 address.
-  docker exec sandport-ci-ipv6 ip -6 addr replace fd96:247::2/64 dev eth0 nodad
+  # Kata discovers Docker's interface after VM creation. Its IPv6 address may still need configuring.
+  docker exec sandport-ci-ipv6 sh -ec '
+    for i in $(seq 1 50); do
+      if ip link show dev eth0 >/dev/null 2>&1; then
+        ip -6 addr replace fd96:247::2/64 dev eth0 nodad
+        exit
+      fi
+      sleep .2
+    done
+    ip addr
+    ip -6 route
+    exit 1'
 fi
 probe_ipv6 allowed
 apply_firewall

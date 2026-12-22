@@ -511,7 +511,7 @@ impl Sandbox {
         }
         let dns: Vec<_> = c.sandbox_dns.iter().map(|ip| ip.to_string()).collect();
         let dns_label;
-        if resolver.is_some() && network::dedicated() && !dns.is_empty() {
+        if resolver.is_some() && network::dedicated() {
             dns_label = format!("sandport.dns={}", dns.join(","));
             args.extend(["--label", &dns_label]);
         }
