@@ -360,7 +360,16 @@ async fn verify(backend: &str, runtime: &str) {
             name
         );
         for (name, script) in [("outbound TCP", &connect), ("DNS", &resolve)] {
-            let result = exec(&online, &path, network_probe(script)).await;
+            let mut result = exec(&online, &path, network_probe(script)).await;
+            // The public endpoint can refuse a single connection.
+            for _ in 0..4 {
+                if result["stdout"] == "network available\n" {
+                    break;
+                }
+                eprintln!("{backend} {name} probe failed, retrying: {result}");
+                sleep(Duration::from_secs(1)).await;
+                result = exec(&online, &path, network_probe(script)).await;
+            }
             assert_eq!(result["exit_code"], 0, "{name}: {result}");
             assert_eq!(result["stdout"], "network available\n", "{name}: {result}");
         }
