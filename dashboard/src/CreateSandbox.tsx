@@ -66,7 +66,7 @@ export function CreateSandbox({
 }) {
   const toast = useToast();
   const local = backend === 'local';
-  const mountsSupported = ['docker', 'gvisor', 'podman'].includes(backend);
+  const mountsSupported = ['docker', 'gvisor', 'kata', 'podman'].includes(backend);
   const templates = usePoll<Template[]>(local || !backend ? null : '/v1/templates?limit=200');
   const ready = (templates.data ?? []).filter((t) => t.state === 'ready');
 

@@ -31,8 +31,7 @@ jobs:
         run: |
           curl -fsSL --retry 3 https://github.com/google/gvisor/releases/download/release-20261222.0/gvisor-x86_64.tar.zstd -o runsc.tar.zst
           echo 'e4423520273a343a3ad51b3147036999553facaec9a06fdf1039282d868b6496  runsc.tar.zst' | sha256sum --check
-          tar --zstd -xf runsc.tar.zst --wildcards --no-anchored runsc
-          sudo install -m 0755 "$(find . -type f -name runsc -print -quit)" /usr/local/bin/runsc
+          sudo tar --zstd -xf runsc.tar.zst -C /usr/local/bin runsc gvisor-bin
           config=/etc/docker/daemon.json
           if sudo test -e "$config"; then
             sudo cat "$config" > daemon.json
