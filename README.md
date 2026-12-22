@@ -1,6 +1,6 @@
 # Sandport
 
-[Download v0.3.0](https://github.com/hasdfa/sandport/releases/tag/v0.3.0) · [Documentation](https://hasdfa.github.io/sandport/) · [Examples](https://hasdfa.github.io/sandport/#examples) · [Kortix setup](https://hasdfa.github.io/sandport/#kortix) · [Benchmarks](https://hasdfa.github.io/sandport/benchmarks.html)
+[Download v0.3.0](https://github.com/hasdfa/sandport/releases/tag/v0.3.0) · [Documentation](https://hasdfa.github.io/sandport/) · [Examples](https://hasdfa.github.io/sandport/#examples) · [Kortix setup](https://hasdfa.github.io/sandport/#kortix)
 
 Sandport runs Linux sandboxes for self-hosted Kortix. A single Rust executable serves a [subset of the Platinum API](https://hasdfa.github.io/sandport/compatibility.csv), runs commands, manages files and proxies private previews. State lives on local disk. You can run it without a separate database, object store or language runtime.
 
@@ -152,10 +152,10 @@ Continue at [step 2](https://hasdfa.github.io/sandport/#start) to use the execut
 | `src/sandbox.rs`, `src/backend.rs` | Sandbox state, lifecycle, Docker and backend selection |
 | `src/local.rs`, `src/guest.rs`, `src/guest/` | Namespace setup, guest protocol, command execution and file I/O |
 | `src/preview.rs`, `src/templates.rs`, `src/volumes.rs` | Private proxy, image builds and persistent storage |
-| `tests/api/` | End-to-end tests, capacity checks and mixed workload |
-| `docs/` | Static GitHub Pages site, example script, compatibility and benchmark data |
+| `tests/api/` | End-to-end API and backend tests |
+| `docs/` | GitHub Pages site, example script and API compatibility checklist |
 
-## Tests and benchmarks
+## Tests
 
 Run the following from the repository root. The default tests need no Docker daemon. The second group uses real namespaces and Docker on a disposable Linux host with a non-root user and a cached Alpine image.
 
@@ -170,10 +170,7 @@ cargo test --locked
 docker pull alpine:3.22
 target=x86_64-unknown-linux-musl
 cargo test --locked --release --target "$target" -- --include-ignored --skip workload --test-threads=1
-cargo test --locked --release --target "$target" --test api workload::mixed -- --ignored --nocapture
 ```
-
-The capacity test fills 64 local slots, checks refusals and concurrent retries, deletes the sandboxes and fills the slots again. The benchmark prints CSV rows for six trials per backend. See the [report and measurements](https://hasdfa.github.io/sandport/benchmarks.html) for the workload, environment and limits.
 
 Release checks also exercised the [CompanyOS Platinum provider](https://github.com/kortix-ai/CompanyOS/blob/38afee6c84fcf48c0edb2466aa4b27d287a59c30/apps/api/src/platform/providers/platinum.ts), Platinum SDK 0.13.7 and the Kortix agent separately. Those external clients are outside the Cargo test suite. Live model turns and a full desktop session remain unverified.
 
