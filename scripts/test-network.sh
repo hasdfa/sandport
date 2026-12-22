@@ -122,11 +122,20 @@ probe() {
 }
 probe_ipv6() {
   local status=0
+  sudo timeout 7 tcpdump -p -ni sp-eg-0af760f8 -l ip6 >"$root/ipv6.log" 2>&1 &
   docker exec sandport-ci-ipv6 curl -qfsS --noproxy '*' --connect-timeout 2 --max-time 6 \
     'http://[fd96:247::1]:18081/' || status=$?
   case "$1:$status" in
     allowed:0|blocked:7|blocked:28) echo "$1 | host IPv6 listener" ;;
-    *) echo "::error::host IPv6 listener expected $1, curl returned $status"; return 1 ;;
+    *)
+      echo "::error::host IPv6 listener expected $1, curl returned $status"
+      docker inspect -f '{{.State.Pid}} {{json .NetworkSettings.Networks}}' sandport-ci-ipv6
+      docker exec sandport-ci-ipv6 sh -c 'ip -6 addr; ip -6 route; ip -6 neigh'
+      ip -6 addr show dev sp-eg-0af760f8
+      ip -6 neigh show dev sp-eg-0af760f8
+      cat "$root/ipv6.log"
+      return 1
+      ;;
   esac
 }
 preview() {

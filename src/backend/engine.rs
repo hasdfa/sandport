@@ -85,7 +85,7 @@ pub async fn configure(
                     .strip_prefix(b"unix://")
                     .unwrap_or(b"/var/run/docker.sock");
                 http::configure(std::os::unix::ffi::OsStrExt::from_bytes(path), direct)?;
-                if network::dedicated() && !direct {
+                if !direct {
                     cli_host = Some(host);
                 }
             }

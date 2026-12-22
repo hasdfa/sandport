@@ -1,5 +1,5 @@
 use super::{
-    ContainerProfile, container_runtime, docker, engine, http, runtime, unavailable, wrong_runtime,
+    ContainerProfile, container_runtime, engine, http, runtime, unavailable, wrong_runtime,
 };
 use crate::{Config, Result, Sandbox, err};
 use serde_json::json;
@@ -261,15 +261,10 @@ async fn run_probe(c: &Config, b: &Sandbox, target: SocketAddrV4) -> Result<()> 
         ));
     }
     if !status.is_success() || report["StatusCode"] != 0 || !report["Error"].is_null() {
-        let detail = docker(&["logs", "--tail", "1", id])
-            .await
-            .unwrap_or_default();
         return Err(err(
             503,
             "egress_probe",
-            &format!(
-                "Host listener was reachable or the forward filter did not reply. Check sandport firewall --help. {detail}"
-            ),
+            "Host listener was reachable or the forward filter did not reply. Check sandport firewall --help",
         ));
     }
     eprintln!(
@@ -299,9 +294,14 @@ pub(crate) async fn verify_existing(b: &Sandbox, c: &Config) -> Result<()> {
     let attached = container["NetworkSettings"]["Networks"]
         .as_object()
         .ok_or_else(rejected)?;
-    let cidr = network["IPAM"]["Config"][0]["Subnet"]
-        .as_str()
-        .ok_or_else(rejected)?;
+    let [ipam] = network["IPAM"]["Config"]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(rejected)?
+    else {
+        return Err(rejected());
+    };
+    let cidr = ipam["Subnet"].as_str().ok_or_else(rejected)?;
     let base = cidr
         .strip_suffix("/29")
         .and_then(|s| s.parse::<Ipv4Addr>().ok())
@@ -320,7 +320,7 @@ pub(crate) async fn verify_existing(b: &Sandbox, c: &Config) -> Result<()> {
         || !base.to_bits().is_multiple_of(8)
         || !POOL.get().is_some_and(|p| p.contains(base))
         || network["Options"]["com.docker.network.bridge.name"] != bridge(base)
-        || network["IPAM"]["Config"][0]["Gateway"] != json!(Ipv4Addr::from_bits(base.to_bits() + 1))
+        || ipam["Gateway"] != json!(Ipv4Addr::from_bits(base.to_bits() + 1))
     {
         return Err(rejected());
     }
