@@ -47,7 +47,7 @@ Use `--max-sandboxes`, `--max-cpu` and `--max-memory-mb` for reservations. The a
 
 ## Reserve Docker capacity
 
-The warm pool and custom bridge subnet both require the local Docker Engine API.
+Both settings need a local Docker Engine. The warm pool works only with `--backend docker`. The custom bridge subnet also works with gVisor and Kata.
 
 ### Keep a spare sandbox running
 

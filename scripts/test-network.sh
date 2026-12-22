@@ -26,6 +26,7 @@ image=sandport-network-test
 peer_ns=sandport-ci-peer
 runner_ip=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([^ ]*\).*/\1/p')
 server=
+guarded=false
 boxes=()
 resolver_mounts=()
 
@@ -34,7 +35,9 @@ api() {
 }
 stop_server() {
   if [[ -n "$server" ]]; then
-    grep -F 'Egress probe passed on' "$root/server.log" || true
+    if [[ "$guarded" == true ]]; then
+      grep -F "Egress probe passed on ${runtime/#runc/Docker}:" "$root/server.log"
+    fi
     kill "$server"
     wait "$server"
     server=
@@ -61,8 +64,12 @@ start_server() {
   local cidr=${SANDPORT_CI_SUBNET-$subnet} flag network_args=()
   if [[ -n "$cidr" ]]; then network_args=(--docker-subnet "$cidr"); fi
   online=false
+  guarded=false
   for flag in "$@"; do
-    if [[ "$flag" == --internet ]]; then online=true; fi
+    case "$flag" in
+      --internet) online=true ;;
+      --require-egress-filter) guarded=true ;;
+    esac
   done
   "$binary" serve --backend "$backend" --listen 127.0.0.1:18787 --data "$root/data" --image "$image" \
     "${network_args[@]}" "$@" >"$root/server.log" 2>&1 &
