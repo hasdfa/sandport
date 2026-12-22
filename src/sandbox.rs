@@ -483,11 +483,14 @@ impl App {
             return Err(unsupported());
         }
         let internet = c.internet && input.allow_internet_access.unwrap_or(true);
-        if c.backend == "kata" && internet && input.volumes.contains_key("/etc/resolv.conf") {
+        if internet
+            && matches!(c.backend.as_str(), "gvisor" | "kata")
+            && input.volumes.contains_key("/etc/resolv.conf")
+        {
             return Err(err(
                 400,
                 "invalid_volume",
-                "Kata reserves /etc/resolv.conf when Internet access is enabled",
+                "gVisor and Kata reserve /etc/resolv.conf when Internet access is enabled",
             ));
         }
         let hash = hex::encode(Sha256::digest(serde_json::to_vec(&input)?));

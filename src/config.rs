@@ -219,8 +219,11 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
     if args.warm_pool > 0 && !crate::backend::http::enabled() {
         return Err(invalid("Warm pools require the local Docker Engine API"));
     }
+    if args.internet && matches!(args.backend.as_str(), "gvisor" | "kata") {
+        crate::backend::host_resolv_conf()?;
+    }
     if args.backend == "kata" {
-        crate::backend::check_kata(&args.image, &executable, args.internet).await?;
+        crate::backend::check_kata(&args.image, &executable).await?;
     }
     let store = Arc::new(Store::connect(&dir, &args.backend, database).await?);
     Ok((

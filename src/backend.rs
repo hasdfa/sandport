@@ -4,7 +4,7 @@ mod network;
 mod runtime;
 
 use crate::{Config, Result, Sandbox, err};
-pub use engine::{check_kata, configure, engine, engine_command};
+pub use engine::{check_kata, configure, engine, engine_command, host_resolv_conf};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::IpAddr,
@@ -370,9 +370,9 @@ impl Sandbox {
             args.push(&runtime_arg);
         }
         let resolver;
-        if self.backend == "kata" && internet {
-            let path = engine::kata_resolver()
-                .map_err(|e| err(503, "resolver_unavailable", &e.to_string()))?;
+        if internet && container_runtime(&self.backend).is_some() {
+            let path =
+                host_resolv_conf().map_err(|e| err(503, "resolver_unavailable", &e.to_string()))?;
             resolver = format!("type=bind,src={path},target=/etc/resolv.conf,readonly");
             args.extend(["--mount", &resolver]);
         }
