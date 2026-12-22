@@ -24,7 +24,7 @@ Validate experimental backends on the intended host before relying on them. Sand
 
 ## Sandbox container privileges
 
-In v1.2.0 and later, the built-in `default` template keeps zero capabilities. Preloaded non-default, built and patched templates use the following capability list for root processes. Docker drops all capabilities before adding back this list. Rootless Podman only keeps capabilities from the list that are already in its configured defaults and assigns no capabilities to non-root users.
+In v1.2.0 and later, the built-in `default` template keeps zero capabilities. Preloaded non-default, built and patched templates use the following capability list for root processes. Docker drops all capabilities before adding back this list. Rootless Podman keeps only capabilities in both this list and its configured defaults. Non-root image users start with empty effective and ambient capability sets.
 
 | Capabilities | Purpose |
 | --- | --- |

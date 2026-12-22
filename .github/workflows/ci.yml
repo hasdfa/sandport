@@ -31,18 +31,7 @@ jobs:
         run: |
           docker pull alpine:3.22
           cargo test --locked --target "$TARGET" --test api -- --ignored docker_ --test-threads=1
-      - name: Exercise rootless Podman when available
+      - name: Exercise rootless Podman templates
         run: |
-          if ! info=$(podman --remote=false info --format json) ||
-             ! jq -e '.host | .security.rootless and .cgroupVersion == "v2" and
-               (["cpu", "memory", "pids"] - .cgroupControllers == [])' <<< "$info" >/dev/null; then
-            echo "::warning::Rootless Podman with delegated cgroups is unavailable; only CLI fixtures ran"
-            exit 0
-          fi
-          image=docker.io/library/alpine:3.22
-          podman --remote=false pull "$image"
-          if ! podman --remote=false run --rm --init --network none --cpus 1 --memory 256m --pids-limit 64 "$image" true; then
-            echo "::warning::Rootless Podman cannot run the required sandbox configuration; only CLI fixtures ran"
-            exit 0
-          fi
+          podman --remote=false pull docker.io/library/alpine:3.22
           cargo test --locked --target "$TARGET" --test api -- --ignored optional_runtime_podman_template_security
