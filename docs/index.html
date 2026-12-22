@@ -71,6 +71,7 @@
       <h2>Get started</h2>
       <a href="#overview" aria-current="location"><svg class="icon" aria-hidden="true"><use href="#book"/></svg>Overview</a>
       <a href="#quick-start"><svg class="icon" aria-hidden="true"><use href="#terminal"/></svg>Quick start</a>
+      <a href="#container"><svg class="icon" aria-hidden="true"><use href="#layers"/></svg>Docker image</a>
       <a href="#examples"><svg class="icon" aria-hidden="true"><use href="#code"/></svg>Examples</a>
       <h2>Reference</h2>
       <a href="#tools"><svg class="icon" aria-hidden="true"><use href="#terminal"/></svg>Developer tools</a>
@@ -148,7 +149,7 @@
 
       <section id="quick-start">
         <h2>Quick start</h2>
-        <p>Run a sandbox on Linux x86-64 or ARM64 with Docker Engine and its CLI. You’ll also need Bash, curl 7.82+, jq, OpenSSL, tar, gzip and GNU sha256sum. Use the same Bash session for all three steps. If you already run Sandport, read the <a href="#storage">upgrade notes</a> first.</p>
+        <p>Run a sandbox on Linux x86-64 or ARM64 with Docker Engine and its CLI. You’ll also need Bash, curl 7.82+, jq, OpenSSL, tar, gzip and GNU sha256sum. Use the same Bash session for all three steps. To run Sandport itself in a container, follow the <a href="#container">Docker image guide</a>. If you already run Sandport, read the <a href="#storage">upgrade notes</a> first.</p>
         <ol class="steps">
           <li>
             <h3>Download and verify Sandport</h3>
@@ -191,6 +192,40 @@
             <p>Look for <code>Verified /workspace/hello.txt</code>. Keep the server running for the <a href="#examples">examples</a>. When you’re done, run <code>kill "$server_pid"</code> in the same shell.</p>
           </li>
         </ol>
+      </section>
+
+      <section id="container">
+        <h2>Docker image</h2>
+        <p>Run the service itself in a container on Linux AMD64 or ARM64. The <a href="https://github.com/hasdfa/sandport/pkgs/container/sandport">public GHCR image</a> includes the release binary, Docker CLI and Buildx. Use <code>1.0.0</code> or <code>v1.0.0</code> for this release. The <code>latest</code> tag follows the newest stable release.</p>
+        <figure>
+          <figcaption><svg class="icon" aria-hidden="true"><use href="#terminal"/></svg>Bash · Check the image</figcaption>
+          <pre><code><span class="cmd">docker</span> run --rm ghcr.io/hasdfa/sandport:1.0.0 --version</code></pre>
+        </figure>
+        <aside>
+          <svg class="icon" aria-hidden="true"><use href="#warning"/></svg>
+          <div><strong>Use a dedicated Linux host.</strong> The Docker socket grants control equivalent to root on the host. Sandport uses it to create sibling containers. Host networking lets Sandport reach private preview ports. The API listens on loopback.</div>
+        </aside>
+        <p>Start once from a private directory on a filesystem that allows execution. Use a path without spaces or commas. Use local Docker Engine with port 8787 free. Save the generated key privately for future upgrades.</p>
+        <figure>
+          <figcaption><svg class="icon" aria-hidden="true"><use href="#terminal"/></svg>Bash · Start the service</figcaption>
+          <pre><code><span class="var">image</span>=ghcr.io/hasdfa/sandport:1.0.0
+<span class="var">root</span>="$(pwd -P)/sandport-runtime"
+<span class="cmd">export</span> SANDPORT_KEY="$(openssl rand -hex 32)"
+<span class="cmd">export</span> SANDPORT_URL=http://127.0.0.1:8787
+<span class="cmd">docker</span> pull "$image" &amp;&amp;
+<span class="cmd">docker</span> pull alpine:3.22 &amp;&amp;
+<span class="cmd">mkdir</span> -m 700 "$root" &amp;&amp;
+<span class="cmd">docker</span> run -d --name sandport --network host --stop-timeout 60 \
+  --user "$(id -u):$(id -g)" --group-add "$(stat -c %g /var/run/docker.sock)" \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
+  --mount "type=bind,src=$root,dst=$root" --workdir "$root" \
+  -e SANDPORT_KEY "$image" &amp;&amp;
+<span class="cmd">curl</span> -fs --retry 5 --retry-connrefused -o /dev/null "$SANDPORT_URL/healthz" &amp;&amp;
+<span class="cmd">docker</span> exec sandport sandport doctor</code></pre>
+        </figure>
+        <p>Try the <a href="#examples">curl examples</a> in the same shell. The host daemon mounts <code>$root/.sandport-helper</code> and workspace files from <code>$root/sandport-data</code> into guests. Keep the bind mount and working directory at the same absolute path on both sides.</p>
+        <p>Stop guests through the API before <code>docker stop sandport</code>. Restart with <code>docker start sandport</code>. To upgrade, take a verified <a href="#offline-backup">offline backup</a> and recreate the service with the same directory and key. Use the standalone binary for local namespaces or live mounts.</p>
       </section>
 
       <section id="examples">

@@ -6,7 +6,7 @@ Sandport runs Linux sandboxes for self-hosted Kortix. A single Rust executable s
 
 **Use Docker for Kortix.** Choose local mode for trusted, offline development. Keep the API private and use a dedicated host for trusted projects. Both backends share the host kernel.
 
-[Quick start](#quick-start) · [Developer API examples](docs/developer-tools.md) · [Operations, upgrades and rollback](docs/operations.md)
+[Quick start](#quick-start) · [Docker image](#run-sandport-as-a-docker-image) · [Developer API examples](docs/developer-tools.md) · [Operations, upgrades and rollback](docs/operations.md)
 
 | Milestone | What to try |
 | --- | --- |
@@ -61,6 +61,38 @@ bash quickstart.sh
 ```
 
 The script creates a sandbox, executes a command, reads the resulting file and deletes the sandbox. Expect `Verified /workspace/hello.txt`. Try the [command and restart examples](https://hasdfa.github.io/sandport/#examples), then run `kill "$server_pid"` to stop the server.
+
+## Run Sandport as a Docker image
+
+The public [GitHub Container Registry package](https://github.com/hasdfa/sandport/pkgs/container/sandport) supports Linux AMD64 and ARM64. Use `1.0.0` or `v1.0.0` to select this release. The `latest` tag follows the newest stable release. Check the version without granting any Docker access.
+
+```bash
+docker run --rm ghcr.io/hasdfa/sandport:1.0.0 --version
+```
+
+**Use a dedicated Linux host.** The server creates sibling containers through the host Docker socket. Access to that socket grants control equivalent to root on the host. This example uses a local Docker Engine and host networking for private previews. The API listens on loopback. Keep port 8787 free and run the following once from a private directory on a filesystem that allows execution. Use a path without spaces or commas.
+
+```bash
+image=ghcr.io/hasdfa/sandport:1.0.0
+root="$(pwd -P)/sandport-runtime"
+export SANDPORT_KEY="$(openssl rand -hex 32)"
+export SANDPORT_URL=http://127.0.0.1:8787
+docker pull "$image" &&
+docker pull alpine:3.22 &&
+mkdir -m 700 "$root" &&
+docker run -d --name sandport --network host --stop-timeout 60 \
+  --user "$(id -u):$(id -g)" --group-add "$(stat -c %g /var/run/docker.sock)" \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
+  --mount "type=bind,src=$root,dst=$root" --workdir "$root" \
+  -e SANDPORT_KEY "$image" &&
+curl -fs --retry 5 --retry-connrefused -o /dev/null "$SANDPORT_URL/healthz" &&
+docker exec sandport sandport doctor
+```
+
+Try the [curl examples](https://hasdfa.github.io/sandport/#examples) in the same shell. The image includes the Docker CLI and Buildx. The entrypoint installs a copy of the static helper in `$root/.sandport-helper`. State lives under `$root/sandport-data`. Keep the same absolute host and container paths so the host daemon can mount the helper and workspace into guests. A Docker named volume cannot replace this bind mount.
+
+Store the original key privately for reuse. After stopping sandboxes through the API, use `docker stop sandport` and `docker start sandport` to stop and restart the service. When upgrading, take a verified offline backup and recreate the controller with the same directory and key. Skip key generation and directory creation when reusing an existing installation. Use the stand-alone binary for local namespace mode or live mounts.
 
 ## Manage sandboxes
 
@@ -274,7 +306,7 @@ bun tests/sdk/conformance.mjs local
 bun tests/sdk/conformance.mjs docker
 ```
 
-The [release workflow](https://github.com/hasdfa/sandport/actions/workflows/release.yml) builds and tests both native Linux architectures, verifies the locked dependency list against the notices and packages the binaries. A manual run builds artifacts for inspection. Pushing a matching version tag publishes both archives with SHA-256 checksums. The [real Kortix agent check](tests/kortix/README.md) needs separate, operator-supplied inputs.
+The [release workflow](https://github.com/hasdfa/sandport/actions/workflows/release.yml) builds and tests both native Linux architectures, verifies the locked dependency list against the notices and packages the binaries. A manual run builds artifacts for inspection. Pushing a matching version tag publishes both archives with SHA-256 checksums. The [image workflow](https://github.com/hasdfa/sandport/actions/workflows/image.yml) then verifies the archives, tests a container on each architecture and publishes the image to GHCR. The [real Kortix agent check](tests/kortix/README.md) needs separate, operator-supplied inputs.
 
 ## License
 
