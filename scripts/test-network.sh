@@ -124,7 +124,6 @@ probe() {
 }
 probe_ipv6() {
   local status=0
-  sudo timeout 7 tcpdump -p -ni sp-eg-0af760f8 -l ip6 >"$root/ipv6.log" 2>&1 &
   docker exec sandport-ci-ipv6 curl -qfsS --noproxy '*' --connect-timeout 2 --max-time 6 \
     'http://[fd96:247::1]:18081/' || status=$?
   case "$1:$status" in
@@ -135,7 +134,6 @@ probe_ipv6() {
       docker exec sandport-ci-ipv6 sh -c 'ip -6 addr; ip -6 route; ip -6 neigh'
       ip -6 addr show dev sp-eg-0af760f8
       ip -6 neigh show dev sp-eg-0af760f8
-      cat "$root/ipv6.log"
       return 1
       ;;
   esac
@@ -181,7 +179,7 @@ require_refusal() {
 
 docker build -t "$image" - <<'DOCKERFILE'
 FROM alpine:3.22
-RUN apk add --no-cache ca-certificates curl python3
+RUN apk add --no-cache ca-certificates curl iproute2 python3
 DOCKERFILE
 printf fixture > "$root/index.html"
 python3 -m http.server 18080 --bind 0.0.0.0 --directory "$root" >"$root/host.log" 2>&1 &
@@ -212,7 +210,14 @@ echo '=== Host IPv6 listener ==='
 # Supply dual-stack networking before runtime boot. Sandport's own bridges disable IPv6.
 docker network create --ipv6 --subnet 10.247.96.248/29 --subnet fd96:247::/64 \
   --opt com.docker.network.bridge.name=sp-eg-0af760f8 sandport-ci-ipv6
-docker run -d --name sandport-ci-ipv6 --runtime "$runtime" --network sandport-ci-ipv6 "$image" sleep 3600
+ipv6_caps=()
+if [[ "$backend" == kata ]]; then ipv6_caps=(--cap-add NET_ADMIN); fi
+docker run -d --name sandport-ci-ipv6 --runtime "$runtime" --network sandport-ci-ipv6 \
+  --ip6 fd96:247::2 "${ipv6_caps[@]}" "$image" sleep 3600
+if [[ "$backend" == kata ]]; then
+  # Kata installed IPv6 routes but the VM lacked Docker's assigned IPv6 address.
+  docker exec sandport-ci-ipv6 ip -6 addr replace fd96:247::2/64 dev eth0 nodad
+fi
 probe_ipv6 allowed
 apply_firewall
 probe_ipv6 blocked
