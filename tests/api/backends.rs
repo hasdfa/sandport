@@ -291,7 +291,13 @@ async fn kata_checks_configured_runtime_overrides_before_probing() {
             format!(r#"{{"io.containerd.kata.v2":{entry}}}"#),
         )
         .unwrap();
-        refused(&dir, "kata", "Docker remaps io.containerd.kata.v2", |_| {}).await;
+        refused(
+            &dir,
+            "kata",
+            "Docker has an unverified runtime override for io.containerd.kata.v2",
+            |_| {},
+        )
+        .await;
         let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
         assert!(!calls.contains("create "));
     }

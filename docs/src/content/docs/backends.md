@@ -89,7 +89,7 @@ sudo tar --zstd -xf kata.tar.zst -C / &&
 sudo ln -s /opt/kata/bin/containerd-shim-kata-v2 /usr/local/bin/containerd-shim-kata-v2
 ```
 
-Compare the guest and host kernel releases. Sandport also boots a guest using the configured image before opening the API. Startup fails if the guest cannot boot or its kernel release matches the host’s. Sandport refuses a configured override that maps the runtime name to a different shim. Each sandbox’s runtime name is checked before it starts.
+Compare the guest and host kernel releases. Sandport also boots a guest using the configured image before opening the API. Startup fails if the guest cannot boot or its kernel release matches the host’s. Sandport refuses a configured override unless Docker reports that it points to the Kata shim. Docker 28 and 29 omit the configured shim type from `docker info`. Use the shim on containerd’s `PATH` without an override on those versions. Each sandbox’s runtime name is checked before it starts.
 
 ```bash
 docker pull alpine:3.22 &&

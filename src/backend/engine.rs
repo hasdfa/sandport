@@ -127,7 +127,7 @@ async fn check_docker_runtime(backend: &str) -> io::Result<()> {
             });
             if !kata || !entry["path"].is_null() {
                 return Err(io::Error::other(
-                    "Docker remaps io.containerd.kata.v2 to a different runtime. Remove the override or configure the Kata shim",
+                    "Docker has an unverified runtime override for io.containerd.kata.v2. Remove the override and use the Kata shim on containerd's PATH",
                 ));
             }
         }
@@ -197,7 +197,10 @@ async fn inspect_probe(name: &str, marker: &str) -> Result<Option<(String, Strin
         };
     }
     let data = String::from_utf8_lossy(&output.stdout);
-    let (owner_and_id, runtime) = data.trim().rsplit_once(' ').ok_or_else(unavailable)?;
+    let (owner_and_id, runtime) = data
+        .trim_end_matches(['\r', '\n'])
+        .rsplit_once(' ')
+        .ok_or_else(unavailable)?;
     Ok(Some((
         owned_object(owner_and_id.as_bytes(), marker)?.to_owned(),
         runtime.to_owned(),
