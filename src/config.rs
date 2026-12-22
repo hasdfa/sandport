@@ -24,6 +24,7 @@ pub struct Config {
     pub limits: Limits,
     pub volume_quota: u64,
     pub live_mounts: bool,
+    pub warm_pool: u32,
 }
 
 #[derive(Clone, clap::Args)]
@@ -67,6 +68,12 @@ pub struct Args {
     /// Trusted SSH context for docker-remote. Start with empty data and the same executable at the identical remote path.
     #[arg(long)]
     docker_context: Option<String>,
+    /// Dedicated unused private IPv4 CIDR (/16 to /28) for per-sandbox Docker /29 bridges.
+    #[arg(long)]
+    docker_subnet: Option<String>,
+    /// Keep this many unused default Docker sandboxes ready within admission limits.
+    #[arg(long, default_value_t = 0)]
+    warm_pool: u32,
     /// Preloaded container image for the configured template.
     #[arg(long, default_value = "alpine:3.22")]
     image: String,
@@ -130,6 +137,20 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
     if args.backend != "docker" && args.live_mounts {
         return Err(invalid("Live mounts require --backend docker"));
     }
+    if args.warm_pool > 0 {
+        if args.backend != "docker" || args.template != "default" || args.live_mounts {
+            return Err(invalid(
+                "Warm pools require Docker, the default template and no live mounts",
+            ));
+        }
+        let l = &args.limits;
+        if args.warm_pool > l.max_sandboxes
+            || (l.max_cpu != 0 && args.warm_pool > l.max_cpu / 2)
+            || (l.max_memory_mb != 0 && args.warm_pool > l.max_memory_mb / 4096)
+        {
+            return Err(invalid("Warm pool exceeds sandbox, CPU or memory limits"));
+        }
+    }
     if args.backend == "podman" && args.limits.disk_quota_gb != 0 {
         return Err(invalid("Rootless Podman does not support --disk-quota-gb"));
     }
@@ -178,7 +199,16 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
     {
         return Err(invalid("Unsafe container mount path"));
     }
-    crate::backend::configure(&args.backend, args.docker_context.as_deref(), &dir).await?;
+    crate::backend::configure(
+        &args.backend,
+        args.docker_context.as_deref(),
+        &dir,
+        args.docker_subnet.as_deref(),
+    )
+    .await?;
+    if args.warm_pool > 0 && !crate::backend::http::enabled() {
+        return Err(invalid("Warm pools require the local Docker Engine API"));
+    }
     let store = Arc::new(Store::connect(&dir, &args.backend, database).await?);
     Ok((
         Config {
@@ -195,6 +225,7 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
             limits: args.limits.clone(),
             volume_quota: args.volume_quota,
             live_mounts: args.live_mounts,
+            warm_pool: args.warm_pool,
         },
         lock,
     ))
@@ -248,6 +279,7 @@ impl Config {
             limits: args.limits,
             volume_quota: 0,
             live_mounts: false,
+            warm_pool: 0,
         }
     }
 }

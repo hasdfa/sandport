@@ -1,4 +1,4 @@
-Sandport 1.0.0 | Third-party software notices
+Sandport 1.1.0 | Third-party software notices
 ============================================
 
 Linux x86-64 and AArch64, statically linked with musl 1.2.5
@@ -7,6 +7,9 @@ Both targets resolve the same 214 locked Cargo packages for normal and
 build dependencies. An additional five packages appear in the target
 metadata only. Their notices are included for completeness. Build tools
 and optional packages may contribute no code to the executable.
+
+The optional dashboard server uses a subset of the packages listed here.
+Notices for its bundled web assets are in dist/licenses.txt in its archive.
 
 The Rust standard library is from Rust 1.99.1. The native SQLite library
 is public domain. The separate rusqlite bindings use the MIT license.

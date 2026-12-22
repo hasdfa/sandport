@@ -113,6 +113,17 @@ fn missing_commit() -> ApiError {
 type Versions = HashMap<String, String>;
 
 impl Volume {
+    // Collection reads only touch service metadata, even on large mounted workspaces.
+    pub(super) fn summary(&self, name: &str) -> Result<Value> {
+        let created = DateTime::<Utc>::from(fs::metadata(self.parent().join("id"))?.modified()?);
+        let head = self.head()?;
+        Ok(json!({
+            "id":self.id,"name":name,"kind":"volume","type":if self.block{"block"}else{"sharedfs"},
+            "temporary":false,"size_limit_bytes":capacity(&self.root, self.quota)?,
+            "head_commit_id":head["id"],"last_commit_at":head["created_at"],"created_at":created
+        }))
+    }
+
     pub(super) fn info(&self, name: &str, usage_only: bool) -> Result<Value> {
         let totals = walk(&self.root, |_, _, _, _| Ok(()))?;
         let root = fs::metadata(&self.root)?;
@@ -127,18 +138,20 @@ impl Volume {
         if usage_only {
             return Ok(scan);
         }
-        let created = DateTime::<Utc>::from(fs::metadata(self.parent().join("id"))?.modified()?);
-        let max = capacity(&self.root, self.quota)?;
-        let head = self.head()?;
-        Ok(json!({
-            "id":self.id,"name":name,"kind":"volume","type":if self.block{"block"}else{"sharedfs"},
-            "temporary":false,"size_limit_bytes":max,"logical_bytes":scan["used_bytes"],"file_count":scan["file_count"],
-            "head_commit_id":head["id"],"last_commit_at":head["created_at"],"updated_at":updated,"created_at":created,
-            "usage":{"logical_bytes":scan["used_bytes"],"file_count":scan["file_count"],
-                "free_bytes":(!totals.stopped).then_some(max.saturating_sub(totals.bytes)),"scan":scan},
-            "limits":{"size_bytes":max,"single_put_max_bytes":FILE_LIMIT,"max_file_bytes":upload::MAX_BYTES,"sub_path_max_bytes":max},
-            "storage":"local_directory","history_scope":"api_writes","history_limit":KEEP_COMMITS
-        }))
+        let mut info = self.summary(name)?;
+        let max = info["size_limit_bytes"]
+            .as_u64()
+            .ok_or_else(storage_error)?;
+        info["logical_bytes"] = scan["used_bytes"].clone();
+        info["file_count"] = scan["file_count"].clone();
+        info["updated_at"] = json!(updated);
+        info["usage"] = json!({"logical_bytes":scan["used_bytes"],"file_count":scan["file_count"],
+            "free_bytes":(!totals.stopped).then_some(max.saturating_sub(totals.bytes)),"scan":scan});
+        info["limits"] = json!({"size_bytes":max,"single_put_max_bytes":FILE_LIMIT,"max_file_bytes":upload::MAX_BYTES,"sub_path_max_bytes":max});
+        info["storage"] = "local_directory".into();
+        info["history_scope"] = "api_writes".into();
+        info["history_limit"] = KEEP_COMMITS.into();
+        Ok(info)
     }
 
     fn history(&self) -> Result<Vec<Value>> {

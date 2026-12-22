@@ -1,0 +1,30 @@
+{
+  "name": "sandport-dashboard",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun --bun vite build && cat node_modules/react/LICENSE node_modules/react-dom/LICENSE node_modules/scheduler/LICENSE node_modules/@cloudflare/kumo/LICENSE node_modules/@phosphor-icons/react/LICENSE node_modules/@base-ui/react/LICENSE node_modules/@base-ui/utils/LICENSE node_modules/@floating-ui/core/LICENSE node_modules/@floating-ui/dom/LICENSE node_modules/@floating-ui/react-dom/LICENSE node_modules/@floating-ui/utils/LICENSE node_modules/cn/LICENSE node_modules/use-sync-external-store/LICENSE node_modules/tailwindcss/LICENSE node_modules/echarts/NOTICE node_modules/echarts/LICENSE node_modules/echarts/licenses/LICENSE-d3 node_modules/zrender/LICENSE node_modules/tslib/CopyrightNotice.txt node_modules/tslib/LICENSE.txt node_modules/@xterm/xterm/LICENSE node_modules/@xterm/addon-fit/LICENSE > dist/licenses.txt",
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint --react-plugin --deny-warnings src browser.mjs vite.config.ts",
+    "test:browser": "bun browser.mjs"
+  },
+  "dependencies": {
+    "@cloudflare/kumo": "2.22.0",
+    "@phosphor-icons/react": "2.1.10",
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0",
+    "echarts": "6.1.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "4.3.5",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "oxlint": "1.99.0",
+    "playwright": "1.66.1",
+    "tailwindcss": "4.3.5",
+    "typescript": "7.1.2",
+    "vite": "8.4.5"
+  }
+}

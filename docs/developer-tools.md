@@ -1,4 +1,4 @@
-# Sandport v1.0.0 developer API
+# Sandport v1.1.0 developer API
 
 Use the [quick start](../README.md#quick-start) to start a private server. Run the Bash examples in order with curl 7.82+, jq and the same exported `SANDPORT_URL` and `SANDPORT_KEY`. The examples create a disposable sandbox with a 15-minute lifetime. The terminal example also uses Bun.
 
@@ -110,14 +110,14 @@ For a pseudo-terminal controlled over HTTP, launch a process with `"pty":true`. 
 ## Check usage and clean up
 
 ```bash
-developer_request "$box/metrics" | jq '{state,cpu_pct,mem_used_mb,mem_limit_mb,disk_used_mb}'
+developer_request "$box/metrics" | jq '{ts,state,cpu_pct,mem_used_mb,mem_limit_mb,disk_used_mb}'
 if [[ $(developer_request "$origin/healthz" | jq -r .backend) != local ]]; then
   developer_request "$box/logs?source=app&tail=20" | jq '{lines,truncated}'
 fi
 developer_request -X DELETE "$box" | jq .state
 ```
 
-Metrics report configured capacity, timestamps and available runtime measurements. Unavailable measurements are `null`, including live usage in local mode. Disk usage measures the writable container layer. Memory and disk usage fields ending in `_mb` use MiB.
+Metrics report configured capacity, timestamps and available runtime measurements. On the local Docker Engine API, `ts` identifies the sample. The first request waits for a reading. While in use, [samples refresh](operations.md#tune-local-docker) about every three seconds and expire after ten seconds or a state change. Unavailable measurements are `null`, including live usage in local mode. Disk usage measures the writable container layer. Memory and disk usage fields ending in `_mb` use MiB.
 
 Container logs combine the entrypoint's stdout and stderr. An idle container can return no lines. Only `source=app` is available. The default tail is 200 lines, with a range of 1–2,000 and a 1 MiB window. For background commands, read the handle's logs.
 

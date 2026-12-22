@@ -1,0 +1,12 @@
+*
+!package.json
+!bun.lock
+!index.html
+!tsconfig.json
+!vite.config.ts
+!src/
+!server/
+server/*
+!server/Cargo.toml
+!server/Cargo.lock
+!server/src/

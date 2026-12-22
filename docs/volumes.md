@@ -1,6 +1,6 @@
 # Volumes and Kortix Files
 
-**Sandport v1.0.0 · Linux and Docker**
+**Sandport v1.1.0 · Linux and Docker**
 
 Use a private volume for a session's `/workspace`. Use a shared volume for project Files and personal folders. Both keep data on the Docker host after a sandbox is deleted. The local backend only preserves its own sandbox workspace.
 
@@ -12,6 +12,12 @@ Use a private volume for a session's `/workspace`. Use a shared volume for proje
 | A read-only folder | Use the same shared volume | Add `"read_only":true` to a node mount |
 
 A block workspace is an ordinary local directory with one sandbox attachment at a time. Stopped sandboxes keep their claims. Sandport rejects a node mount of a block workspace. It does not emulate VM disks, Git synchronization, per-mount copies or conflict merges. On a shared volume, changes are immediately visible to other mounts. Kortix decides which folders each person may mount. Anyone with the Sandport key can read the entire volume.
+
+## Find a volume
+
+Sandport v1.1.0 supports authenticated `GET /v1/volumes?limit=50` on Docker, gVisor and Podman. The response has a `volumes` array ordered by name, including detached volumes. Pass the returned `next_cursor` as `before` until the cursor is null. The default limit is 50 and the maximum is 200. The list reads metadata only. Fetch an individual volume for current usage.
+
+The [optional dashboard](../dashboard/README.md) uses `?paginated=true&limit=50&offset=0` for numbered pages with `rows`, `total` and `has_more`. The v1.0.0 server supports lookup by name. On that version the dashboard discovers names from sandbox mounts, and you can enter the name of a detached volume directly.
 
 ## Try it in isolation
 

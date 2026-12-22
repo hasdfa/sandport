@@ -1,9 +1,11 @@
 mod exec;
 mod files;
 mod search;
+mod session;
 mod watch;
 
 pub(crate) use exec::is_helper;
+pub(crate) use session::{Sessions, serve_session};
 
 use crate::{ApiError, Result, err, query, read_json, unsupported};
 use axum::{
@@ -214,23 +216,29 @@ pub fn serve() -> io::Result<()> {
     }
     let op: Operation = serde_json::from_slice(&input)?;
     drop(input);
+    if op.op == "watch" {
+        return watch::serve(&op);
+    }
+    let reply = reply(&op)?;
+    let mut out = BufWriter::new(io::stdout().lock());
+    serde_json::to_writer(&mut out, &reply)?;
+    out.flush()
+}
+
+fn reply(op: &Operation) -> io::Result<Value> {
     let result = match op.op.as_str() {
         "exec" | "exec_env" => tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(exec::run(&op)),
-        "watch" => return watch::serve(&op),
-        "find" | "grep" | "replace" => search::run(&op),
-        _ => files::run(&op),
+            .block_on(exec::run(op)),
+        "find" | "grep" | "replace" => search::run(op),
+        _ => files::run(op),
     };
-    let reply = result.unwrap_or_else(|e| {
+    Ok(result.unwrap_or_else(|e| {
         serde_json::json!({
             "Status":e.status, "Body":{"code":e.code,"error":e.message}, "Data":null, "Total":0
         })
-    });
-    let mut out = BufWriter::new(io::stdout().lock());
-    serde_json::to_writer(&mut out, &reply)?;
-    out.flush()
+    }))
 }
 
 fn response(op: &Operation, output: &[u8]) -> Result<Response> {
@@ -263,6 +271,7 @@ pub async fn run(
     mut cmd: Command,
     token: CancellationToken,
     mut op: Operation,
+    session: Option<(Sessions, String)>,
 ) -> Result<Response> {
     if token.is_cancelled() {
         return Err(err(409, "sandbox_not_running", "Operation canceled"));
@@ -271,6 +280,22 @@ pub async fn run(
     op.data = None;
     if input.len() > WIRE_LIMIT {
         return Err(err(413, "payload_too_large", "Guest request too large"));
+    }
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_millis(op.timeout_ms.max(30_000) + 5000);
+    let interrupted = || err(504, "timeout", "Guest operation did not complete");
+    if op.op != "watch"
+        && let Some((sessions, name)) = session
+    {
+        let response = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(interrupted()),
+            _ = tokio::time::sleep_until(deadline) => return Err(interrupted()),
+            result = sessions.request(&name, &op, &input) => result?,
+        };
+        if let Some(response) = response {
+            return Ok(response);
+        }
     }
     let mut child = cmd
         .kill_on_drop(true)
@@ -296,13 +321,11 @@ pub async fn run(
         }
         Ok(())
     };
-    let timeout = Duration::from_millis(op.timeout_ms.max(30_000) + 5000);
-    let interrupted = || err(504, "timeout", "Guest operation did not complete");
     // Dropping the child also terminates it if the HTTP request is canceled.
     let status = tokio::select! {
         biased;
         _ = token.cancelled() => return Err(interrupted()),
-        _ = tokio::time::sleep(timeout) => return Err(interrupted()),
+        _ = tokio::time::sleep_until(deadline) => return Err(interrupted()),
         result = async { tokio::try_join!(write, read, child.wait()) } => result.map_err(|_| failed())?.2,
     };
     if !status.success() {
@@ -376,7 +399,7 @@ mod tests {
         let token = CancellationToken::new();
         let mut cmd = Command::new("/bin/sleep");
         cmd.arg("15");
-        let task = tokio::spawn(run(cmd, token.clone(), Operation::default()));
+        let task = tokio::spawn(run(cmd, token.clone(), Operation::default(), None));
         tokio::time::sleep(Duration::from_millis(50)).await;
         token.cancel();
         let result = tokio::time::timeout(Duration::from_secs(2), task)

@@ -46,7 +46,7 @@ jobs:
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           gh release view "$TAG" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease' | grep -qx false
-          gh release download "$TAG" -p 'sandport-*-unknown-linux-musl.tar.gz' -p SHA256SUMS -D dist/image
+          gh release download "$TAG" -p 'sandport-v*-unknown-linux-musl.tar.gz' -p SHA256SUMS -D dist/image
           echo "REVISION=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" >> "$GITHUB_ENV"
       - name: Build and test the native image
         run: |

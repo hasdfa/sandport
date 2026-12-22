@@ -1,21 +1,25 @@
-Sandport v1.0.0 brings interactive development and operations tools to the single Rust executable. Use Docker for a private Kortix deployment or local Linux namespaces for trusted offline development. SQLite is the default, with PostgreSQL available by configuration.
+Sandport v1.1.0 adds an optional web dashboard, a volume inventory and new controls for local Docker. The sandbox server still runs as one Linux executable with SQLite by default or PostgreSQL by configuration.
 
-## What changed since v0.6.0
+## What changed since v1.0.0
 
-- Open a WebSocket terminal, run background jobs, stream logs and send input or signals.
-- Find, search, replace and watch guest files. Update the environment for future commands.
-- Patch a ready template with up to four uploaded files and keep the original image available.
-- Inspect activity, resource usage and container logs through the API or built-in CLI.
-- Try experimental rootless Podman, gVisor or remote Docker over SSH. See the [backend requirements](https://github.com/hasdfa/sandport/blob/v1.0.0/docs/operations.md#choose-one-backend).
+- Manage sandboxes in a private [operator dashboard](https://github.com/hasdfa/sandport/blob/v1.1.0/dashboard/README.md). Open a terminal, edit text files, inspect logs and monitor resource usage. The dashboard runs separately and keeps the Sandport key on the server.
+- Find attached and detached volumes with [`GET /v1/volumes`](https://github.com/hasdfa/sandport/blob/v1.1.0/docs/volumes.md#find-a-volume). The Platinum SDK can page through the results.
+- Local Docker reuses Engine connections and guest channels for commands and files. Docker events update sandbox state. Metrics refresh on demand, with `ts` indicating the sample time. Keep the Docker CLI installed. Set `SANDPORT_DOCKER_CLI=1` to use the previous transport.
+- Optionally reserve one single-use default sandbox with `--warm-pool 1` or assign a dedicated private bridge range with `--docker-subnet`. Both are off by default. Review [capacity and networking requirements](https://github.com/hasdfa/sandport/blob/v1.1.0/docs/operations.md#tune-local-docker) first.
 
-## Install or upgrade
+## Install
 
-Download the static Linux archive for your architecture and `SHA256SUMS`. Follow the [quick start](https://hasdfa.github.io/sandport/#quick-start) to verify and run it.
+Download the archive for your Linux architecture and verify it against [SHA256SUMS](https://github.com/hasdfa/sandport/releases/download/v1.1.0/SHA256SUMS). Extract each component in its own directory.
 
-**Upgrading from v0.6.0** requires a maintenance window. Stop running and paused containers through the API, stop Sandport and take a verified offline backup with the previous executable. Preserve the paths, key, backend and database. Keep the old binary and archive for rollback. See the [upgrade procedure](https://github.com/hasdfa/sandport/blob/v1.0.0/docs/operations.md#upgrade-v060-to-v100).
+| Component | Linux x86-64 | Linux ARM64 |
+| --- | --- | --- |
+| [Server quick start](https://hasdfa.github.io/sandport/#quick-start) | [Server archive](https://github.com/hasdfa/sandport/releases/download/v1.1.0/sandport-v1.1.0-x86_64-unknown-linux-musl.tar.gz) | [Server archive](https://github.com/hasdfa/sandport/releases/download/v1.1.0/sandport-v1.1.0-aarch64-unknown-linux-musl.tar.gz) |
+| [Optional dashboard](https://github.com/hasdfa/sandport/blob/v1.1.0/dashboard/README.md#prebuilt-linux-archive) | [Dashboard archive](https://github.com/hasdfa/sandport/releases/download/v1.1.0/sandport-dashboard-v1.1.0-x86_64-unknown-linux-musl.tar.gz) | [Dashboard archive](https://github.com/hasdfa/sandport/releases/download/v1.1.0/sandport-dashboard-v1.1.0-aarch64-unknown-linux-musl.tar.gz) |
 
-## Compatibility
+The [server image](https://hasdfa.github.io/sandport/#container) is `ghcr.io/hasdfa/sandport:1.1.0`. The dashboard archive includes its web assets. Keep both services private on a dedicated host for trusted projects. Every dashboard operator can run commands.
 
-The [checklist](https://github.com/hasdfa/sandport/blob/v1.0.0/docs/compatibility.csv) describes 76 supported or partially supported Docker operations and 39 for local Linux. Automated checks use the official Platinum SDK 0.13.7. The [isolated Kortix agent check](https://github.com/hasdfa/sandport/tree/v1.0.0/tests/kortix) covered a scripted tool call, a real local Qwen3 reply, and workspace and transcript recovery.
+## Upgrade and compatibility
 
-Keep the API private on a dedicated host for trusted projects. Full CompanyOS UI coverage, hostile multi-tenant isolation, Firecracker and durable VM snapshots remain outside this release.
+**Before upgrading**, stop running and paused containers through the API, stop Sandport and make a verified offline backup with the old executable. Preserve the absolute paths, key, backend and database. Follow the [upgrade and rollback guide](https://github.com/hasdfa/sandport/blob/v1.1.0/docs/operations.md#upgrade-to-v110).
+
+The [compatibility checklist](https://github.com/hasdfa/sandport/blob/v1.1.0/docs/compatibility.csv) covers 77 supported or partially supported Docker operations and 39 for local Linux. Automated client checks use Platinum SDK 0.13.7. Sandport shares the host kernel and does not provide microVM isolation or durable RAM snapshots.

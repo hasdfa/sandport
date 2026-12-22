@@ -320,6 +320,75 @@ impl Volumes {
         Ok(out)
     }
 
+    async fn list(&self, q: HashMap<String, String>) -> Result<Response> {
+        let number = |key: &str, default| {
+            q.get(key)
+                .map_or(Ok(default), |s| s.parse::<usize>().map_err(|_| invalid()))
+        };
+        let limit = number("limit", 50)?;
+        let offset = number("offset", 0)?;
+        let paginated = q.get("paginated").is_some_and(|s| s == "true");
+        let before = q.get("before").cloned().unwrap_or_default();
+        if !(1..=200).contains(&limit)
+            || (!before.is_empty() && (!valid_name(&before) || paginated || offset != 0))
+        {
+            return Err(invalid());
+        }
+
+        let dir = self.dir.clone();
+        let end = offset.saturating_add(limit);
+        let (names, total) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut names = BTreeSet::new();
+            let mut total = 0;
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if name <= before || !valid_name(&name) || !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                match fs::symlink_metadata(entry.path().join("id")) {
+                    Ok(meta) if meta.is_file() => (),
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                }
+                total += 1;
+                names.insert(name);
+                if names.len() > end {
+                    names.pop_last();
+                }
+            }
+            Ok((names, total))
+        })
+        .await
+        .map_err(|_| storage_error())??;
+        let more = total > end;
+        let cursor = more.then(|| names.last().cloned()).flatten();
+        let mut rows = Vec::new();
+        for name in names.into_iter().skip(offset) {
+            let _guard = self.lock(&name).await;
+            let store = self.clone();
+            let row = tokio::task::spawn_blocking(move || {
+                store.lookup(&name)?.map(|v| v.summary(&name)).transpose()
+            })
+            .await
+            .map_err(|_| storage_error())??;
+            if let Some(row) = row {
+                rows.push(row);
+            }
+        }
+        if paginated {
+            Ok(Json(
+                json!({"rows":rows,"limit":limit,"offset":offset,"total":total,"has_more":more}),
+            )
+            .into_response())
+        } else {
+            Ok(Json(json!({"volumes":rows,"next_cursor":cursor})).into_response())
+        }
+    }
+
     pub async fn handle(&self, req: Request, busy: bool) -> Result<Response> {
         let path = req
             .uri()
@@ -327,6 +396,9 @@ impl Volumes {
             .strip_prefix("/v1/volumes")
             .ok_or_else(unsupported)?;
         let method = req.method().as_str().to_string();
+        if method == "GET" && path.is_empty() {
+            return self.list(query(&req)).await;
+        }
         let create = method == "POST" && path.is_empty();
         let tail = path.strip_prefix('/').unwrap_or_default();
         if method == "GET" && tail == "limits" {

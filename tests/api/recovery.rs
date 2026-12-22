@@ -63,7 +63,9 @@ esac
         fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
     }
     Server::start_with(dir, "docker", |cmd| {
-        cmd.env("PATH", dir.path()).args(["--max-sandboxes", "2"]);
+        cmd.env("SANDPORT_DOCKER_CLI", "1")
+            .env("PATH", dir.path())
+            .args(["--max-sandboxes", "2"]);
         if live {
             cmd.arg("--live-mounts");
         }

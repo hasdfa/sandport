@@ -151,6 +151,32 @@ async fn local_docker_refuses_remote_overrides_and_unsafe_ssh_contexts() {
 }
 
 #[tokio::test]
+async fn volume_inventory_is_authenticated_and_backend_specific() {
+    for (backend, expected) in [("gvisor", 200), ("docker-remote", 501)] {
+        let dir = TempDir::new().unwrap();
+        fixture(&dir, backend);
+        let server = Server::start_with(&dir, backend, |cmd| configure(cmd, &dir, backend)).await;
+        let url = server.base.replace("/sandboxes", "/volumes");
+        let request = || axum::http::Request::get(&url);
+        assert_eq!(server.send(request(), "").await.status(), 401);
+        let reply = server
+            .send(
+                request().header("authorization", format!("Bearer {}", server.key)),
+                "",
+            )
+            .await;
+        assert_eq!(reply.status(), expected);
+        assert_eq!(reply.headers()["cache-control"], "no-store");
+        if expected == 200 {
+            assert_eq!(
+                super::decode(&reply),
+                serde_json::json!({"volumes":[],"next_cursor":null})
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn gvisor_refuses_a_mismatched_runtime_before_start() {
     let dir = TempDir::new().unwrap();
     fixture(&dir, "gvisor");

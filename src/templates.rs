@@ -119,10 +119,7 @@ pub struct Templates {
 }
 
 async fn available(image: &str) -> bool {
-    !image.is_empty()
-        && docker(&["image", "inspect", "--format", "{{.Id}}", "--", image])
-            .await
-            .is_ok()
+    crate::backend::image_available(image).await
 }
 
 fn image_name(id: &str) -> String {

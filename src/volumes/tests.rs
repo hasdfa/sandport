@@ -190,6 +190,56 @@ async fn json_call(store: &Volumes, req: Request, status: u16) -> Value {
 }
 
 #[tokio::test]
+async fn inventory_pages_unmounted_volumes_without_scanning_guest_files() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let (dir, store) = fixture();
+    let list = |q: &str| {
+        Request::get(format!("/v1/volumes{q}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        json_call(&store, list(""), 200).await,
+        json!({"volumes":[],"next_cursor":null})
+    );
+    let drive = store.create("project", false).unwrap();
+    let workspace = store.create("account", true).unwrap();
+    // A usage walk would reject this filename.
+    fs::write(drive.root.join(OsStr::from_bytes(b"\xff")), []).unwrap();
+    symlink(drive.parent(), dir.path().join("link")).unwrap();
+    fs::create_dir(dir.path().join("empty")).unwrap();
+    let _staged = tempfile::tempdir_in(dir.path()).unwrap();
+    let first = json_call(&store, list("?limit=1"), 200).await;
+    assert_eq!(
+        first["volumes"],
+        json!([workspace.summary("account").unwrap()])
+    );
+    assert_eq!(first["next_cursor"], "account");
+    let next = json_call(&store, list("?limit=1&before=account"), 200).await;
+    assert_eq!(next["volumes"][0]["id"], drive.id);
+    assert_eq!(next["volumes"][0]["type"], "sharedfs");
+    assert!(next["volumes"][0].get("usage").is_none());
+    assert!(next["next_cursor"].is_null());
+    let page = json_call(&store, list("?paginated=true&limit=1&offset=1"), 200).await;
+    assert_eq!(
+        page,
+        json!({"rows":next["volumes"],"offset":1,"limit":1,"total":2,"has_more":false})
+    );
+    let page = json_call(&store, list("?paginated=true&limit=1"), 200).await;
+    assert_eq!(page["has_more"], true);
+    assert_eq!(page["rows"][0]["type"], "block");
+    for q in [
+        "?limit=0",
+        "?limit=201",
+        "?offset=-1",
+        "?before=../bad",
+        "?before=account&paginated=true",
+    ] {
+        call(&store, list(q), 400).await;
+    }
+}
+
+#[tokio::test]
 async fn named_block_workspace_and_legacy_drives_reopen_with_their_mount_type() {
     let (_temp, store) = fixture();
     let create = || {

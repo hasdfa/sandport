@@ -1,4 +1,4 @@
-# Operate Sandport v1.0.0
+# Operate Sandport v1.1.0
 
 Use a dedicated Linux host for trusted projects. Run one Sandport process per data directory and database. **Keep the API private.** Anyone with `SANDPORT_KEY` can run commands, read files and control all managed sandboxes. Sandport provides a [subset of the Platinum API](compatibility.csv). It offers no hostile-tenant isolation guarantee, microVMs or durable RAM snapshots.
 
@@ -53,6 +53,17 @@ Health reports the selected backend even if the image is unavailable. Use the [w
 
 Internal bridges can reach host services. Filter host access, private networks and cloud metadata before enabling `--internet`. Podman uses pasta for egress. Enable `--builds` only for trusted inputs. Builds use the builder's own network and isolation settings, including under gVisor. Monitor disk space independently. [Volume quotas](volumes.md) cover API writes and exclude guest writes, staging and history.
 
+## Tune local Docker
+
+The Docker backend reuses connections to the local Engine Unix socket. It keeps one guest channel per active sandbox for commands and non-streaming file operations. Overlapping requests can open independent channels. Maintenance retires idle channels after 30 seconds. Keep the Docker CLI installed for terminals, background processes, file watches, builds and compatibility with older helpers. Set `SANDPORT_DOCKER_CLI=1` to use the previous CLI transport. The two options below require the Engine API.
+
+- **Bridge capacity.** Each sandbox needs its own network, even when stopped. If creation returns `503 network_capacity`, delete unneeded sandboxes or set `--docker-subnet` to an unused, dedicated private IPv4 range with a prefix between `/16` and `/28`. Sandport allocates one `/29` per bridge, so a `/24` holds up to 32. Check for conflicts with Docker, host routes, VPNs and other networks before assigning a range. This option affects new bridges only.
+- **Prewarming.** Set `--warm-pool 1` to keep one unused default sandbox running when capacity permits. The default is zero. Each spare reserves one sandbox, two CPUs, 4096 MiB and a bridge. It runs the configured image with the idle helper. This requires the `default` template name and excludes `--live-mounts`. Requests with custom resource sizes, environment variables, mounts, templates or different networking provision normally. Sandport may discard a spare to make room. Use an immutable image reference or restart the service after changing an image tag.
+
+`GET /v1/diagnostics` includes the pool target and ready count. Reservations include spares. User inventories exclude them. A claimed sandbox is never reused. Sandport deletes unused spares on graceful shutdown and reconciles leftovers on the next startup.
+
+Docker events refresh sandbox state. While connected, reads can reuse an inspection for up to two seconds. Lifecycle changes and private previews check Docker directly. A separate maintenance pass reconciles state every ten seconds. The first running metrics request waits for a sample. While a sandbox has been queried within the past 15 seconds, a background collector refreshes it roughly every three seconds. Check `ts` for the sample time. Samples expire after ten seconds or a sandbox state change.
+
 ## Back up and restore offline
 
 Suspend clients, builds and all writers. Stop running and paused sandboxes through the API, then stop Sandport with SIGTERM and wait for exit. Stopping Sandport alone leaves containers running and suspends the idle and expiration sweeps. Keep the original `SANDPORT_DATABASE_URL` available for PostgreSQL backup.
@@ -75,34 +86,38 @@ Back up first. Keep the same backend and persistent data path. Set `SANDPORT_DAT
 
 On startup Sandport imports SQLite rows transactionally and pairs the directory with the database. Confirm `sandport doctor` reports `postgres`. A lost session stops the server. Repair connectivity before restarting. The original SQLite copy becomes stale. To return to SQLite, restore a current offline archive and unset the URL. To restore into PostgreSQL, supply a fresh empty database.
 
-## Upgrade v0.6.0 to v1.0.0
+## Upgrade to v1.1.0
 
-1. Retain the old binary and configuration. Stage the verified new binary separately. Check the Docker endpoint rules above. Keep the backend, database, key and absolute paths unchanged. Schedule database migration separately.
-2. Block client traffic and finish writes. Use the staged v1 CLI against the running v0.6.0 API. Record active IDs and follow `has_more` by increasing the list offset. A paused sandbox reports `stopped` with `memory_saved` true. Set `SID` to each running or paused ID in turn.
+Schedule a maintenance window. The examples below assume the previous server is v1.0.0. For a v0.6.0 server, follow the same sequence using the legacy backup commands below.
+
+1. Keep the old binary and configuration. [Verify the new server archive](../README.md#1-download-and-verify) and stage the executable separately as `./sandport-1.1.0`. Keep the backend, database, service key, image and absolute paths unchanged. Schedule any database migration separately.
+2. Block client traffic, stop the optional dashboard and finish writes. Use the staged CLI against the running server. Record active IDs and follow `has_more` by increasing the list offset. A paused sandbox reports `stopped` with `memory_saved` true. Set `SID` to each running or paused ID in turn.
 
    ```bash
-   ./sandport-1.0.0 list --limit 200 --offset 0
-   ./sandport-1.0.0 stop "$SID" &&
-   ./sandport-1.0.0 inspect "$SID"
+   ./sandport-1.1.0 list --limit 200 --offset 0
+   ./sandport-1.1.0 stop "$SID" &&
+   ./sandport-1.1.0 inspect "$SID"
    ```
 
    Confirm `state` is `stopped` and `memory_saved` is false. **Stop Docker sandboxes through the API before replacing the binary.** Running containers retain the old helper mount. A full stop and start refreshes it. Leave Docker Engine available.
-3. Stop Sandport and wait for exit. Make and verify a pre-upgrade backup with the retained v0.6.0 binary.
+3. Stop Sandport and wait for exit. Make and verify a pre-upgrade backup with the retained binary. Use your actual data directory and an unused archive path. Keep the original PostgreSQL URL set if applicable.
 
    ```bash
-   ./sandport-0.6.0 --data /var/lib/sandport --backup ./before-v1.tar &&
-   ./sandport-0.6.0 --verify-backup ./before-v1.tar
+   ./sandport-1.0.0 backup ./before-v1.1.tar --data /var/lib/sandport &&
+   ./sandport-1.0.0 verify-backup ./before-v1.1.tar
    ```
 
-4. Replace the executable atomically at the original path and restart Sandport with the existing settings. Check `sandport --version` and `sandport doctor`. Use `sandport start "$SID"` for one previously active sandbox. Verify a command, a known workspace file and any required agent before starting the rest and reopening traffic.
+   For v0.6.0 use `./sandport-0.6.0 --data /var/lib/sandport --backup ./before-v1.1.tar` followed by `./sandport-0.6.0 --verify-backup ./before-v1.1.tar`.
+4. Replace the executable atomically at the original path and restart with the existing settings. For the [GHCR image](../README.md#run-sandport-as-a-docker-image), recreate the controller with the v1.1.0 image, the original directory mount and the same key. Check `sandport --version` and `sandport doctor`. Use `sandport start "$SID"` for one previously active sandbox. Verify a command, a known workspace file and any required agent before starting the rest and reopening traffic.
+5. Install the [optional dashboard](../dashboard/README.md#prebuilt-linux-archive) separately. Leave the warm pool and custom subnet disabled until the upgraded service has been verified.
 
 ## Roll back
 
-Suspend writes again, stop the sandboxes through the API and stop Sandport. Preserve the v1 data separately. Account for any active host mounts before moving a data tree. Restore the original executable and configuration. Use **v0.6.0** to restore its own pre-upgrade archive to the original, now empty or absent data path.
+Suspend writes again, stop sandboxes through the API and stop Sandport. Preserve the v1.1.0 data separately. Account for active host mounts before moving a data tree. Restore the original executable and configuration. Use the previous binary to restore its own pre-upgrade archive to the original, now empty or absent data path.
 
 ```bash
-./sandport-0.6.0 --verify-backup ./before-v1.tar &&
-./sandport-0.6.0 --data /var/lib/sandport --restore ./before-v1.tar
+./sandport-1.0.0 verify-backup ./before-v1.1.tar &&
+./sandport-1.0.0 restore ./before-v1.1.tar --data /var/lib/sandport
 ```
 
-Select SQLite or a fresh PostgreSQL database as described above. Restart v0.6.0, check the inventory and verify a restored file before resuming clients. The archive restores data to backup time. Reconcile later writes and any containers created, changed or deleted after the backup separately.
+For v0.6.0 verify with `--verify-backup` and restore with `./sandport-0.6.0 --data /var/lib/sandport --restore ./before-v1.1.tar`. Select SQLite or a fresh PostgreSQL database as described above. Restart the previous version, check the inventory and verify a restored file before resuming clients. The archive restores data to backup time. Reconcile later writes and any containers created, changed or deleted after the backup separately.

@@ -46,7 +46,7 @@ async fn bad_configuration_cannot_print_secrets_or_silently_select_sqlite() {
     assert_eq!(diagnostics(&server).await["database"], "sqlite");
 }
 
-async fn diagnostics(server: &Server) -> serde_json::Value {
+pub(super) async fn diagnostics(server: &Server) -> serde_json::Value {
     let url = server.base.replace("/sandboxes", "/diagnostics");
     assert_eq!(server.send(Request::get(&url), "").await.status(), 401);
     let res = server
@@ -65,14 +65,16 @@ async fn diagnostics(server: &Server) -> serde_json::Value {
 async fn rejects_reservations_before_trying_to_allocate_any_docker_resources() {
     let dir = TempDir::new().unwrap();
     let server = Server::start_with(&dir, "docker", |cmd| {
-        cmd.env("PATH", dir.path()).args([
-            "--max-cpu",
-            "1",
-            "--max-memory-mb",
-            "512",
-            "--disk-quota-gb",
-            "2",
-        ]);
+        cmd.env("SANDPORT_DOCKER_CLI", "1")
+            .env("PATH", dir.path())
+            .args([
+                "--max-cpu",
+                "1",
+                "--max-memory-mb",
+                "512",
+                "--disk-quota-gb",
+                "2",
+            ]);
     })
     .await;
     for body in [

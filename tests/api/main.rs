@@ -2,6 +2,7 @@ mod backends;
 mod database;
 mod local;
 mod operator;
+mod performance;
 mod processes;
 mod recovery;
 mod search;

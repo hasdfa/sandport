@@ -35,6 +35,17 @@ async function server(bin, dir, check) {
 }
 
 async function conformance(client) {
+  if (backend === "docker") {
+    await client.volumes.create("workspace", { type: "block" })
+    await client.volumes.create("assets", { type: "sharedfs" })
+    const listed = []
+    for await (const volume of client.volumes.list({ limit: 1 })) {
+      listed.push([volume.name, volume.type])
+    }
+    assert.deepEqual(listed, [["assets", "sharedfs"], ["workspace", "block"]])
+    await client.volumes.delete("assets")
+    await client.volumes.delete("workspace")
+  }
   const sbx = await client.sandboxes.create({
     template: "default", env: { COLOR: "blue", REMOVE: "old" }, ttl_seconds: 300,
   }, { waitForRunning: true })
@@ -115,6 +126,7 @@ async function upgrade(old) {
 }
 
 async function dockerUpgrade(old) {
+  const legacy = execFileSync(old, ["--version"], { encoding: "utf8" }).trim() === "sandport 0.6.0"
   const data = join(root, "upgrade"), live = join(root, "sandport")
   await copyFile(old, live)
   let id
@@ -133,7 +145,11 @@ async function dockerUpgrade(old) {
       assert.ok(updated.env_var_keys.includes("KEEP") && updated.env_var_keys.includes("ADD"))
       assert.ok(!updated.env_var_keys.includes("REMOVE"))
       // The still-running container has the old helper mounted until the next stop/start.
-      await assert.rejects(sbx.exec("touch /workspace/wrong-helper"))
+      if (legacy) {
+        await assert.rejects(sbx.exec("touch /workspace/wrong-helper"))
+      } else {
+        assert.equal((await sbx.exec('echo "$KEEP-$REMOVE-$ADD"')).stdout, "first--third\n")
+      }
       await sbx.stop({ waitForStopped: true, memory: "discard" })
       await sbx.start({ waitForRunning: true })
       assert.equal(await sbx.files.exists("/workspace/wrong-helper"), false)
@@ -142,7 +158,7 @@ async function dockerUpgrade(old) {
       await sbx.delete()
     }
   })
-  console.log("Previous Docker helper rejected updated environment until container restart")
+  console.log("Docker helper upgrade and environment checks passed")
 }
 
 try {

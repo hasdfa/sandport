@@ -1,3 +1,6 @@
+mod events;
+mod metrics;
+mod pool;
 mod telemetry;
 
 use crate::{
@@ -115,9 +118,19 @@ pub struct Sandbox {
     failures: Vec<Value>,
     pub ip: String,
     #[serde(skip)]
+    pub(crate) generation: String,
+    #[serde(skip)]
+    pub(crate) inspected: Option<(std::time::Instant, u64)>,
+    #[serde(skip)]
+    metrics: Arc<metrics::Metrics>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) standby: bool,
+    #[serde(skip)]
     pub(crate) token: CancellationToken,
     #[serde(skip)]
     pub(crate) processes: crate::processes::Processes,
+    #[serde(skip)]
+    pub(crate) guest: guest::Sessions,
     #[serde(skip)]
     gate: Arc<Mutex<()>>,
 }
@@ -150,7 +163,7 @@ pub async fn load(c: &Config, volumes: &Volumes) -> Result<Boxes> {
     let mut boxes = Boxes::new();
     let mut rows = stream::iter(saved)
         .map(|mut b| async move {
-            if matches!(b.state.as_str(), "deleting" | "provisioning") {
+            if b.standby || matches!(b.state.as_str(), "deleting" | "provisioning") {
                 if b.cleanup_record(c).await.is_ok() {
                     return Ok(None);
                 }
@@ -175,6 +188,19 @@ pub async fn load(c: &Config, volumes: &Volumes) -> Result<Boxes> {
 }
 
 impl Sandbox {
+    pub(crate) fn set_generation(&mut self, generation: String) {
+        if self.generation != generation {
+            if !self.generation.is_empty() {
+                self.token.cancel();
+                self.guest = Default::default();
+                self.processes = Default::default();
+            }
+            self.generation = generation;
+            self.inspected = None;
+            self.metrics = Default::default();
+        }
+    }
+
     pub fn path(&self, c: &Config) -> PathBuf {
         c.dir.join("boxes").join(&self.id)
     }
@@ -191,7 +217,9 @@ impl Sandbox {
         } else if running && (self.state != "running" || self.token.is_cancelled()) {
             self.running();
         } else if !running {
+            self.metrics = Default::default();
             self.token.cancel();
+            self.guest = Default::default();
         }
     }
     fn view(&self, c: &Config) -> Value {
@@ -220,8 +248,11 @@ impl Sandbox {
     }
 
     fn running(&mut self) {
+        self.metrics = Default::default();
+        self.inspected = None;
         self.token.cancel();
         self.processes = Default::default();
+        self.guest = Default::default();
         self.token = CancellationToken::new();
         self.state = "running".into();
         self.started = now();
@@ -252,7 +283,10 @@ impl Sandbox {
         Ok(())
     }
     fn stopped(&mut self, paused: bool) {
+        self.metrics = Default::default();
+        self.inspected = None;
         self.token.cancel();
+        self.guest = Default::default();
         self.paused = paused;
         self.state = "stopped".into();
         self.ip.clear();
@@ -286,6 +320,7 @@ impl App {
             .lock()
             .await
             .get(sid)
+            .filter(|b| !b.standby)
             .ok_or_else(missing)?
             .gate
             .clone();
@@ -311,7 +346,7 @@ impl App {
             return b.ready();
         }
         if b.backend != "local" {
-            b.inspect().await?;
+            self.refresh(b, true).await?;
         }
         if resume && b.state != "running" {
             b.start().await?;
@@ -327,18 +362,28 @@ impl App {
         b.token.cancel();
         b.cleanup_record(&self.config).await?;
         self.boxes.lock().await.remove(&b.id);
+        if self.config.warm_pool > 0 {
+            self.pool_changed.notify_one();
+        }
         Ok(())
     }
 
     async fn maintain(&self, sid: &str) -> Result<()> {
         let (_lease, mut b) = self.checkout(sid).await?;
+        b.guest.expire_idle();
         let t = now();
         if matches!(b.state.as_str(), "deleting" | "provisioning")
             || (b.expires != 0 && t >= b.expires)
         {
             return self.remove(&mut b).await;
         }
-        let prior = (b.state.clone(), b.ip.clone(), b.paused, b.last);
+        let prior = (
+            b.state.clone(),
+            b.ip.clone(),
+            b.paused,
+            b.last,
+            b.generation.clone(),
+        );
         if b.backend != "local" {
             b.reconcile().await;
         }
@@ -347,17 +392,36 @@ impl App {
         {
             b.stop().await?;
         }
-        if prior != (b.state.clone(), b.ip.clone(), b.paused, b.last) {
+        if prior
+            != (
+                b.state.clone(),
+                b.ip.clone(),
+                b.paused,
+                b.last,
+                b.generation.clone(),
+            )
+        {
             self.publish(&b).await?;
         }
         Ok(())
     }
 
     pub async fn sweep(&self) {
-        let ids = self.boxes.lock().await.keys().cloned().collect::<Vec<_>>();
+        let ids = self
+            .boxes
+            .lock()
+            .await
+            .values()
+            .map(|b| (b.id.clone(), b.standby))
+            .collect::<Vec<_>>();
         stream::iter(ids)
-            .for_each_concurrent(4, |sid| async move {
-                if let Err(e) = self.maintain(&sid).await
+            .for_each_concurrent(4, |(sid, standby)| async move {
+                let result = if standby {
+                    self.maintain_spare(&sid).await
+                } else {
+                    self.maintain(&sid).await
+                };
+                if let Err(e) = result
                     && e.status != 404
                 {
                     eprintln!(
@@ -478,7 +542,8 @@ impl App {
         {
             let boxes = self.boxes.lock().await;
             unique(&boxes, &input.name, "")?;
-            if boxes.len() >= c.limits.max_sandboxes as usize {
+            if boxes.len() >= c.limits.max_sandboxes as usize && !boxes.values().any(|b| b.standby)
+            {
                 return Err(err(409, "capacity", "Sandbox limit reached"));
             }
             for m in input.volumes.values() {
@@ -550,39 +615,38 @@ impl App {
             failures: mounts.failures,
             ..Default::default()
         };
+        let internet = c.internet && input.allow_internet_access.unwrap_or(true);
+        let warm = self
+            .admit(
+                &mut b,
+                env.is_empty() && input.volumes.is_empty() && internet == c.internet,
+            )
+            .await?;
+        let sid = b.id.clone();
         let _lease = b.gate.clone().lock_owned().await;
-        {
-            let boxes = self.boxes.lock().await;
-            let cpu = b.cpu as u64 + boxes.values().map(|b| u64::from(b.cpu)).sum::<u64>();
-            let ram = b.ram as u64 + boxes.values().map(|b| u64::from(b.ram)).sum::<u64>();
-            if (c.limits.max_cpu > 0 && cpu > u64::from(c.limits.max_cpu))
-                || (c.limits.max_memory_mb > 0 && ram > u64::from(c.limits.max_memory_mb))
-            {
-                return Err(err(
-                    409,
-                    "capacity",
-                    "Host CPU or memory reservation exceeded",
-                ));
-            }
-        }
         if c.limits.disk_quota_gb > 0 {
             crate::backend::check_quota_driver().await?;
         }
         // Persist intent before creating any external resources.
         self.publish(&b).await?;
+        if warm.is_some() {
+            self.pool_changed.notify_one();
+        }
         drop(admission);
         let image = t.map_or(c.image.as_str(), |t| t.image.as_str());
         let entry = t.map_or("", |t| t.entrypoint.as_str());
-        let internet = c.internet && input.allow_internet_access.unwrap_or(true);
         let result = async {
-            fs::create_dir_all(b.path(c).join("workspace"))?;
-            if b.live_mounts {
-                mounts::prepare(c, &self.volumes, &b, &mut mounts.args).await?;
+            if warm.is_none() {
+                fs::create_dir_all(b.path(c).join("workspace"))?;
+                if b.live_mounts {
+                    mounts::prepare(c, &self.volumes, &b, &mut mounts.args).await?;
+                }
+                b.boot(c, image, entry, &env, &mounts.args, internet)
+                    .await?;
             }
-            b.boot(c, image, entry, &env, &mounts.args, internet)
-                .await?;
-            if local {
+            if local || warm.is_some() {
                 b.running();
+                b.guest = warm.unwrap_or_default();
             }
             let exposed: Vec<_> = input
                 .expose
@@ -625,7 +689,10 @@ impl App {
         let mut all: Vec<_> = boxes
             .values()
             .filter(|b| {
-                keep("state", &b.state) && keep("runtime", &b.backend) && keep("name", &b.name)
+                !b.standby
+                    && keep("state", &b.state)
+                    && keep("runtime", &b.backend)
+                    && keep("name", &b.name)
             })
             .collect();
         all.sort_by_key(|b| (std::cmp::Reverse(b.created), &b.id));
@@ -661,13 +728,18 @@ impl App {
         if matches!(rest.first(), Some(&"exec") | Some(&"files")) {
             let resume = rest == ["exec"] && query(&req).get("resume").is_some_and(|s| s == "true");
             let mut op = guest::operation(req, &rest.join("/")).await?;
-            let (cmd, token) = {
+            let (cmd, token, session) = {
                 let (_lease, mut b) = self.checkout(sid).await?;
                 self.access(&mut b, resume).await?;
                 op.apply_env(&b.env_delta);
-                (b.command(c)?, b.token.clone())
+                let session = if b.backend == "docker" {
+                    Some((b.guest.clone(), b.container_target()?))
+                } else {
+                    None
+                };
+                (b.command(c)?, b.token.clone(), session)
             };
-            return guest::run(cmd, token, op).await;
+            return guest::run(cmd, token, op, session).await;
         }
         if let ["volumes", target] = rest
             && matches!(c.backend.as_str(), "docker" | "gvisor" | "podman")
@@ -692,11 +764,8 @@ impl App {
                     ["start" | "resume" | "restart" | "stop" | "archive" | "pause" | "expose"]
                 ))
         {
-            let before = (b.state.clone(), b.ip.clone(), b.paused);
-            b.inspect().await?;
-            if before != (b.state.clone(), b.ip.clone(), b.paused) {
-                self.publish(&b).await?;
-            }
+            self.refresh(&mut b, method == "GET" || rest == ["expose"])
+                .await?;
         }
         let _admission = if method == "PATCH" && rest.is_empty() {
             Some(self.admission.lock().await)
@@ -705,7 +774,10 @@ impl App {
         };
         let mut answer = None;
         match (method, rest) {
-            ("GET", ["metrics"]) => return Ok(Json(b.metrics().await?).into_response()),
+            ("GET", ["metrics"]) => {
+                drop(_lease);
+                return Ok(Json(b.metrics().await?).into_response());
+            }
             ("GET", ["logs"]) if b.backend != "local" => {
                 return Ok(Json(b.logs(&params).await?).into_response());
             }

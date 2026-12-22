@@ -3,6 +3,9 @@
 /dist/
 /target/
 /tests/sdk/node_modules/
+/dashboard/node_modules/
+/dashboard/dist/
+/dashboard/server/target/
 .env*
 *.key
 *.pem

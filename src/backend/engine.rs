@@ -1,4 +1,4 @@
-use super::docker;
+use super::{docker, http, network};
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
@@ -45,11 +45,34 @@ pub fn engine_command() -> Command {
     cmd
 }
 
-pub async fn configure(backend: &str, context: Option<&str>, dir: &Path) -> io::Result<()> {
+pub async fn configure(
+    backend: &str,
+    context: Option<&str>,
+    dir: &Path,
+    subnet: Option<&str>,
+) -> io::Result<()> {
+    let direct =
+        backend == "docker" && env::var_os("SANDPORT_DOCKER_CLI").as_deref() != Some("1".as_ref());
+    if subnet.is_some() && !direct {
+        return Err(io::Error::other(
+            "--docker-subnet requires the local Docker Engine API",
+        ));
+    }
     let selected = match backend {
         "local" => return Ok(()),
         "docker" | "gvisor" => {
             check_local_docker().await?;
+            if direct {
+                if let Some(subnet) = subnet {
+                    network::configure(subnet)?;
+                }
+                let host = env::var_os("DOCKER_HOST").unwrap_or_default();
+                let path = host
+                    .as_encoded_bytes()
+                    .strip_prefix(b"unix://")
+                    .unwrap_or(b"/var/run/docker.sock");
+                http::configure(std::os::unix::ffi::OsStrExt::from_bytes(path))?;
+            }
             Engine::Docker
         }
         "podman" => Engine::Podman,

@@ -1,4 +1,7 @@
 mod engine;
+pub(crate) mod http;
+mod network;
+mod runtime;
 
 use crate::{Config, Result, Sandbox, err};
 pub use engine::{configure, engine, engine_command};
@@ -51,11 +54,32 @@ pub async fn docker(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+pub(crate) async fn image_available(image: &str) -> bool {
+    if image.is_empty() {
+        return false;
+    }
+    if http::enabled() {
+        let name = percent_encoding::utf8_percent_encode(image, percent_encoding::NON_ALPHANUMERIC);
+        return http::get(&format!("/images/{name}/json")).await.is_ok();
+    }
+    docker(&["image", "inspect", "--format", "{{.Id}}", "--", image])
+        .await
+        .is_ok()
+}
+
 pub async fn check_quota_driver() -> Result<()> {
     // Docker's containerd snapshotter can accept --storage-opt size without enforcing it.
-    let driver = docker(&["info", "--format", "{{.Driver}} {{json .DriverStatus}}"]).await?;
-    if let Some(status) = driver.strip_prefix("overlay2 ")
-        && let Ok(rows) = serde_json::from_str::<Vec<[String; 2]>>(status)
+    let rows = if http::enabled() {
+        let data = http::get("/info").await?;
+        (data["Driver"] == "overlay2").then(|| data["DriverStatus"].clone())
+    } else {
+        let driver = docker(&["info", "--format", "{{.Driver}} {{json .DriverStatus}}"]).await?;
+        driver
+            .strip_prefix("overlay2 ")
+            .and_then(|s| serde_json::from_str(s).ok())
+    };
+    if let Some(rows) = rows
+        && let Ok(rows) = serde_json::from_value::<Vec<[String; 2]>>(rows)
         && rows
             .iter()
             .any(|[key, value]| key == "Backing Filesystem" && value == "xfs")
@@ -74,6 +98,14 @@ impl Sandbox {
         format!("sandport-{}", self.id)
     }
 
+    pub(crate) fn container_target(&self) -> Result<String> {
+        if http::enabled() {
+            let (id, _) = self.generation.split_once('@').ok_or_else(unavailable)?;
+            return Ok(id.to_owned());
+        }
+        Ok(self.container())
+    }
+
     fn local_command(&self, c: &Config, mode: &str) -> Result<Command> {
         let mut cmd = Command::new("/proc/self/exe");
         cmd.arg(mode)
@@ -89,11 +121,20 @@ impl Sandbox {
             return self.local_command(c, "--local");
         }
         let mut cmd = engine_command();
-        cmd.args(["exec", "-i", &self.container(), "/.sandport", "--guest"]);
+        cmd.args([
+            "exec",
+            "-i",
+            &self.container_target()?,
+            "/.sandport",
+            "--guest",
+        ]);
         Ok(cmd)
     }
 
     pub(crate) async fn container_env_keys(&self) -> Result<BTreeSet<String>> {
+        if http::enabled() {
+            return runtime::env_keys(self).await;
+        }
         let output = docker(&[
             "inspect", "--type", "container", "--format",
             r#"{{println (index .Config.Labels "sandport.id")}}{{range .Config.Env}}{{println (index (split . "=") 0)}}{{end}}"#,
@@ -107,6 +148,9 @@ impl Sandbox {
     }
 
     pub async fn inspect(&mut self) -> Result<()> {
+        if http::enabled() {
+            return runtime::inspect(self).await;
+        }
         let format = match self.backend.as_str() {
             "podman" => r#"{{index .Config.Labels "sandport.id"}} {{.State.Status}}"#,
             "gvisor" => {
@@ -179,12 +223,14 @@ impl Sandbox {
     pub async fn transition(&mut self, action: &str) -> Result<()> {
         let name = self.container();
         for attempt in 1..=2 {
-            let result = if action == "stop" {
-                docker(&["stop", "-t", "5", &name]).await
+            let result = if http::enabled() {
+                runtime::transition(self, action).await
+            } else if action == "stop" {
+                docker(&["stop", "-t", "5", &name]).await.map(drop)
             } else {
-                docker(&[action, &name]).await
+                docker(&[action, &name]).await.map(drop)
             };
-            // A lost CLI response can hide a completed transition. Consult Docker before retrying.
+            // A lost response can hide a completed transition. Consult Docker before retrying.
             for delay in [0, 100, 300] {
                 if delay != 0 {
                     tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -243,6 +289,10 @@ impl Sandbox {
                 ));
             }
             return Ok(());
+        }
+        if http::enabled() {
+            runtime::create(self, c, image, entry, env, mounts, internet).await?;
+            return self.start_container().await;
         }
         let name = self.container();
         let label = format!("sandport.id={}", self.id);
@@ -361,6 +411,9 @@ impl Sandbox {
     }
 
     pub async fn cleanup(&self) -> Result<()> {
+        if http::enabled() {
+            return runtime::cleanup(self).await;
+        }
         if self.backend != "local" {
             let name = self.container();
             for (kind, label) in [("container", ".Config.Labels"), ("network", ".Labels")] {

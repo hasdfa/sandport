@@ -1,8 +1,73 @@
 use super::{Sandbox, date, now};
 use crate::{Result, backend, docker, err};
+use futures_util::TryStreamExt;
 use serde_json::{Value, json};
 use std::{collections::HashMap, process::Stdio, time::Duration};
-use tokio::{io::AsyncReadExt, net::unix::pipe, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    net::unix::pipe,
+    time::timeout,
+};
+use tokio_util::io::StreamReader;
+
+const MAX: usize = 1 << 20;
+
+// Docker interleaves stdout and stderr with eight-byte frame headers on non-TTY containers.
+async fn read_logs(
+    mut rx: impl AsyncRead + Unpin,
+    framed: bool,
+    tail: usize,
+) -> std::io::Result<Value> {
+    let mut bytes = Vec::new();
+    let mut buf = [0; 16384];
+    let mut clipped = false;
+    let mut left = 0;
+    loop {
+        if framed && left == 0 {
+            let mut header = [0; 8];
+            if rx.read(&mut header[..1]).await? == 0 {
+                break;
+            }
+            rx.read_exact(&mut header[1..]).await?;
+            if !matches!(header[..4], [1 | 2, 0, 0, 0]) {
+                return Err(std::io::Error::other("Invalid Docker log frame"));
+            }
+            left = u32::from_be_bytes(header[4..].try_into().unwrap()) as usize;
+            if left == 0 {
+                continue;
+            }
+        }
+        let limit = if framed {
+            left.min(buf.len())
+        } else {
+            buf.len()
+        };
+        let n = rx.read(&mut buf[..limit]).await?;
+        if n == 0 {
+            if left > 0 {
+                return Err(std::io::Error::other("Incomplete Docker log frame"));
+            }
+            break;
+        }
+        if framed {
+            left -= n;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        if bytes.len() > MAX * 2 {
+            bytes.drain(..bytes.len() - MAX);
+            clipped = true;
+        }
+    }
+    let start = bytes.len().saturating_sub(MAX);
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    let mut lines = text.lines().rev().take(tail + 1).collect::<Vec<_>>();
+    let truncated = clipped || start > 0 || lines.len() > tail;
+    lines.truncate(tail);
+    lines.reverse();
+    Ok(
+        json!({"source":"app","sources":["app"],"path":"stdout/stderr","exists":true,"lines":lines,"truncated":truncated}),
+    )
+}
 
 fn mib(value: &str) -> Option<f64> {
     let v = value.trim();
@@ -27,7 +92,13 @@ impl Sandbox {
         let mut used = None;
         let mut limit = None;
         let mut disk = None;
-        if self.backend != "local" && !matches!(self.state.as_str(), "lost" | "unavailable") {
+        let mut ts = now();
+        if backend::http::enabled() && !matches!(self.state.as_str(), "lost" | "unavailable") {
+            let id = self.container_target()?;
+            let v = self.metrics.read(&id, self.state == "running").await?;
+            (ts, cpu, used, limit, disk) = (v.ts, v.cpu, v.used, v.limit, v.disk);
+        } else if self.backend != "local" && !matches!(self.state.as_str(), "lost" | "unavailable")
+        {
             let name = self.container();
             if self.state == "running" {
                 let format = if self.backend == "podman" {
@@ -57,7 +128,6 @@ impl Sandbox {
                 disk = bytes.parse::<u64>().ok().map(|n| n as f64 / 1048576.);
             }
         }
-        let ts = now();
         Ok(
             json!({"ts":date(ts),"state":self.state,"cpu_count":self.cpu,"mem_total_mb":self.ram,"disk_total_gb":self.disk,
             "created_at":date(self.created),"started_at":(self.started!=0).then(||date(self.started)),
@@ -80,7 +150,21 @@ impl Sandbox {
             .ok_or_else(|| err(400, "invalid_tail", "Use a tail between 1 and 2000"))?;
         let failed = || err(503, "logs_unavailable", "Container logs unavailable");
         let read = async {
-            let (tx, mut rx) = pipe::pipe()?;
+            if backend::http::enabled() {
+                let id = self
+                    .container_target()
+                    .map_err(|_| std::io::Error::other("No container"))?;
+                let path = format!(
+                    "/containers/{id}/logs?stdout=true&stderr=true&tail={}",
+                    tail + 1
+                );
+                let body = backend::http::stream(&path)
+                    .await
+                    .map_err(|_| std::io::Error::other("Docker logs unavailable"))?;
+                let stream = body.into_data_stream().map_err(std::io::Error::other);
+                return read_logs(StreamReader::new(stream), true, tail).await;
+            }
+            let (tx, rx) = pipe::pipe()?;
             let out = tx.into_blocking_fd()?;
             let mut child = backend::engine_command()
                 .args(["logs", "--tail", &(tail + 1).to_string(), &self.container()])
@@ -89,34 +173,11 @@ impl Sandbox {
                 .stderr(Stdio::from(out))
                 .kill_on_drop(true)
                 .spawn()?;
-            // A single log line can be larger than the requested window.
-            const MAX: usize = 1 << 20;
-            let mut bytes = Vec::new();
-            let mut buf = [0; 16384];
-            let mut clipped = false;
-            loop {
-                let n = rx.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                bytes.extend_from_slice(&buf[..n]);
-                if bytes.len() > MAX * 2 {
-                    bytes.drain(..bytes.len() - MAX);
-                    clipped = true;
-                }
-            }
+            let logs = read_logs(rx, false, tail).await?;
             if !child.wait().await?.success() {
                 return Err(std::io::Error::other("Log read failed"));
             }
-            let start = bytes.len().saturating_sub(MAX);
-            let text = String::from_utf8_lossy(&bytes[start..]);
-            let mut lines = text.lines().rev().take(tail + 1).collect::<Vec<_>>();
-            let truncated = clipped || start > 0 || lines.len() > tail;
-            lines.truncate(tail);
-            lines.reverse();
-            Ok(
-                json!({"source":"app","sources":["app"],"path":"stdout/stderr","exists":true,"lines":lines,"truncated":truncated}),
-            )
+            Ok(logs)
         };
         timeout(Duration::from_secs(10), read)
             .await
@@ -131,4 +192,13 @@ fn memory_units_are_not_interchangeable() {
     assert_eq!(mib("512KiB"), Some(0.5));
     assert_eq!(mib("1MB"), Some(1e6 / 1048576.));
     assert_eq!(mib("--"), None);
+}
+
+#[tokio::test]
+async fn docker_log_frames_keep_order_and_reject_truncated_output() {
+    let bytes = b"\x01\0\0\0\0\0\0\x04a\nb\n\x02\0\0\0\0\0\0\x02c\n";
+    let logs = read_logs(bytes.as_slice(), true, 2).await.unwrap();
+    assert_eq!(logs["lines"], json!(["b", "c"]));
+    assert_eq!(logs["truncated"], true);
+    assert!(read_logs(&bytes[..bytes.len() - 1], true, 2).await.is_err());
 }

@@ -39,7 +39,7 @@ POST,/v1/sandboxes/{id}/keys,No,No,No handler implementing this operation
 GET,/v1/sandboxes/{id}/keys,No,No,No handler implementing this operation
 DELETE,/v1/sandboxes/{id}/keys/{keyId},No,No,No handler implementing this operation
 GET,/v1/sandboxes/{id}/logs,Subset,No,Combined app output with a tail of up to 2000 lines or 1 MiB
-GET,/v1/sandboxes/{id}/metrics,Subset,Subset,Resource specification and available usage. Local live counters are null.
+GET,/v1/sandboxes/{id}/metrics,Subset,Subset,Resource specification and available usage. Docker samples include a timestamp. Local live counters are null.
 POST,/v1/sandboxes/{id}/migrate,No,No,No handler implementing this operation
 POST,/v1/sandboxes/{id}/move,No,No,No handler implementing this operation
 GET,/v1/sandboxes/{id}/network,No,No,No handler implementing this operation
@@ -99,7 +99,7 @@ POST,/v1/templates/{id}/derive,No,No,No handler implementing this operation
 POST,/v1/templates/{id}/materialize,No,No,No handler implementing this operation
 POST,/v1/templates/{id}/prepare,Subset,No,"Local region, ready images only"
 POST,/v1/volumes,Subset,No,Named local sharedfs or single-attachment block directory. Supports if_exists=open.
-GET,/v1/volumes,No,No,No handler implementing this operation
+GET,/v1/volumes,Subset,No,"Added in v1.1.0. Persistent volumes by name with limit and before. No usage scans, legacy volumes or organization limits."
 GET,/v1/volumes/limits,Subset,No,"32 mounts per sandbox, node sharing, 64 MiB direct uploads, 1 GiB batches and optional per-volume byte limit."
 POST,/v1/volumes/s3-credentials,No,No,No handler implementing this operation
 POST,/v1/volumes/sources/test,No,No,No handler implementing this operation

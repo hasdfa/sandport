@@ -42,6 +42,8 @@ struct App {
     boxes: Mutex<HashMap<String, Sandbox>>,
     // Reserve unique names and volume claims before doing slow backend work.
     admission: Mutex<()>,
+    events: std::sync::atomic::AtomicU64,
+    pool_changed: tokio::sync::Notify,
     lifecycle: TaskTracker,
     templates: Templates,
     volumes: Volumes,
@@ -149,6 +151,9 @@ fn main() -> io::Result<()> {
             if flag == "--guest" {
                 return guest::serve();
             }
+            if flag == "--guest-session" {
+                return guest::serve_session();
+            }
             if flag == "--idle" {
                 loop {
                     std::thread::park();
@@ -234,8 +239,14 @@ async fn serve(args: Args, key: String, database: String) -> io::Result<()> {
         volumes,
         boxes: Mutex::new(boxes),
         admission: Mutex::new(()),
+        events: Default::default(),
+        pool_changed: Default::default(),
         lifecycle: TaskTracker::new(),
     });
+    let events = tokio::spawn(app.clone().watch_events());
+    let metrics = tokio::spawn(app.clone().collect_metrics());
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let pool = tokio::spawn(app.clone().warm_pool(shutdown.clone()));
     let reap = app.clone();
     let sweep = tokio::spawn(async move {
         loop {
@@ -277,12 +288,21 @@ async fn serve(args: Args, key: String, database: String) -> io::Result<()> {
         _=app.config.store.disconnected()=>return Err(io::Error::other("Lost PostgreSQL session lock. Stopping Sandport")),
     };
     sweep.abort();
+    events.abort();
+    metrics.abort();
+    shutdown.cancel();
     let _ = sweep.await;
     app.lifecycle.close();
     let wait = tokio::time::timeout(Duration::from_secs(15), app.lifecycle.wait());
     let (drained, ()) = tokio::join!(wait, app.templates.drain());
     if drained.is_err() {
         eprintln!("{}", json!({"event":"lifecycle_drain_timeout"}));
+    }
+    if tokio::time::timeout(Duration::from_secs(30), pool)
+        .await
+        .is_err()
+    {
+        eprintln!("{}", json!({"event":"warm_pool_drain_timeout"}));
     }
     result
 }

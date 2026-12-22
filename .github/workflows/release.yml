@@ -16,15 +16,16 @@ jobs:
         include:
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
-            prior: 3c9b65e996f009e89b9bfed2dec0cdbca1430558c36d074ba0d55b140513e912
+            prior: 226052e38cb116e1b8442d4134b0ab4970eb437daf700f56471baf08fd7bb21e
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
-            prior: 274044dbdccac7cfdaf74f084b934c0fb7f248481f8312946b5267accdeec43c
+            prior: f612bb88f680d03bfa4646503384b1c15e9fb051595e19d2ca47a747562f1e3a
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     env:
       TARGET: ${{ matrix.target }}
       RUSTUP_TOOLCHAIN: 1.99.1
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -50,16 +51,16 @@ jobs:
       - name: Exercise Docker sandboxes and template builds
         run: |
           docker pull alpine:3.22
-          cargo test --locked --release --target "$TARGET" --test api -- --ignored docker_ --test-threads=1
+          cargo test --locked --release --target "$TARGET" --test api -- --ignored docker_ performance:: --test-threads=1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.5.0
-      - name: Verify the Platinum SDK and upgrade from v0.6.0
+      - name: Verify the Platinum SDK and upgrade from v1.0.0
         env:
           PRIOR_SHA256: ${{ matrix.prior }}
         run: |
-          prior="sandport-v0.6.0-$TARGET.tar.gz"
-          curl -fsSL --retry 3 "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.6.0/$prior" -o "$RUNNER_TEMP/old.tar.gz"
+          prior="sandport-v1.0.0-$TARGET.tar.gz"
+          curl -fsSL --retry 3 "https://github.com/$GITHUB_REPOSITORY/releases/download/v1.0.0/$prior" -o "$RUNNER_TEMP/old.tar.gz"
           echo "$PRIOR_SHA256  $RUNNER_TEMP/old.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/old.tar.gz" -C "$RUNNER_TEMP" sandport
           export SANDPORT_PREVIOUS_BIN="$RUNNER_TEMP/sandport"
@@ -70,10 +71,28 @@ jobs:
           else
             echo "::warning::Local SDK test requires unprivileged user and mount namespaces"
           fi
+      - name: Build and test the optional dashboard
+        working-directory: dashboard
+        run: |
+          bun install --ignore-scripts --frozen-lockfile
+          bun run typecheck
+          bun run lint
+          bun run build
+          cargo fmt --manifest-path server/Cargo.toml --check
+          cargo clippy --locked --manifest-path server/Cargo.toml --all-targets --target "$TARGET" -- -D warnings
+          cargo test --locked --manifest-path server/Cargo.toml --release --target "$TARGET"
+          cargo build --locked --manifest-path server/Cargo.toml --release --target "$TARGET"
+          binary="$CARGO_TARGET_DIR/$TARGET/release/sandport-dashboard"
+          version=$("$SANDPORT_BIN" --version)
+          [[ "$("$binary" --version)" == "sandport-dashboard ${version#sandport }" ]]
+          echo "DASHBOARD_BIN=$binary" >> "$GITHUB_ENV"
       - name: Package and verify
         run: |
-          bash scripts/package.sh "$TARGET"
-          tar -xOf dist/v*/sandport-*-"$TARGET".tar.gz sandport | cmp "$SANDPORT_BIN" -
+          bash scripts/package.sh "$TARGET" "$SANDPORT_BIN" "$DASHBOARD_BIN"
+          version=$("$SANDPORT_BIN" --version)
+          tag="v${version#sandport }"
+          tar -xOf "dist/$tag/sandport-$tag-$TARGET.tar.gz" sandport | cmp "$SANDPORT_BIN" -
+          tar -xOf "dist/$tag/sandport-dashboard-$tag-$TARGET.tar.gz" sandport-dashboard | cmp "$DASHBOARD_BIN" -
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sandport-${{ matrix.target }}
@@ -97,12 +116,12 @@ jobs:
           pattern: sandport-*
           path: dist
           merge-multiple: true
-      - name: Publish both archives and their SHA-256 checksums
+      - name: Publish server and dashboard archives with SHA-256 checksums
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd "dist/$GITHUB_REF_NAME"
-          archives=("sandport-$GITHUB_REF_NAME-"{aarch64,x86_64}"-unknown-linux-musl.tar.gz")
+          archives=({sandport,sandport-dashboard}"-$GITHUB_REF_NAME-"{aarch64,x86_64}"-unknown-linux-musl.tar.gz")
           sha256sum "${archives[@]}" > SHA256SUMS
           sha256sum --check SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "Sandport $GITHUB_REF_NAME" \

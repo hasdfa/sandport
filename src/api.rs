@@ -56,6 +56,8 @@ impl App {
                         return Err(denied());
                     }
                     let resume = b.resume;
+                    // Revalidate the destination IP for every forwarded request.
+                    b.inspected = None;
                     self.access(&mut b, resume).await?;
                     b.ip.clone()
                 };
@@ -80,10 +82,11 @@ impl App {
             ("GET", ["v1", "diagnostics"]) => {
                 let boxes = self.boxes.lock().await;
                 let mut states = std::collections::BTreeMap::new();
-                for b in boxes.values() {
+                for b in boxes.values().filter(|b| !b.standby) {
                     *states.entry(&b.state).or_insert(0_u64) += 1;
                 }
                 Ok(Json(json!({"backend":c.backend,"database":c.store.engine(),"states":states,
+                    "warm_pool":{"target":c.warm_pool,"ready":boxes.values().filter(|b| b.standby && b.state=="running").count()},
                     "reserved":{"sandboxes":boxes.len(),"cpu":boxes.values().map(|b|u64::from(b.cpu)).sum::<u64>(),
                     "memory_mb":boxes.values().map(|b|u64::from(b.ram)).sum::<u64>()},
                     "limits":{"sandboxes":c.limits.max_sandboxes,"cpu":c.limits.max_cpu,"memory_mb":c.limits.max_memory_mb,
