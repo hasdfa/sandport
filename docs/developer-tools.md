@@ -1,4 +1,4 @@
-# Sandport v1.1.0 developer API
+# Sandport v1.2.0 developer API
 
 Use the [quick start](../README.md#quick-start) to start a private server. Run the Bash examples in order with curl 7.82+, jq and the same exported `SANDPORT_URL` and `SANDPORT_KEY`. The examples create a disposable sandbox with a 15-minute lifetime. The terminal example also uses Bun.
 

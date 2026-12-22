@@ -79,6 +79,6 @@ Upload up to 64 MiB directly or 1 GiB in a block batch. Use conditional writes a
 
 ## Platinum compatibility
 
-The [compatibility checklist](/sandport/compatibility.csv) covers 154 operations from the sandbox, template, volume, region and runtime groups of the [Platinum API](https://api.platinum.dev/openapi.json). Sandport v1.1.0 implements part or all of 77 operations on Docker and 39 on local Linux. VM snapshots, forks, guest SSH, Firecracker and multiple regions remain outside this release.
+The [compatibility checklist](/sandport/compatibility.csv) covers 154 operations from the sandbox, template, volume, region and runtime groups of the [Platinum API](https://api.platinum.dev/openapi.json). Sandport v1.2.0 implements part or all of 77 operations on Docker and 39 on local Linux. VM snapshots, forks, guest SSH, Firecracker and multiple regions remain outside this release.
 
-During v1.x, clients can rely on [documented Docker and local fields and flags](https://github.com/hasdfa/sandport/blob/v1.1.0/README.md#compatibility-and-limits). Accept new JSON fields and match failures by status and `code`. We test the published Platinum SDK 0.13.7 against both backends.
+During v1.x, clients can rely on [documented Docker and local fields and flags](https://github.com/hasdfa/sandport/blob/v1.2.0/README.md#compatibility-and-limits). Accept new JSON fields and match failures by status and `code`. We test the published Platinum SDK 0.13.7 against both backends.

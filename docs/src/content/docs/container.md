@@ -3,14 +3,14 @@ title: Docker image
 description: Run the Sandport server from GitHub Container Registry on a dedicated Linux host.
 ---
 
-The [public GHCR image](https://github.com/hasdfa/sandport/pkgs/container/sandport) includes the release binary, Docker CLI and Buildx for Linux AMD64 and ARM64. Pin `1.1.0` or `v1.1.0` for this release. The `latest` tag follows the newest stable release.
+The [public GHCR image](https://github.com/hasdfa/sandport/pkgs/container/sandport) includes the release binary, Docker CLI and Buildx for Linux AMD64 and ARM64. Pin `1.2.0` or `v1.2.0` for this release. The `latest` tag follows the newest stable release.
 
 This setup runs the Sandport server in a container. In the [quick start](/sandport/quick-start/) the server runs directly on Linux. Both use the host’s Docker Engine to create a separate container for each sandbox. That’s why the commands below pull two images. The server runs `ghcr.io/hasdfa/sandport` and the default sandbox runs `alpine:3.22`.
 
 ## Check the image
 
 ```bash
-docker run --rm ghcr.io/hasdfa/sandport:1.1.0 --version
+docker run --rm ghcr.io/hasdfa/sandport:1.2.0 --version
 ```
 
 ## Start the service
@@ -22,7 +22,7 @@ Access to the Docker socket grants the equivalent of root privileges on the host
 Use a local Docker Engine and make sure port 8787 is free. Start in a private directory on a filesystem that allows execution. Choose a path without spaces or commas. Run these commands once and save the generated key privately for upgrades.
 
 ```bash
-image=ghcr.io/hasdfa/sandport:1.1.0
+image=ghcr.io/hasdfa/sandport:1.2.0
 root="$(pwd -P)/sandport-runtime"
 export SANDPORT_KEY="$(openssl rand -hex 32)"
 export SANDPORT_URL=http://127.0.0.1:8787
@@ -45,7 +45,7 @@ Keep the bind mount and working directory at the same absolute path inside and o
 
 ## Sandbox container privileges
 
-The pinned v1.1.0 image predates this policy, which applies to new sandboxes in v1.2.0 and later. The flags in the controller's `docker run` command govern the controller. Sandport sets the guest profile when it creates each sandbox.
+This policy applies to sandboxes created by v1.2.0 and later. The flags in the controller's `docker run` command govern the controller. Sandport sets the guest profile when it creates each sandbox.
 
 New sandboxes use no-new-privileges and drop all default capabilities. The built-in `default` template keeps zero. Preloaded non-default, built and patched templates receive [eight capabilities for ordinary root operations](/sandport/operations/#sandbox-container-privileges). Docker uses its default seccomp and AppArmor profiles where supported.
 
