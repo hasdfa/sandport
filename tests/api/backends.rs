@@ -2,8 +2,12 @@ use super::{Server, command};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet, fs, os::unix::fs::PermissionsExt, panic::AssertUnwindSafe,
-    process::Command, time::Duration,
+    collections::BTreeSet,
+    fs,
+    os::unix::fs::PermissionsExt,
+    panic::AssertUnwindSafe,
+    process::{Command, Stdio},
+    time::Duration,
 };
 use tempfile::TempDir;
 use tokio::time::timeout;
@@ -496,84 +500,101 @@ async fn docker_template_security() {
 
 #[tokio::test]
 #[ignore = "requires a static binary, Docker BuildKit and cached alpine:3.22"]
-async fn docker_replacement_preserves_exported_anonymous_volume_files() {
-    with_test_image("docker", r#"VOLUME ["/image-data"]"#, async |image, dir| {
+async fn docker_replacement_preserves_anonymous_volumes() {
+    verify_volume_replacement("docker").await;
+}
+
+#[tokio::test]
+#[ignore = "requires a static binary, rootless Podman with delegated cgroups and alpine:3.22"]
+async fn optional_runtime_podman_replacement_preserves_anonymous_volumes() {
+    verify_volume_replacement("podman").await;
+}
+
+// Runs the export and restore commands documented in docs/operations.md.
+async fn verify_volume_replacement(backend: &str) {
+    const STATE: &str = "cd /image-data && stat -c '%a %u:%g %N' key link 'a dir' 'a dir/file' && cat key 'a dir/file'";
+    let config = "RUN mkdir /image-data && touch /image-data/seed\nVOLUME /image-data";
+    with_test_image(backend, config, async |image, dir| {
         let state = TempDir::new().unwrap();
-        let server = Server::start_with(&state, "docker", |cmd| {
+        let server = Server::start_with(&state, backend, |cmd| {
+            if backend == "podman" {
+                podman_environment(cmd);
+            }
             cmd.args(["--template", "custom", "--image", image]);
         })
         .await;
+        let exec = async |id: &str, cmd: &str| {
+            let body = json!({"cmd": cmd}).to_string();
+            let result = server
+                .api("POST", &format!("/{id}/exec"), &body, 200)
+                .await;
+            assert_eq!(result["result"]["exit_code"], 0, "{result}");
+            result["result"]["stdout"].as_str().unwrap().to_owned()
+        };
+        let engine = |args: &[&str], input: Stdio| {
+            let output = test_engine(backend, dir)
+                .args(args)
+                .stdin(input)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            output.stdout
+        };
+        let archive = dir.path().join("image-data.tar");
         let mut volume = String::new();
-        let mut exported = String::new();
+        let mut before = String::new();
         server
             .with_sandbox(async |id| {
                 let mounts = server.api("GET", &format!("/{id}/volumes"), "", 200).await;
                 assert_eq!(mounts["mounts"], json!([]));
-                let inspect = test_engine("docker", dir)
-                    .args([
-                        "inspect",
-                        "--type",
-                        "container",
-                        "--format",
-                        "{{json .Mounts}}",
-                        &format!("sandport-{id}"),
-                    ])
-                    .output()
-                    .unwrap();
-                assert!(inspect.status.success());
-                let mounts: Vec<Value> = serde_json::from_slice(&inspect.stdout).unwrap();
+                let name = format!("sandport-{id}");
+                let args = ["inspect", "--type", "container", "--format", "{{json .Mounts}}", &name];
+                let mounts: Vec<Value> =
+                    serde_json::from_slice(&engine(&args, Stdio::null())).unwrap();
                 let mount = mounts
                     .iter()
                     .find(|m| m["Type"] == "volume" && m["Destination"] == "/image-data")
                     .unwrap();
                 volume = mount["Name"].as_str().unwrap().to_owned();
-                let result = server
-                    .api(
-                        "POST",
-                        &format!("/{id}/exec"),
-                        r#"{"cmd":"printf retained > /image-data/marker"}"#,
-                        200,
-                    )
-                    .await;
-                assert_eq!(result["result"]["exit_code"], 0);
-                let result = server
-                    .send(
-                        server.request("GET", &format!("/{id}/files?path=/image-data/marker")),
-                        "",
-                    )
-                    .await;
-                assert_eq!(result.status(), 200);
-                exported = String::from_utf8(result.body().to_vec()).unwrap();
+                exec(
+                    id,
+                    "cd /image-data && rm seed && echo secret > key && ln -s key link && mkdir 'a dir' \
+                     && echo nested > 'a dir/file' && chmod 750 'a dir' && chmod 600 key \
+                     && chown 55:66 'a dir' && chown 1234:1234 key",
+                )
+                .await;
+                before = exec(id, STATE).await;
+                assert!(before.contains("600 1234:1234 key"), "{before}");
+                server.api("POST", &format!("/{id}/stop"), "", 200).await;
+                let tar = engine(
+                    &[
+                        "run", "--rm", "--network", "none", "--volumes-from", &format!("{name}:ro"),
+                        "docker.io/library/alpine:3.22", "tar", "-C", "/image-data", "-cf", "-", ".",
+                    ],
+                    Stdio::null(),
+                );
+                fs::write(&archive, tar).unwrap();
             })
             .await;
-        assert_eq!(exported, "retained");
-        let inspect = test_engine("docker", dir)
+        let inspect = test_engine(backend, dir)
             .args(["volume", "inspect", &volume])
             .output()
             .unwrap();
-        assert!(!inspect.status.success());
-        assert!(String::from_utf8_lossy(&inspect.stderr).contains("no such volume"));
+        assert!(!inspect.status.success(), "deletion kept {volume}");
         server
             .with_sandbox(async |id| {
-                let result = server
-                    .send(
-                        server.request(
-                            "PUT",
-                            &format!("/{id}/files/atomic?path=/image-data/marker"),
-                        ),
-                        exported,
-                    )
-                    .await;
-                assert_eq!(result.status(), 200);
-                let result = server
-                    .api(
-                        "POST",
-                        &format!("/{id}/exec"),
-                        r#"{"cmd":"cat /image-data/marker"}"#,
-                        200,
-                    )
-                    .await;
-                assert_eq!(result["result"]["stdout"], "retained");
+                server.api("POST", &format!("/{id}/stop"), "", 200).await;
+                engine(
+                    &[
+                        "run", "--rm", "-i", "--network", "none", "--volumes-from",
+                        &format!("sandport-{id}"), "docker.io/library/alpine:3.22", "sh", "-ec",
+                        "find /image-data -mindepth 1 -delete; tar -C /image-data -xpf -",
+                    ],
+                    fs::File::open(&archive).unwrap().into(),
+                );
+                server.api("POST", &format!("/{id}/start"), "", 200).await;
+                assert_eq!(exec(id, STATE).await, before);
+                exec(id, "test ! -e /image-data/seed").await;
             })
             .await;
     })

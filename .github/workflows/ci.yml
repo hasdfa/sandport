@@ -34,4 +34,4 @@ jobs:
       - name: Exercise rootless Podman templates
         run: |
           podman --remote=false pull docker.io/library/alpine:3.22
-          cargo test --locked --target "$TARGET" --test api -- --ignored optional_runtime_podman_template_security
+          cargo test --locked --target "$TARGET" --test api -- --ignored optional_runtime_podman_ --test-threads=1

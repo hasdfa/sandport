@@ -45,21 +45,39 @@ No-new-privileges is on by default for both template types, so an executable can
 | `ping` that opens raw sockets | Use an HTTP or TCP check for application reachability. Ping behavior depends on the tool and the kernel's support for unprivileged ping sockets. |
 | `chroot` at runtime | Prepare the required filesystem during the image build, or configure the application to use a directory directly if it supports one. |
 
-For an image that must use setuid, an operator can start Sandport with `--allow-setuid`. This omits no-new-privileges for **all new non-default template containers** on that server. A setuid, setgid or file-capability executable can then grant privileges permitted by the runtime, increasing the impact of running untrusted code or a vulnerable helper. The capability list remains in force. The flag is off by default and unavailable through the API.
+For an image that must use setuid, an operator can start Sandport with `--allow-setuid`. This omits no-new-privileges for **all new non-default template containers** on that server. A setuid, setgid or file-capability executable can then grant privileges permitted by the runtime, increasing the impact of running untrusted code or a vulnerable helper. The capability list remains in force. The flag is off by default and unavailable through the API. It has no effect if the Docker daemon itself sets `no-new-privileges` by default.
 
 ### Replace containers without losing volume data
 
 Existing containers keep their original profile through upgrades and restarts. Pause writers and export required files from the writable layer, including any `/workspace` files stored there. The offline backup excludes this layer and Docker's anonymous volumes. Back up named volumes and start the upgraded server before deleting any old sandboxes. [Offline backup procedure](#back-up-and-restore-offline)
 
-Record the template and creation settings. Use `GET /v1/sandboxes/{id}/volumes` to record Sandport-managed mounts. On the Docker daemon that owns the sandbox, inspect the container's mounts with `SID` set to the old sandbox ID.
+Record the template and creation settings. Use `GET /v1/sandboxes/{id}/volumes` to record Sandport-managed mounts. Then list the container's mounts on the host that owns it, with `SID` set to the old sandbox ID. Set `engine=podman` and run as the Sandport service user for the Podman backend.
 
 ```bash
-docker inspect --type container --format '{{json .Mounts}}' "sandport-$SID"
+engine=docker
+"$engine" inspect --type container --format '{{json .Mounts}}' "sandport-$SID"
 ```
 
-A Dockerfile `VOLUME` can create anonymous volume mounts that are missing from the Sandport API. Check the `Destination` of any `volume` mount absent from the API list. Copy files you need from those paths through the sandbox before deleting it. For example, save a regular file with `GET /v1/sandboxes/{id}/files?path=/image-data/marker`. **Sandbox deletion destroys those anonymous volumes.**
+A Dockerfile `VOLUME` creates an anonymous volume that is missing from the Sandport API and the offline backup. **Sandbox deletion destroys it.** Check the `Destination` of every `volume` mount absent from the API list. The files API returns contents without owners or modes, so archive the whole directory instead. This example uses `/image-data`. Stop the old sandbox through the API first, and repeat the export for each path.
 
-Delete the old sandbox with `DELETE /v1/sandboxes/{id}` to release its private volume claims. Sandport-managed named volumes remain. Create a replacement with `POST /v1/sandboxes` using the same volume names, paths, sharing modes, subdirectories and read-only settings. To restore the example file, send its saved bytes to `PUT /v1/sandboxes/{new-id}/files/atomic?path=/image-data/marker`. Check the volume contents before resuming work. [Volume walkthrough](volumes.md)
+```bash
+umask 077
+"$engine" run --rm --network none --volumes-from "sandport-$SID:ro" \
+  docker.io/library/alpine:3.22 tar -C /image-data -cf - . > image-data.tar
+tar -tf image-data.tar
+```
+
+Continue only if both commands succeed and the listing contains the files you need. The archive keeps numeric owners, modes and symbolic links. It does not keep extended attributes or ACLs.
+
+Delete the old sandbox with `DELETE /v1/sandboxes/{id}` to release its private volume claims. Sandport-managed named volumes remain. Create a replacement with `POST /v1/sandboxes` using the same volume names, paths, sharing modes, subdirectories and read-only settings.
+
+To restore the archive, stop the replacement through the API and set `NEW_SID` to its ID. **This replaces everything in the new sandbox's `/image-data`.** Start the sandbox through the API afterwards and check the contents before resuming work. Keep the archive until then. [Volume walkthrough](volumes.md)
+
+```bash
+"$engine" run --rm -i --network none --volumes-from "sandport-$NEW_SID" \
+  docker.io/library/alpine:3.22 \
+  sh -ec 'find /image-data -mindepth 1 -delete; tar -C /image-data -xpf -' < image-data.tar
+```
 
 ## Start and monitor
 
