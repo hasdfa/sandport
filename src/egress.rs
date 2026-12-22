@@ -12,7 +12,7 @@ use std::{
 const TABLE: &str = "sandport_egress";
 const OWNER: &str = "Managed by Sandport firewall";
 const PROBE_TARGET: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9);
-const RESERVED: &str = "0.0.0.0/8, 127.0.0.0/8, 168.63.129.16, 169.254.0.0/16, \
+const RESERVED: &str = "0.0.0.0/8, 100.100.100.200, 127.0.0.0/8, 168.63.129.16, 169.254.0.0/16, \
     192.0.0.0/24, 192.0.2.0/24, 192.31.196.0/24, 192.52.193.0/24, 192.88.99.0/24, 192.175.48.0/24, \
     198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4";
 const PRIVATE: &str = "10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16";
@@ -73,10 +73,11 @@ impl Firewall {
         let Some(subnet) = self.docker_subnet else {
             return rules;
         };
-        // Filter after destination NAT and before Docker's filter chains.
+        // Use a separate create because some nft versions ignore its nested chains.
         write!(
             rules,
-            r#"create table inet {TABLE} {{
+            r#"create table inet {TABLE}
+table inet {TABLE} {{
     comment "{OWNER}";
     chain input {{
         type filter hook input priority -5; policy accept;
@@ -233,7 +234,9 @@ mod tests {
         };
         assert!(!firewall.apply);
         let rules = firewall.rules(None);
-        assert!(rules.starts_with("create table inet sandport_egress {"));
+        assert!(
+            rules.starts_with("create table inet sandport_egress\ntable inet sandport_egress {")
+        );
         assert_eq!(
             firewall.rules(Some(42)),
             format!("delete table inet handle 42\n{rules}")
@@ -257,6 +260,7 @@ mod tests {
         }
         let index = |rule| rules.find(rule).unwrap();
         assert!(index("ct status dnat") < index("th dport 8443"));
+        assert!(index("100.100.100.200") < index("th dport 8443"));
         assert!(index("169.254.0.0/16") < index("th dport 8443"));
         assert!(index("th dport 8443") < index("100.64.0.0/10"));
         assert!(!rules.contains("flush"));

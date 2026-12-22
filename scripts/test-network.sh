@@ -92,7 +92,8 @@ network_field() {
   docker inspect --type container -f "{{range .NetworkSettings.Networks}}{{.$2}}{{end}}" "sandport-$1"
 }
 apply_firewall() {
-  sudo "$binary" firewall --apply --docker-subnet "$subnet" --allow "$private:8081" --allow "$public_peer:8080"
+  sudo "$binary" firewall --apply --docker-subnet "$subnet" \
+    --allow "$private:8081" --allow "$public_peer:8080" --allow "$metadata:8080"
 }
 snapshot_docker_rules() {
   sudo iptables-save | sed '/^#/d'
