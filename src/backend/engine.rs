@@ -1,4 +1,4 @@
-use super::{docker, http, network};
+use super::{container_runtime, docker, http, network};
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
@@ -60,7 +60,7 @@ pub async fn configure(
     }
     let selected = match backend {
         "local" => return Ok(()),
-        "docker" | "gvisor" => {
+        "docker" | "gvisor" | "kata" => {
             check_local_docker().await?;
             if direct {
                 if let Some(subnet) = subnet {
@@ -103,6 +103,64 @@ pub async fn configure(
         Some(Engine::Remote(host)) => pin_remote(dir, host).await,
         _ => Ok(()),
     }
+}
+
+pub async fn check_kata(image: &str, executable: &Path) -> io::Result<()> {
+    let missing = || {
+        io::Error::other(
+            "Kata requires a working io.containerd.kata.v2 shim, KVM and a preloaded --image; could not boot and verify the guest kernel",
+        )
+    };
+    let runtime = container_runtime("kata").unwrap();
+    let mount = format!(
+        "type=bind,src={},target=/.sandport,readonly",
+        executable.display()
+    );
+    let id = docker(&[
+        "create",
+        "--runtime",
+        runtime,
+        "--network",
+        "none",
+        "--pull=never",
+        "--mount",
+        &mount,
+        "--entrypoint",
+        "/.sandport",
+        "--",
+        image,
+        "--kernel-release",
+    ])
+    .await
+    .map_err(|_| missing())?;
+    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(missing());
+    }
+    let result = async {
+        if docker(&[
+            "inspect",
+            "--type",
+            "container",
+            "--format",
+            "{{.HostConfig.Runtime}}",
+            &id,
+        ])
+        .await?
+            != runtime
+        {
+            return Ok(false);
+        }
+        let guest = docker(&["start", "-a", &id]).await?;
+        Ok::<_, crate::ApiError>(
+            !guest.is_empty() && guest.as_bytes() != rustix::system::uname().release().to_bytes(),
+        )
+    }
+    .await;
+    let cleanup = docker(&["rm", "-fv", &id]).await;
+    if !matches!(result, Ok(true)) || cleanup.is_err() {
+        return Err(missing());
+    }
+    Ok(())
 }
 
 async fn check_local_docker() -> io::Result<()> {

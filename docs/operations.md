@@ -1,6 +1,6 @@
 # Operate Sandport v1.1.0
 
-Use a dedicated Linux host for trusted projects. Run one Sandport process per data directory and database. **Keep the API private.** Anyone with `SANDPORT_KEY` can run commands, read files and control all managed sandboxes. Sandport provides a [subset of the Platinum API](compatibility.csv). It offers no hostile-tenant isolation guarantee, microVMs or durable RAM snapshots.
+Use a dedicated Linux host for trusted projects. Run one Sandport process per data directory and database. **Keep the API private.** Anyone with `SANDPORT_KEY` can run commands, read files and control all managed sandboxes. Sandport provides a [subset of the Platinum API](compatibility.csv). Kata gives each sandbox a guest kernel. Sandport offers no hostile-tenant isolation guarantee or durable RAM snapshots.
 
 ## Choose one backend
 
@@ -11,13 +11,15 @@ The service selects `--backend` at startup. Each backend needs its own data dire
 | `docker` | Supported | Local Docker Engine and CLI. Internal bridge by default | Whole volumes, subfolders and optional live mounts | Yes | Opt in |
 | `local` | Supported | Linux 5.11+, non-root user, unprivileged user namespaces, merged `/usr` and devpts. Offline | No | No | No |
 | `gvisor` | Experimental | Local Docker with the `runsc` runtime. Internal bridge by default | Whole volumes and subfolders | Yes | Opt in |
+| `kata` | Experimental, ARM64 unverified | Local Docker, Kata Containers with QEMU and KVM. Internal bridge by default | Whole volumes and subfolders | Yes | No |
 | `podman` | Experimental | Local rootless Podman with an init helper and delegated cgroup v2 CPU, memory and PID controllers. Offline by default | Whole volumes only | No | Opt in |
 | `docker-remote` | Experimental | Docker CLI, SSH and a trusted remote Linux Docker daemon. Internal bridge on that host by default | No | No | No |
 
 Validate experimental backends on the intended host before relying on them. Sandport never falls back to another backend.
 
 - Container backends bind the executable read-only at `/.sandport`. Use the static Linux release at a stable absolute path. Preload the image on the selected engine. The default `alpine:3.22` template runs an idle process. A different `--template` name uses the configured image's entrypoint.
-- For Docker and gVisor use the default Docker context or an explicit Unix socket in `DOCKER_HOST`. In gVisor mode, Sandport checks that Docker's `runsc` runtime points to an executable named `runsc` and verifies the container runtime before starting it.
+- For Docker, gVisor and Kata use the default Docker context or an explicit Unix socket in `DOCKER_HOST`. In gVisor mode, Sandport checks that Docker's `runsc` runtime points to an executable named `runsc` and verifies the container runtime before starting it.
+- Kata uses Docker’s [fully qualified `io.containerd.kata.v2` runtime](https://docs.docker.com/engine/daemon/alternative-runtimes/). Install Kata Containers 4.5.0 with QEMU and make `containerd-shim-kata-v2` available on containerd’s `PATH`. Sandport boots the preloaded template image at startup and checks that the guest kernel release differs from the host’s. It also checks the runtime before starting each sandbox. Kata refuses `--live-mounts`, `--warm-pool`, `--disk-quota-gb` and `--builds`. Docker builds would execute outside the guest VM.
 - For remote Docker, supply `--docker-context NAME` with a trusted `ssh://user@host` endpoint and working noninteractive SSH host verification. Install the same binary at the identical absolute path on both hosts. Start with an empty directory. Sandport records the endpoint and daemon identity and refuses a mismatch on restart.
 - Local mode creates fresh namespaces per invocation and exposes selected host binaries and libraries read-only. Only `/workspace` persists. Local commands have no cgroup limits.
 - Containers default to 2 CPUs, 4 GiB RAM and 512 processes. They support application logs and pause. A pause consumes memory and can be lost when the runtime stops. Process handles, terminals and their output buffers are temporary.

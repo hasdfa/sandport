@@ -37,21 +37,41 @@ case "$1" in
             docker-remote) /bin/cat daemon ;;
         esac ;;
     image|network|rm) : ;;
-    create) /bin/cat > env; echo created > state ;;
+    create)
+        if [ "$MODE" = kata ] && [ "$last" = --kernel-release ]; then
+            printf '%064d\n' 2
+        else
+            /bin/cat > env
+            echo created > state
+        fi ;;
     inspect)
         case "$5" in
+            '{{.HostConfig.Runtime}}') echo io.containerd.kata.v2 ;;
             *State.Status*)
                 read -r state < state
                 case "$MODE" in
                     podman) echo "$id $state" ;;
-                    gvisor)
-                        if [ -e mismatch ]; then runtime=runc; else runtime=runsc; fi
+                    gvisor|kata)
+                        runtime=runsc
+                        if [ "$MODE" = kata ]; then runtime=io.containerd.kata.v2; fi
+                        if [ -e mismatch ]; then runtime=runc; fi
                         echo "$id $state $runtime 172.30.0.2" ;;
                     docker-remote) echo "$id $state 172.30.0.2" ;;
                 esac ;;
+            *HostConfig.Runtime*)
+                runtime=runsc
+                if [ "$MODE" = kata ]; then runtime=io.containerd.kata.v2; fi
+                if [ -e mismatch ]; then runtime=runc; fi
+                printf '%s %064d %s\n' "$id" 1 "$runtime" ;;
             *) printf '%s %064d\n' "$id" 1 ;;
         esac ;;
-    start) echo running > state ;;
+    start)
+        if [ "$2" = -a ]; then
+            test ! -e broken_probe
+            echo kata-guest-kernel
+        else
+            echo running > state
+        fi ;;
     stop) echo exited > state ;;
     exec)
         test "$2" = -i
@@ -98,6 +118,7 @@ async fn unavailable_runtime_never_falls_back_to_another_backend() {
     let dir = TempDir::new().unwrap();
     refused(&dir, "podman", "rootless", |_| {}).await;
     refused(&dir, "gvisor", "runsc", |_| {}).await;
+    refused(&dir, "kata", "could not boot", |_| {}).await;
     refused(&dir, "docker-remote", "SSH context", |_| {}).await;
     fixture(&dir, "gvisor");
     fs::write(dir.path().join("info"), r#"{"runsc":{"path":"runc"}}"#).unwrap();
@@ -117,6 +138,14 @@ async fn unavailable_runtime_never_falls_back_to_another_backend() {
     for (backend, arg, reason) in [
         ("podman", "--disk-quota-gb=1", "disk-quota"),
         ("gvisor", "--live-mounts", "Live mounts"),
+        ("kata", "--live-mounts", "Live mounts"),
+        ("kata", "--warm-pool=1", "Warm pools"),
+        ("kata", "--disk-quota-gb=1", "disk-quota"),
+        (
+            "kata",
+            "--builds",
+            "Docker builds run outside the Kata guest VM",
+        ),
         ("docker-remote", "--builds", "builds"),
     ] {
         refused(&dir, backend, reason, |cmd| {
@@ -177,21 +206,37 @@ async fn volume_inventory_is_authenticated_and_backend_specific() {
 }
 
 #[tokio::test]
-async fn gvisor_refuses_a_mismatched_runtime_before_start() {
+async fn isolated_backends_refuse_a_mismatched_runtime_before_start() {
+    for (backend, runtime) in [("gvisor", "runsc"), ("kata", "io.containerd.kata.v2")] {
+        let dir = TempDir::new().unwrap();
+        fixture(&dir, backend);
+        fs::write(dir.path().join("mismatch"), "").unwrap();
+        let server = Server::start_with(&dir, backend, |cmd| configure(cmd, &dir, backend)).await;
+        server.api("POST", "", "{}", 503).await;
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(calls.contains(&format!("--runtime={runtime}")));
+        assert!(
+            !calls
+                .lines()
+                .any(|line| line.starts_with("start ") && !line.starts_with("start -a "))
+        );
+        assert!(calls.contains("rm -fv ") && calls.contains("network rm "));
+    }
+}
+
+#[tokio::test]
+async fn kata_refuses_a_runtime_that_cannot_boot() {
     let dir = TempDir::new().unwrap();
-    fixture(&dir, "gvisor");
-    fs::write(dir.path().join("mismatch"), "").unwrap();
-    let server = Server::start_with(&dir, "gvisor", |cmd| configure(cmd, &dir, "gvisor")).await;
-    server.api("POST", "", "{}", 503).await;
+    fixture(&dir, "kata");
+    fs::write(dir.path().join("broken_probe"), "").unwrap();
+    refused(&dir, "kata", "could not boot", |_| {}).await;
     let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
-    assert!(calls.contains("--runtime=runsc"));
-    assert!(!calls.lines().any(|line| line.starts_with("start ")));
-    assert!(calls.contains("rm -fv ") && calls.contains("network rm "));
+    assert!(calls.contains("start -a ") && calls.contains("rm -fv "));
 }
 
 #[tokio::test]
 async fn lifecycle_uses_selected_engine_and_pins_remote_daemon_identity() {
-    for backend in ["podman", "gvisor", "docker-remote"] {
+    for backend in ["podman", "gvisor", "kata", "docker-remote"] {
         if backend == "podman" && rustix::process::geteuid().is_root() {
             continue;
         }
@@ -199,7 +244,7 @@ async fn lifecycle_uses_selected_engine_and_pins_remote_daemon_identity() {
         fixture(&dir, backend);
         let start = || Server::start_with(&dir, backend, |cmd| configure(cmd, &dir, backend));
         let server = start().await;
-        if backend != "gvisor" {
+        if matches!(backend, "podman" | "docker-remote") {
             server
                 .api("POST", "", r#"{"expose":[{"port":8080}]}"#, 501)
                 .await;
@@ -294,13 +339,6 @@ esac
     })
     .await;
     verify_workspace(&server).await;
-}
-
-#[tokio::test]
-#[ignore = "requires a static binary, Docker with runsc and alpine:3.22"]
-async fn optional_runtime_gvisor() {
-    let dir = TempDir::new().unwrap();
-    verify_workspace(&Server::start(&dir, "gvisor").await).await;
 }
 
 #[tokio::test]

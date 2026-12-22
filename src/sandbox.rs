@@ -472,7 +472,7 @@ impl App {
         {
             return Err(unsupported());
         }
-        if (!matches!(c.backend.as_str(), "docker" | "gvisor") && !input.expose.is_empty())
+        if (!matches!(c.backend.as_str(), "docker" | "gvisor" | "kata") && !input.expose.is_empty())
             || (c.backend == "docker-remote" && !input.volumes.is_empty())
             || (c.backend == "podman"
                 && input
@@ -742,7 +742,7 @@ impl App {
             return guest::run(cmd, token, op, session).await;
         }
         if let ["volumes", target] = rest
-            && matches!(c.backend.as_str(), "docker" | "gvisor" | "podman")
+            && matches!(c.backend.as_str(), "docker" | "gvisor" | "kata" | "podman")
         {
             return self.mount_route(req, sid, target).await;
         }
@@ -885,7 +885,7 @@ impl App {
                     b.stopped(true);
                 }
             }
-            ("POST", ["expose"]) if matches!(b.backend.as_str(), "docker" | "gvisor") => {
+            ("POST", ["expose"]) if matches!(b.backend.as_str(), "docker" | "gvisor" | "kata") => {
                 let p: Exposure = serde_json::from_value(body)?;
                 if !p.valid() {
                     return Err(unsupported());

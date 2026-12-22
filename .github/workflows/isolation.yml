@@ -1,0 +1,71 @@
+name: Isolation
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    name: ${{ matrix.backend }}
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [gvisor, kata]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install runsc
+        if: matrix.backend == 'gvisor'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 https://github.com/google/gvisor/releases/download/release-20261222.0/gvisor-x86_64.tar.zstd -o runsc.tar.zst
+          echo 'e4423520273a343a3ad51b3147036999553facaec9a06fdf1039282d868b6496  runsc.tar.zst' | sha256sum --check
+          tar --zstd -xf runsc.tar.zst --wildcards --no-anchored runsc
+          sudo install -m 0755 "$(find . -type f -name runsc -print -quit)" /usr/local/bin/runsc
+          config=/etc/docker/daemon.json
+          if sudo test -e "$config"; then
+            sudo cat "$config" > daemon.json
+          else
+            echo '{}' > daemon.json
+          fi
+          jq '.runtimes.runsc.path = "/usr/local/bin/runsc"' daemon.json | sudo tee "$config" > /dev/null
+          sudo systemctl restart docker
+      - name: Install Kata and enable KVM
+        if: matrix.backend == 'kata'
+        working-directory: ${{ runner.temp }}
+        run: |
+          test -c /dev/kvm || { echo 'This runner has no /dev/kvm' >&2; exit 1; }
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          test -r /dev/kvm && test -w /dev/kvm
+          curl -fsSL --retry 3 https://github.com/kata-containers/kata-containers/releases/download/4.5.0/kata-go-static-4.5.0-amd64.tar.zst -o kata.tar.zst
+          echo 'f4159b24c3057f8426f4054cec3cd3721aa6b050b0ca836a3f2e3bf64f213dcf  kata.tar.zst' | sha256sum --check
+          sudo tar --zstd -xf kata.tar.zst -C /
+          sudo ln -s /opt/kata/bin/containerd-shim-kata-v2 /usr/local/bin/containerd-shim-kata-v2
+      - name: Prepare the sandbox image and static build
+        run: |
+          docker version
+          docker pull python:3.13-alpine
+          sudo apt-get update -q
+          sudo apt-get install -y musl-tools
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
+      - name: Verify isolation through the Sandport API
+        env:
+          BACKEND: ${{ matrix.backend }}
+        run: cargo test --locked --release --target "$TARGET" --test api -- --ignored "isolation::optional_runtime_$BACKEND" --exact --nocapture
+      - name: Docker and runtime diagnostics
+        if: failure()
+        run: sudo journalctl -u docker -u containerd -t kata -n 150 --no-pager

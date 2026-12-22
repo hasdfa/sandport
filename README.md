@@ -135,7 +135,7 @@ The server also accepts the original flag-only syntax. Use `./sandport --help` f
 | Network access | Internal bridge by default. `--internet` opts into egress | Offline |
 | Stop and start | Cold boot from disk. Explicit pause keeps RAM while Docker lives | Ends active commands, keeps the workspace |
 
-Choose the backend at startup. The [operations guide](docs/operations.md) covers the experimental `podman`, `gvisor` and `docker-remote` backends, their host requirements and feature limits. Requests cannot change the backend or supply a host filesystem path.
+Choose the backend at startup. The [operations guide](docs/operations.md) covers the experimental `podman`, `gvisor`, `kata` and `docker-remote` backends, their host requirements and feature limits. Experimental Kata uses a separate guest kernel and requires KVM. ARM64 is unverified. Requests cannot change the backend or supply a host filesystem path.
 
 The same executable runs on the host and in the sandbox. Docker mounts it read-only at `/.sandport`. Keep it at a stable path visible to the local daemon. Local mode starts a new process in namespaces for every command or file operation. Run `./sandport --help` to see all options.
 
@@ -248,7 +248,7 @@ On a dedicated Linux 5.12+ Docker host with mount privileges, `--live-mounts` en
 - A Docker bridge can reach services on the host. `--internet` additionally allows routed destinations. The preview URLs share one origin and are intended for a trusted server-side proxy. Do not use that origin for browser login or privileged cookies.
 - Run one process per data directory. Lifecycle operations serialize per sandbox. `--max-sandboxes` defaults to 64, subject to Docker bridge pools and host capacity. Keep the binary at its installed path. Sandport reopens its state on restart. Stopping Sandport leaves Docker workloads running and suspends the idle and TTL sweeps until restart.
 - Sandport listens for local Docker events and checks state on startup and every ten seconds. Check the metrics timestamp (`ts`) for sample freshness. It retries interrupted provisioning cleanup and deletions using label-checked resource IDs. SIGTERM and SIGINT allow up to 30 seconds for HTTP requests and 15 seconds for builds. Authenticated `GET /v1/diagnostics` returns the database, backend, state counts, reservations and limits. It omits environment values and keys.
-- For microVM isolation, durable snapshots and wider API coverage, see the [upstream Platinum deployment requirements](https://github.com/kortix-ai/platinum#self-hosting). Those sandbox hosts require KVM. Sandport uses neither KVM nor Platinum server code.
+- For durable snapshots and wider API coverage, see the [upstream Platinum deployment requirements](https://github.com/kortix-ai/platinum#self-hosting). Platinum’s microVM backend and Sandport’s Kata backend both require KVM.
 
 ## Build from source
 
@@ -310,7 +310,7 @@ cargo test --locked --no-run
 
 For each executable printed by the last command, run `unshare --user --map-root-user --mount --propagation private <test-executable> --ignored isolated_mount_lifecycle` for the binary unit tests or replace the filter with `isolated_live_mounts` for the API suite.
 
-On a dedicated host with the required runtime installed, run `cargo test --locked --release --target "$target" --test api -- --ignored optional_runtime_gvisor` or use the `optional_runtime_podman` filter. The default tests exercise those configurations with CLI fixtures. The Docker SSH transport test uses a real Docker daemon and a local stand-in for SSH.
+On a dedicated host with the required runtime installed, run `cargo test --locked --release --target "$target" --test api -- --ignored optional_runtime_gvisor` or use the `optional_runtime_kata` or `optional_runtime_podman` filters. The [Isolation workflow](.github/workflows/isolation.yml) exercises gVisor and Kata on x86-64. The Docker SSH transport test uses a real Docker daemon and a local stand-in for SSH.
 
 ### SDK and release checks
 

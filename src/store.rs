@@ -221,7 +221,7 @@ fn identity(dir: &Path) -> io::Result<Option<Identity>> {
                 .map_err(|_| Error::other("Invalid database marker"))?;
             if !matches!(
                 m.backend.as_str(),
-                "local" | "docker" | "podman" | "gvisor" | "docker-remote"
+                "local" | "docker" | "podman" | "gvisor" | "kata" | "docker-remote"
             ) || uuid::Uuid::parse_str(&m.id).is_err()
             {
                 return Err(Error::other("Invalid database marker"));

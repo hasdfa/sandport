@@ -154,6 +154,10 @@ fn main() -> io::Result<()> {
             if flag == "--guest-session" {
                 return guest::serve_session();
             }
+            if flag == "--kernel-release" {
+                println!("{}", rustix::system::uname().release().to_string_lossy());
+                return Ok(());
+            }
             if flag == "--idle" {
                 loop {
                     std::thread::park();

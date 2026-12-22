@@ -48,7 +48,7 @@ pub struct Limits {
     version,
     args_conflicts_with_subcommands = true,
     about = "Sandport Linux sandbox API. Set SANDPORT_KEY to a fresh service secret.",
-    after_help = "Start the API with sandport serve [OPTIONS] or sandport [OPTIONS].\nPodman requires delegated cgroup v2 controllers and supports whole-volume mounts.\nPodman and remote Docker lack previews. Remote Docker also lacks builds and volumes.\nSandbox metadata uses embedded SQLite by default. Set SANDPORT_DATABASE_URL to a dedicated PostgreSQL connection URL to use PostgreSQL. Both modes also require a persistent --data directory."
+    after_help = "Start the API with sandport serve [OPTIONS] or sandport [OPTIONS].\nExperimental Kata requires Docker, io.containerd.kata.v2 and KVM. ARM64 is unverified.\nKata does not support --builds, --live-mounts, --warm-pool or --disk-quota-gb.\nPodman requires delegated cgroup v2 controllers and supports whole-volume mounts.\nPodman and remote Docker lack previews. Remote Docker also lacks builds and volumes.\nSandbox metadata uses embedded SQLite by default. Set SANDPORT_DATABASE_URL to a dedicated PostgreSQL connection URL to use PostgreSQL. Both modes also require a persistent --data directory."
 )]
 pub struct Args {
     #[command(subcommand)]
@@ -62,8 +62,8 @@ pub struct Args {
     /// Private directory for persistent state and workspaces.
     #[arg(long, default_value = "./sandport-data")]
     pub data: PathBuf,
-    /// Select Docker, Docker with runsc, rootless Podman, remote Docker over SSH, or local namespaces.
-    #[arg(long, default_value="docker",value_parser=["docker","gvisor","podman","docker-remote","local"])]
+    /// Select Docker, Docker with runsc or Kata, rootless Podman, remote Docker over SSH, or local namespaces.
+    #[arg(long, default_value="docker",value_parser=["docker","gvisor","kata","podman","docker-remote","local"])]
     backend: String,
     /// Trusted SSH context for docker-remote. Start with empty data and the same executable at the identical remote path.
     #[arg(long)]
@@ -151,6 +151,16 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
             return Err(invalid("Warm pool exceeds sandbox, CPU or memory limits"));
         }
     }
+    if args.backend == "kata" {
+        if args.builds {
+            return Err(invalid(
+                "Kata does not support --builds: Docker builds run outside the Kata guest VM",
+            ));
+        }
+        if args.limits.disk_quota_gb != 0 {
+            return Err(invalid("Kata does not support --disk-quota-gb"));
+        }
+    }
     if args.backend == "podman" && args.limits.disk_quota_gb != 0 {
         return Err(invalid("Rootless Podman does not support --disk-quota-gb"));
     }
@@ -208,6 +218,9 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
     .await?;
     if args.warm_pool > 0 && !crate::backend::http::enabled() {
         return Err(invalid("Warm pools require the local Docker Engine API"));
+    }
+    if args.backend == "kata" {
+        crate::backend::check_kata(&args.image, &executable).await?;
     }
     let store = Arc::new(Store::connect(&dir, &args.backend, database).await?);
     Ok((
