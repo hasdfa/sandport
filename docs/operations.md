@@ -22,6 +22,12 @@ Validate experimental backends on the intended host before relying on them. Sand
 - Local mode creates fresh namespaces per invocation and exposes selected host binaries and libraries read-only. Only `/workspace` persists. Local commands have no cgroup limits.
 - Containers default to 2 CPUs, 4 GiB RAM and 512 processes. They support application logs and pause. A pause consumes memory and can be lost when the runtime stops. Process handles, terminals and their output buffers are temporary.
 
+## Sandbox container privileges
+
+New sandbox containers use no-new-privileges and drop all capabilities. The built-in `default` template runs with zero capabilities. Preloaded non-default, built and patched image templates receive `CHOWN`, `DAC_OVERRIDE`, `FOWNER` and `FSETID` for ownership and filesystem work, `SETGID` and `SETUID` to switch users, `KILL` to signal processes and `NET_BIND_SERVICE` to bind low ports. Docker retains its default seccomp and AppArmor profiles where supported.
+
+No-new-privileges prevents setuid tools such as `sudo` from elevating privileges. If an image requires them, start the server with `--allow-setuid` to omit no-new-privileges for new non-default template containers. The same capability limits apply, and the API cannot change this setting. Existing containers retain their original profile through restarts. Recreate those sandboxes to apply the new profile.
+
 ## Start and monitor
 
 Run as the owner of a private persistent directory with mode `0700`. Put the verified binary on the service's PATH. Inject a stable random `SANDPORT_KEY` of at least 24 characters through the service environment. Leave `SANDPORT_DATABASE_URL` unset for SQLite. This example uses the default loopback listener.

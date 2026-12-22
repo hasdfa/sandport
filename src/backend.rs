@@ -13,6 +13,23 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
+const IMAGE_CAPABILITIES: &[&str] = &[
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "SETGID",
+    "SETUID",
+    "NET_BIND_SERVICE",
+];
+
+struct ContainerProfile {
+    idle: bool,
+    cap_add: &'static [&'static str],
+    security_opt: Option<&'static str>,
+}
+
 fn unavailable() -> crate::ApiError {
     err(503, "unavailable", "Container operation failed")
 }
@@ -94,6 +111,15 @@ pub async fn check_quota_driver() -> Result<()> {
 }
 
 impl Sandbox {
+    fn container_profile(&self, c: &Config, entry: &str) -> ContainerProfile {
+        let idle = entry.is_empty() && self.template == "default" && c.template == "default";
+        ContainerProfile {
+            idle,
+            cap_add: if idle { &[] } else { IMAGE_CAPABILITIES },
+            security_opt: (idle || !c.allow_setuid).then_some("no-new-privileges"),
+        }
+    }
+
     pub fn container(&self) -> String {
         format!("sandport-{}", self.id)
     }
@@ -314,6 +340,7 @@ impl Sandbox {
             "type=bind,source={},target=/.sandport,readonly",
             c.executable.display()
         );
+        let profile = self.container_profile(c, entry);
         let mut args = vec![
             "create",
             "--name",
@@ -324,7 +351,7 @@ impl Sandbox {
             network,
             "--pull=never",
             "--init",
-            "--cap-drop=MKNOD",
+            "--cap-drop=ALL",
             "--cpus",
             &cpu,
             "--memory",
@@ -338,6 +365,12 @@ impl Sandbox {
             "--mount",
             &guest,
         ];
+        for cap in profile.cap_add {
+            args.extend(["--cap-add", cap]);
+        }
+        if let Some(opt) = profile.security_opt {
+            args.extend(["--security-opt", opt]);
+        }
         if podman {
             args.extend(["--http-proxy=false", "--log-driver=k8s-file"]);
         } else {
@@ -356,7 +389,7 @@ impl Sandbox {
             let mut words = entry.split_whitespace();
             args.extend(["--entrypoint", words.next().ok_or_else(unavailable)?, image]);
             args.extend(words);
-        } else if self.template == "default" && c.template == "default" {
+        } else if profile.idle {
             // Podman requires an existing workdir. Bind the sandbox's private directory.
             if podman && !self.mounts.iter().any(|m| m["mount_path"] == "/workspace") {
                 workspace = format!(
@@ -366,8 +399,6 @@ impl Sandbox {
                 args.extend(["--mount", &workspace]);
             }
             args.extend([
-                "--security-opt=no-new-privileges",
-                "--cap-drop=ALL",
                 "--workdir=/workspace",
                 "--entrypoint",
                 "/.sandport",

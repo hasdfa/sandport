@@ -1,3 +1,4 @@
+use super::backends::{IMAGE_CAP_MASK, PROFILE_STATUS, assert_profile};
 use super::{Server, decode};
 use axum::http::Request;
 use flate2::{Compression, write::GzEncoder};
@@ -229,7 +230,7 @@ async fn docker_incremental_template() {
             .api(
                 "POST",
                 &format!("{path}/exec"),
-                &json!({"cmd":cmd}).to_string(),
+                &json!({"cmd":format!("{cmd} && {PROFILE_STATUS}")}).to_string(),
                 200,
             )
             .await;
@@ -242,6 +243,11 @@ async fn docker_incremental_template() {
             200,
         )
         .await;
-        assert_eq!(res["result"]["stdout"], expected);
+        assert_eq!(res["result"]["exit_code"], 0, "{res}");
+        let stdout = res["result"]["stdout"].as_str().unwrap();
+        let status = stdout
+            .strip_prefix(expected)
+            .unwrap_or_else(|| panic!("{stdout}"));
+        assert_profile(status, IMAGE_CAP_MASK, "1");
     }
 }
