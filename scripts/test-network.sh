@@ -100,6 +100,16 @@ snapshot_docker_rules() {
   sudo ip6tables-save | sed -E '/^#/d; s/ \[[0-9]+:[0-9]+\]$//'
   sudo nft list tables | sort
 }
+check_dns() {
+  guest "$client" 'nslookup -type=A example.com 127.0.0.11' \
+    | jq -e 'if .exit_code==0 then true else error(.stdout + .stderr) end' >/dev/null
+  echo 'allowed | Docker embedded DNS'
+}
+check_offline() {
+  probe "$client" blocked 'public IPv4 HTTPS' 'https://1.1.1.1/'
+  guest "$client" 'timeout 6 nslookup example.com 127.0.0.11' | jq -e '.exit_code!=0' >/dev/null
+  echo 'blocked | external DNS on the internal bridge'
+}
 require_refusal() {
   local status=0
   timeout 30 "$binary" serve --listen 127.0.0.1:18787 --data "$root/data" --image "$image" \
@@ -185,6 +195,9 @@ assert_private_targets allowed
 probe "$client" allowed 'host IPv6 listener' 'http://[fd96:247::1]:18081/'
 probe "$client" allowed 'routed private endpoint at the allowlisted port' "http://$private:8081/"
 probe "$client" allowed 'public name resolving to the routed private endpoint' "http://$private_name:8080/"
+check_dns
+probe "$client" allowed 'public HTTPS' 'https://example.com/'
+preview "$peer"
 snapshot_docker_rules >"$root/iptables-before"
 
 echo '=== Filter installed, internet enabled ==='
@@ -193,7 +206,10 @@ if apply_firewall || sudo "$binary" firewall --remove --apply; then exit 1; fi
 sudo nft list table inet sandport_egress
 sudo nft delete table inet sandport_egress
 echo 'unchanged | foreign table with the same name'
+"$binary" firewall --help >/dev/null
 "$binary" firewall --docker-subnet "$subnet" | sudo nft -c -f -
+sudo "$binary" firewall --docker-subnet "$subnet" --apply
+sudo nft list table inet sandport_egress
 apply_firewall
 apply_firewall
 assert_private_targets blocked
@@ -203,9 +219,7 @@ probe "$client" allowed 'direct route to the public-address DNAT target' "http:/
 guest "$client" "nslookup -type=A '$private_name' 127.0.0.11" \
   | jq -e --arg ip "$private" 'if .exit_code==0 and (.stdout | contains($ip)) then true else error(.stdout + .stderr) end' >/dev/null
 probe "$client" blocked 'public name resolving to the routed private endpoint' "http://$private_name:8080/"
-guest "$client" 'nslookup -type=A example.com 127.0.0.11' \
-  | jq -e 'if .exit_code==0 then true else error(.stdout + .stderr) end' >/dev/null
-echo 'allowed | Docker embedded DNS'
+check_dns
 probe "$client" allowed 'public HTTPS' 'https://example.com/'
 preview "$peer"
 
@@ -231,6 +245,8 @@ require_refusal
 start_server
 create_targets
 probe "$client" allowed 'host listener via internal bridge gateway' "http://$gateway:18080/"
+check_offline
+preview "$peer"
 for box in "${boxes[@]}"; do api -X DELETE "$api_url/v1/sandboxes/$box" >/dev/null; done
 boxes=()
 stop_server
@@ -241,7 +257,5 @@ start_server --require-egress-filter
 create_targets
 assert_private_targets blocked
 probe "$client" blocked 'routed private endpoint at the allowlisted port' "http://$private:8081/"
-probe "$client" blocked 'public IPv4 HTTPS' 'https://1.1.1.1/'
-guest "$client" 'timeout 6 nslookup example.com 127.0.0.11' | jq -e '.exit_code!=0' >/dev/null
-echo 'blocked | external DNS on the internal bridge'
+check_offline
 preview "$peer"
