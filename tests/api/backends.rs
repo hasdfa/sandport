@@ -46,6 +46,11 @@ case "$1" in
         if [ "$MODE" = kata ] && [ "$last" = --kernel-release ]; then
             test "$2" = --name && test "$4" = --label
             case " $* " in *' --cap-drop=ALL --security-opt=no-new-privileges '*) : ;; *) exit 1 ;; esac
+            test ! -e probe
+            if [ -e late_probe_reply ]; then
+                printf '%s\n%s\n' "$3" "${5#sandport.probe=}" > pending_probe
+                exit 1
+            fi
             printf '%s\n%s\n' "$3" "${5#sandport.probe=}" > probe
             test ! -e lost_probe_reply || exit 1
             printf '%064d\n' 2
@@ -276,6 +281,47 @@ async fn kata_cleans_up_a_lost_create_reply_by_name_and_label() {
         assert_eq!(calls.contains("rm -fv "), !foreign, "{calls}");
         assert_eq!(dir.path().join("probe").exists(), foreign);
     }
+}
+
+#[tokio::test]
+async fn kata_recovers_a_probe_that_appears_after_failed_startup() {
+    let dir = TempDir::new().unwrap();
+    fixture(&dir, "kata");
+    let late = dir.path().join("late_probe_reply");
+    let probe = dir.path().join("probe");
+    let calls = dir.path().join("calls");
+    fs::write(&late, "").unwrap();
+    refused(&dir, "kata", "could not boot", |_| {}).await;
+    assert!(!probe.exists());
+    // The fixture's daemon completes create only after the first server has exited.
+    fs::rename(dir.path().join("pending_probe"), &probe).unwrap();
+    let previous = fs::read_to_string(&probe).unwrap();
+    let (name, marker) = previous.trim().split_once('\n').unwrap();
+    fs::remove_file(late).unwrap();
+    fs::write(&calls, "").unwrap();
+    let server = Server::start_with(&dir, "kata", |cmd| configure(cmd, &dir, "kata")).await;
+    let log = fs::read_to_string(&calls).unwrap();
+    assert!(
+        log.find("rm -fv ").unwrap() < log.find("create ").unwrap(),
+        "{log}"
+    );
+    assert!(
+        log.lines().any(|line| line.starts_with(&format!(
+            "create --name {name} --label sandport.probe={marker} "
+        ))),
+        "{log}"
+    );
+    assert!(!probe.exists());
+    drop(server);
+
+    let other = TempDir::new().unwrap();
+    fixture(&other, "kata");
+    let _server = Server::start_with(&other, "kata", |cmd| configure(cmd, &other, "kata")).await;
+    assert!(
+        !fs::read_to_string(other.path().join("calls"))
+            .unwrap()
+            .contains(marker)
+    );
 }
 
 #[tokio::test]

@@ -223,16 +223,21 @@ async fn cleanup_probe(name: &str, marker: &str, create_failed: bool) -> Result<
     Ok(())
 }
 
-pub async fn check_kata(image: &str, executable: &Path) -> io::Result<()> {
+pub async fn check_kata(image: &str, executable: &Path, dir: &Path) -> io::Result<()> {
+    use sha2::{Digest, Sha256};
     let missing = || {
         io::Error::other(
             "Kata requires a working io.containerd.kata.v2 shim, KVM and a preloaded --image; could not boot and verify the guest kernel",
         )
     };
     let runtime = container_runtime("kata").unwrap();
-    let marker = crate::id();
+    // A previous create can complete after Sandport exits. The caller holds the data directory lock.
+    let marker = hex::encode(Sha256::digest(dir.as_os_str().as_encoded_bytes()));
     let name = format!("sandport-kata-probe-{marker}");
     let label = format!("sandport.probe={marker}");
+    cleanup_probe(&name, &marker, false)
+        .await
+        .map_err(|_| missing())?;
     let mount = format!(
         "type=bind,src={},target=/.sandport,readonly",
         executable.display()
