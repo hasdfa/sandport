@@ -108,8 +108,9 @@ for directory in [root / group, *(root / group).parents]:
         cpu.append((directory / "cpu.max").read_text().split())
     if (directory / "memory.max").is_file():
         memory.append((directory / "memory.max").read_text().strip())
-    if (directory / "pids.max").is_file():
-        pids.append((directory / "pids.max").read_text().strip())
+    pids_max = directory / "pids.max"
+    if pids_max.is_file():
+        pids.append(f"{pids_max}={pids_max.read_text().strip()}")
 assert any(quota == period for quota, period in cpu), (group, cpu)
 assert "268435456" in memory, (group, memory)
 print(", ".join(pids) if pids else "unavailable")
