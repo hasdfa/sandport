@@ -16,10 +16,10 @@ jobs:
         include:
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
-            prior: 226052e38cb116e1b8442d4134b0ab4970eb437daf700f56471baf08fd7bb21e
+            prior: 02456f49fe1e41abcd08abac58bea31149d6182f256e39c1479713a310ac08fe
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
-            prior: f612bb88f680d03bfa4646503384b1c15e9fb051595e19d2ca47a747562f1e3a
+            prior: e052234e015de6c791873bbaf7d2ab524ea7eb6da63126240adfc4c39e5bd45d
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     env:
@@ -55,12 +55,12 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.5.0
-      - name: Verify the Platinum SDK and upgrade from v1.0.0
+      - name: Verify the Platinum SDK and upgrade from v1.1.0
         env:
           PRIOR_SHA256: ${{ matrix.prior }}
         run: |
-          prior="sandport-v1.0.0-$TARGET.tar.gz"
-          curl -fsSL --retry 3 "https://github.com/$GITHUB_REPOSITORY/releases/download/v1.0.0/$prior" -o "$RUNNER_TEMP/old.tar.gz"
+          prior="sandport-v1.1.0-$TARGET.tar.gz"
+          curl -fsSL --retry 3 "https://github.com/$GITHUB_REPOSITORY/releases/download/v1.1.0/$prior" -o "$RUNNER_TEMP/old.tar.gz"
           echo "$PRIOR_SHA256  $RUNNER_TEMP/old.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/old.tar.gz" -C "$RUNNER_TEMP" sandport
           export SANDPORT_PREVIOUS_BIN="$RUNNER_TEMP/sandport"

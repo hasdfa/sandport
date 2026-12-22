@@ -7,17 +7,17 @@ In this walkthrough, Sandport runs directly on your Linux host. When you ask its
 
 Use a Linux x86-64 or ARM64 host with Docker Engine and its CLI. You’ll also need Bash, curl 7.82 or later, jq, OpenSSL, tar, gzip and GNU sha256sum. Run all three steps in the same Bash session so the verification script inherits the API key and you can stop the background server afterward.
 
-If you already run Sandport, read the [upgrade notes](/sandport/operations/#upgrade-to-v110) first. To run the server itself in a container, follow the [Docker image guide](/sandport/container/).
+If you already run Sandport, read the [upgrade notes](/sandport/operations/#upgrade-to-v120) first. To run the server itself in a container, follow the [Docker image guide](/sandport/container/).
 
 ## Download and verify Sandport
 
-Start in a writable directory. The commands below create a private directory, download the [x86-64](https://github.com/hasdfa/sandport/releases/download/v1.1.0/sandport-v1.1.0-x86_64-unknown-linux-musl.tar.gz) or [ARM64](https://github.com/hasdfa/sandport/releases/download/v1.1.0/sandport-v1.1.0-aarch64-unknown-linux-musl.tar.gz) archive for your host and verify its [SHA-256 checksum](https://github.com/hasdfa/sandport/releases/download/v1.1.0/SHA256SUMS) before extraction.
+Start in a writable directory. The commands below create a private directory, download the [x86-64](https://github.com/hasdfa/sandport/releases/download/v1.2.0/sandport-v1.2.0-x86_64-unknown-linux-musl.tar.gz) or [ARM64](https://github.com/hasdfa/sandport/releases/download/v1.2.0/sandport-v1.2.0-aarch64-unknown-linux-musl.tar.gz) archive for your host and verify its [SHA-256 checksum](https://github.com/hasdfa/sandport/releases/download/v1.2.0/SHA256SUMS) before extraction.
 
 ```bash
-release=https://github.com/hasdfa/sandport/releases/download/v1.1.0
-archive="sandport-v1.1.0-$(uname -m)-unknown-linux-musl.tar.gz"
-mkdir -m 700 sandport-v1.1.0 &&
-cd sandport-v1.1.0 &&
+release=https://github.com/hasdfa/sandport/releases/download/v1.2.0
+archive="sandport-v1.2.0-$(uname -m)-unknown-linux-musl.tar.gz"
+mkdir -m 700 sandport-v1.2.0 &&
+cd sandport-v1.2.0 &&
 curl -fLO "$release/$archive" &&
 curl -fLO "$release/SHA256SUMS" &&
 sha256sum --check --ignore-missing SHA256SUMS &&
@@ -25,7 +25,7 @@ tar -xzf "$archive" &&
 ./sandport --version
 ```
 
-Continue when you see `OK` and `sandport 1.1.0`. You can also [build the executable from source](/sandport/build/).
+Continue when you see `OK` and `sandport 1.2.0`. You can also [build the executable from source](/sandport/build/).
 
 ## Start Sandport
 
@@ -60,4 +60,4 @@ Keep the server running to try the [curl examples](/sandport/examples/) or the d
 
 ## Optional dashboard
 
-Download the separate Linux console for [x86-64](https://github.com/hasdfa/sandport/releases/download/v1.1.0/sandport-dashboard-v1.1.0-x86_64-unknown-linux-musl.tar.gz) or [ARM64](https://github.com/hasdfa/sandport/releases/download/v1.1.0/sandport-dashboard-v1.1.0-aarch64-unknown-linux-musl.tar.gz). Follow the [dashboard guide](/sandport/dashboard/) to verify the checksum and connect to your running server. Keep the console private because every signed-in operator can run commands.
+Download the separate Linux console for [x86-64](https://github.com/hasdfa/sandport/releases/download/v1.2.0/sandport-dashboard-v1.2.0-x86_64-unknown-linux-musl.tar.gz) or [ARM64](https://github.com/hasdfa/sandport/releases/download/v1.2.0/sandport-dashboard-v1.2.0-aarch64-unknown-linux-musl.tar.gz). Follow the [dashboard guide](/sandport/dashboard/) to verify the checksum and connect to your running server. Keep the console private because every signed-in operator can run commands.

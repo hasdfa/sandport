@@ -105,7 +105,7 @@ test -n "$guest_kernel" && test "$guest_kernel" != "$host_kernel"
 
 Keep `runsc` and `io.containerd.kata.v2` mapped to their original implementations while sandboxes exist. Docker resolves the runtime name at container start. Restart Sandport after changing Docker runtime configuration.
 
-[Build Sandport from the source revision you want to test](/sandport/build/). Run the static executable from a stable absolute path visible to Docker. Kata is available in v1.2.0 and later. Run the following in Bash from `dist/source`, where the build guide places `sandport` and `quickstart.sh`. Use the preloaded default image and a free loopback port. Set `backend=kata` to select Kata. For a persistent installation, inject a private `SANDPORT_KEY` of at least 24 characters and reuse it across restarts.
+[Download and verify Sandport](/sandport/quick-start/#download-and-verify-sandport) v1.2.0 or later. Run the static executable from a stable absolute path visible to Docker. Run the following in Bash from the extracted directory, which contains `sandport` and `quickstart.sh`. Use the preloaded default image and a free loopback port. Set `backend=kata` to select Kata. For a persistent installation, inject a private `SANDPORT_KEY` of at least 24 characters and reuse it across restarts.
 
 ```bash
 backend=gvisor
