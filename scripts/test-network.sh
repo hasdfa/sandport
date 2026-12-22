@@ -229,6 +229,9 @@ if [[ "$backend" == kata ]]; then
     ip addr
     ip -6 route
     exit 1'
+  # Use a fixed return path when Kata does not answer neighbor discovery for the fixture address.
+  ipv6_mac=$(docker inspect -f '{{(index .NetworkSettings.Networks "sandport-ci-ipv6").MacAddress}}' sandport-ci-ipv6)
+  sudo ip -6 neigh replace fd96:247::2 dev sp-eg-0af760f8 lladdr "$ipv6_mac" nud permanent
 fi
 probe_ipv6 allowed
 apply_firewall
