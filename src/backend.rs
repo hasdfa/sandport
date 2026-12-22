@@ -322,9 +322,10 @@ impl Sandbox {
             let contents = engine::sandbox_resolv_conf(&c.sandbox_dns)?;
             let path = self.path(c).join("resolv.conf");
             tokio::fs::write(&path, contents).await?;
-            tokio::fs::set_permissions(&path, Permissions::from_mode(0o644)).await?;
+            // The data directory is private and the guest UID can differ from the service UID.
+            tokio::fs::set_permissions(&path, Permissions::from_mode(0o666)).await?;
             Some(format!(
-                "type=bind,src={},target=/etc/resolv.conf,readonly",
+                "type=bind,src={},target=/etc/resolv.conf",
                 path.display()
             ))
         } else {
@@ -365,8 +366,6 @@ impl Sandbox {
             &cpu,
             "--memory",
             &ram,
-            "--pids-limit",
-            "512",
             "--log-opt",
             "max-size=10m",
             "--env-file",
@@ -374,6 +373,9 @@ impl Sandbox {
             "--mount",
             &guest,
         ];
+        if self.backend != "kata" {
+            args.extend(["--pids-limit", "512"]);
+        }
         if podman {
             args.extend(["--http-proxy=false", "--log-driver=k8s-file"]);
         } else {

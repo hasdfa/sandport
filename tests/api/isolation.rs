@@ -96,11 +96,11 @@ async fn http_preview(s: &Server, path: &str) {
 
 async fn verify_limits(s: &Server, path: &str, backend: &str, container_id: &str) {
     if backend == "kata" {
-        successful(s, path, json!(["python", "-c", r#"
+        let pids = successful(s, path, json!(["python", "-c", r#"
 from pathlib import Path
 root = Path("/sys/fs/cgroup")
 group = next(line[4:] for line in Path("/proc/self/cgroup").read_text().splitlines() if line.startswith("0::/"))
-cpu, memory = [], []
+cpu, memory, pids = [], [], []
 for directory in [root / group, *(root / group).parents]:
     if directory != root and root not in directory.parents:
         break
@@ -108,9 +108,13 @@ for directory in [root / group, *(root / group).parents]:
         cpu.append((directory / "cpu.max").read_text().split())
     if (directory / "memory.max").is_file():
         memory.append((directory / "memory.max").read_text().strip())
+    if (directory / "pids.max").is_file():
+        pids.append((directory / "pids.max").read_text().strip())
 assert any(quota == period for quota, period in cpu), (group, cpu)
 assert "268435456" in memory, (group, memory)
+print(", ".join(pids) if pids else "unavailable")
 "#])).await;
+        println!("Kata guest pids.max: {pids}");
         return;
     }
     let processes = text(
@@ -222,6 +226,10 @@ async fn verify(backend: &str, runtime: &str) {
                 &name
             ]),
             "bridge true"
+        );
+        assert_eq!(
+            docker(&["inspect", "--format", "{{.HostConfig.NetworkMode}}", &name]),
+            name
         );
 
         let file = format!("{path}/files?path=/workspace/marker");
@@ -341,6 +349,15 @@ async fn verify(backend: &str, runtime: &str) {
             assert_eq!(result["exit_code"], 0, "{name}: {result}");
             assert_eq!(result["stdout"], "network available\n", "{name}: {result}");
         }
+        assert_eq!(successful(&online, &path, json!("printf '# sandbox resolver changed\\n' > /etc/resolv.conf && cat /etc/resolv.conf")).await, "# sandbox resolver changed");
+        sandbox(&online, json!({"cpu":1,"ram_mb":256}), async |fresh, _| {
+            let fresh_path = format!("/{fresh}");
+            let resolvers = successful(&online, &fresh_path, json!(["cat", "/etc/resolv.conf"])).await;
+            assert!(resolvers.starts_with("nameserver ") && !resolvers.contains("# sandbox resolver changed"), "{resolvers}");
+            let result = exec(&online, &fresh_path, network_probe(&resolve)).await;
+            assert_eq!(result["exit_code"], 0, "{result}");
+            assert_eq!(result["stdout"], "network available\n", "fresh sandbox DNS: {result}");
+        }).await;
     })
     .await;
     assert_eq!(online.api("GET", "", "", 200).await, json!([]));

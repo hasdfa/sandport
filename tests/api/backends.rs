@@ -386,7 +386,7 @@ async fn isolated_backends_mount_explicit_resolvers_for_online_sandboxes_only() 
             let resolver = dir.path().join("data/boxes").join(id).join("resolv.conf");
             let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
             let mount = format!(
-                "type=bind,src={},target=/etc/resolv.conf,readonly",
+                "type=bind,src={},target=/etc/resolv.conf",
                 resolver.display()
             );
             assert_eq!(calls.contains(&mount), internet, "{calls}");

@@ -75,7 +75,7 @@ docker run --rm --runtime=runsc --network=none --entrypoint uname alpine:3.22 -r
 
 ## Kata (experimental)
 
-Choose Kata when each sandbox needs a separate Linux guest kernel and your host can run KVM guests. Kata starts a QEMU VM for each sandbox. It needs hardware virtualization. The VM uses host CPU and memory in addition to the sandbox reservation, outside the `--max-cpu` and `--max-memory-mb` admission limits. Sandport refuses `--builds` because Docker’s builder would execute submitted Dockerfiles outside the VM. Preload a trusted image and set `--image`. ARM64 is unverified.
+Choose Kata when each sandbox needs a separate Linux guest kernel and your host can run KVM guests. Kata starts a QEMU VM for each sandbox. It needs hardware virtualization. The VM uses host CPU and memory in addition to the sandbox reservation, outside the `--max-cpu` and `--max-memory-mb` admission limits. Kata has no per-sandbox guest PID limit. Sandport refuses `--builds` because Docker’s builder would execute submitted Dockerfiles outside the VM. Preload a trusted image and set `--image`. ARM64 is unverified.
 
 ### Install and verify Kata
 
@@ -130,10 +130,11 @@ Run `kill "$server_pid"` when finished. The CI suite also tests stop/start with 
 | Private HTTP previews | Yes | Yes |
 | Internet access | Opt in with `--internet` | Opt in with `--internet` |
 | Template builds | Opt in with `--builds` for trusted inputs | Preloaded images only |
+| Guest PID limit | 512 processes | No per-sandbox guest PID limit. The VM bounds memory and CPU use. |
 | Writable-layer disk quota | Requires Docker overlay2 on XFS with project quotas. Outside the isolation CI checks. | Refuses `--disk-quota-gb` |
 | Live mounts, warm pools and custom bridge subnet pools | Require `--backend docker` | Require `--backend docker` |
 
-Both backends use an internal Docker bridge by default. To enable egress, start Sandport with `--internet`. Add `--sandbox-dns IP` once per upstream IPv4 resolver. Choose addresses reachable under your host’s egress policy. Without the flag, Sandport copies nameservers from `/etc/resolv.conf` or falls back to `/run/systemd/resolve/resolv.conf`. The guest can read the upstream addresses in its read-only `/etc/resolv.conf`. Sandport copies nameservers only, so host search domains stay on the host. A missing resolver fails online provisioning. Requests with `allow_internet_access: false` can still start offline sandboxes.
+Both backends use an internal Docker bridge by default. To enable egress, start Sandport with `--internet`. Add `--sandbox-dns IP` once per upstream IPv4 resolver. Choose addresses reachable under your host’s egress policy. Without the flag, Sandport copies nameservers from `/etc/resolv.conf` or falls back to `/run/systemd/resolve/resolv.conf`. The guest can read and edit its private `/etc/resolv.conf`. Sandport initializes each new sandbox from the controller’s resolver settings. Sandport copies nameservers only, so host search domains stay on the host. A missing resolver fails online provisioning. Requests with `allow_internet_access: false` can still start offline sandboxes.
 
 ## Other experimental backends
 
