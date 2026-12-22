@@ -96,8 +96,8 @@ apply_firewall() {
     --allow "$private:8081" --allow "$public_peer:8080" --allow "$metadata:8080"
 }
 snapshot_docker_rules() {
-  sudo iptables-save | sed '/^#/d'
-  sudo ip6tables-save | sed '/^#/d'
+  sudo iptables-save | sed -E '/^#/d; s/ \[[0-9]+:[0-9]+\]$//'
+  sudo ip6tables-save | sed -E '/^#/d; s/ \[[0-9]+:[0-9]+\]$//'
   sudo nft list tables | sort
 }
 require_refusal() {

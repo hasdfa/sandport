@@ -76,9 +76,10 @@ impl Firewall {
         // Use a separate create because some nft versions ignore its nested chains.
         write!(
             rules,
-            r#"create table inet {TABLE}
-table inet {TABLE} {{
+            r#"create table inet {TABLE} {{
     comment "{OWNER}";
+}}
+table inet {TABLE} {{
     chain input {{
         type filter hook input priority -5; policy accept;
         iifname "{BRIDGE_PREFIX}*" goto sandbox_input
@@ -234,9 +235,9 @@ mod tests {
         };
         assert!(!firewall.apply);
         let rules = firewall.rules(None);
-        assert!(
-            rules.starts_with("create table inet sandport_egress\ntable inet sandport_egress {")
-        );
+        assert!(rules.starts_with(&format!(
+            "create table inet {TABLE} {{\n    comment \"{OWNER}\";\n}}\ntable inet {TABLE} {{"
+        )));
         assert_eq!(
             firewall.rules(Some(42)),
             format!("delete table inet handle 42\n{rules}")
