@@ -18,6 +18,8 @@ The [Network workflow](https://github.com/hasdfa/sandport/actions/workflows/netw
 | Host IPv6 listener with IPv6 configured on the test bridge | — | Reachable | — | Blocked |
 | Private HTTP preview opened by Sandport | Worked | Worked | Worked | Worked |
 
+The IPv6 case uses a dedicated dual-stack fixture because Sandport's `sp-eg-*` sandbox bridges disable IPv6. Kata can discover its Docker interface after VM startup, so the fixture waits for the guest route and sets Docker's assigned IPv6 address inside the VM.
+
 ## Install the egress filter
 
 Use a rootful Linux Docker host with a local Engine socket. Choose `--backend kata` for a separate Linux guest kernel with KVM, or `--backend gvisor` for a userspace kernel without KVM. Follow the [runtime setup guide](/sandport/backends/) for either backend. The filter also supports the default `--backend docker`. You need `nft` and host firewall privileges for installation.

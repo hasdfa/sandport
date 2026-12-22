@@ -219,7 +219,8 @@ if [[ "$backend" == kata ]]; then
   # Kata discovers Docker's interface after VM creation. Its IPv6 address may still need configuring.
   docker exec sandport-ci-ipv6 sh -ec '
     for i in $(seq 1 50); do
-      if ip link show dev eth0 >/dev/null 2>&1; then
+      if ip -4 route show default dev eth0 2>/dev/null | grep -q "^default"; then
+        ip -6 addr show dev eth0
         ip -6 addr replace fd96:247::2/64 dev eth0 nodad
         exit
       fi

@@ -3,10 +3,10 @@ use clap::Args;
 use std::{
     fmt::Write as _,
     io::{self, Write},
-    net::{Ipv4Addr, SocketAddrV4, TcpStream},
+    net::{Ipv4Addr, SocketAddrV4, TcpStream, UdpSocket},
     process::{Command, Stdio},
     str::FromStr,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const TABLE: &str = "sandport_egress";
@@ -198,6 +198,21 @@ fn ownership_handle(table: &str) -> io::Result<u64> {
 }
 
 pub fn guest_probe(host: SocketAddrV4, target: SocketAddrV4) -> io::Result<()> {
+    // Kata can discover Docker's network interface asynchronously after guest start.
+    let route = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while let Err(error) = route.connect(target) {
+        if Instant::now() >= deadline
+            || !matches!(
+                error.kind(),
+                io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable
+            )
+        {
+            return Err(error);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
     let connect =
         |addr: SocketAddrV4| TcpStream::connect_timeout(&addr.into(), Duration::from_secs(2));
     if connect(host).is_ok() {
