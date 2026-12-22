@@ -22,7 +22,7 @@ use tokio::{net::UnixStream, time::timeout};
 use tower_service::Service;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
-static CLIENT: OnceLock<Client<UnixSocket, Body>> = OnceLock::new();
+static CLIENT: OnceLock<(Client<UnixSocket, Body>, bool)> = OnceLock::new();
 
 #[derive(Clone)]
 struct UnixSocket(Arc<PathBuf>);
@@ -50,14 +50,14 @@ fn client(path: &OsStr) -> Client<UnixSocket, Body> {
         .build(UnixSocket(Arc::new(path.into())))
 }
 
-pub(super) fn configure(path: &OsStr) -> io::Result<()> {
+pub(super) fn configure(path: &OsStr, direct: bool) -> io::Result<()> {
     CLIENT
-        .set(client(path))
+        .set((client(path), direct))
         .map_err(|_| io::Error::other("Docker socket already configured"))
 }
 
-pub(crate) fn enabled() -> bool {
-    CLIENT.get().is_some()
+pub(crate) fn direct() -> bool {
+    CLIENT.get().is_some_and(|(_, direct)| *direct)
 }
 
 async fn send(
@@ -82,6 +82,7 @@ async fn send(
     CLIENT
         .get()
         .ok_or_else(unavailable)?
+        .0
         .request(request)
         .await
         .map(|r| r.map(Body::new))

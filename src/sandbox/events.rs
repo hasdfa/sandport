@@ -90,7 +90,7 @@ impl App {
     }
 
     pub(crate) async fn watch_events(self: Arc<Self>) {
-        if !http::enabled() {
+        if !http::direct() {
             return;
         }
         let filter = url::form_urlencoded::Serializer::new(String::new())

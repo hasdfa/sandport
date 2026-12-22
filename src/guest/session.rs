@@ -61,7 +61,7 @@ impl Sessions {
         let mut slot = self.0.try_lock().ok();
         let mut session = match slot.as_deref_mut().and_then(Option::take) {
             Some(s) => s,
-            None if http::enabled() => Session::start(target).await?,
+            None if http::direct() => Session::start(target).await?,
             None => return Ok(None),
         };
         if !session.ready().await {

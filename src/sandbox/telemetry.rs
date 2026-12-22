@@ -93,7 +93,7 @@ impl Sandbox {
         let mut limit = None;
         let mut disk = None;
         let mut ts = now();
-        if backend::http::enabled() && !matches!(self.state.as_str(), "lost" | "unavailable") {
+        if backend::http::direct() && !matches!(self.state.as_str(), "lost" | "unavailable") {
             let id = self.container_target()?;
             let v = self.metrics.read(&id, self.state == "running").await?;
             (ts, cpu, used, limit, disk) = (v.ts, v.cpu, v.used, v.limit, v.disk);
@@ -150,7 +150,7 @@ impl Sandbox {
             .ok_or_else(|| err(400, "invalid_tail", "Use a tail between 1 and 2000"))?;
         let failed = || err(503, "logs_unavailable", "Container logs unavailable");
         let read = async {
-            if backend::http::enabled() {
+            if backend::http::direct() {
                 let id = self
                     .container_target()
                     .map_err(|_| std::io::Error::other("No container"))?;

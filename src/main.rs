@@ -163,6 +163,9 @@ fn main() -> io::Result<()> {
         }) {
             std::process::exit(egress::PROBE_NO_ROUTE);
         }
+        if let Err(e) = &result {
+            println!("{e}");
+        }
         return result;
     }
     if let Some(flag) = flag

@@ -3,7 +3,9 @@ use super::{
 };
 use crate::Result;
 use std::{
-    env, fs, io,
+    env,
+    ffi::OsString,
+    fs, io,
     net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::OnceLock,
@@ -12,7 +14,7 @@ use std::{
 use tokio::process::Command;
 
 enum Engine {
-    Docker,
+    Docker { host: Option<OsString> },
     Podman,
     Remote(String),
 }
@@ -42,7 +44,10 @@ pub fn engine_command() -> Command {
                 .env_remove("DOCKER_TLS_VERIFY")
                 .args(["--host", host]);
         }
-        Some(Engine::Docker) => {
+        Some(Engine::Docker { host: Some(host) }) => {
+            cmd.env_remove("DOCKER_CONTEXT").arg("--host").arg(host);
+        }
+        Some(Engine::Docker { host: None }) => {
             cmd.env("DOCKER_CONTEXT", "default");
         }
         _ => {}
@@ -58,27 +63,33 @@ pub async fn configure(
 ) -> io::Result<()> {
     let direct =
         backend == "docker" && env::var_os("SANDPORT_DOCKER_CLI").as_deref() != Some("1".as_ref());
-    if subnet.is_some() && !direct {
+    if subnet.is_some() && !direct && container_runtime(backend).is_none() {
         return Err(io::Error::other(
-            "--docker-subnet requires the local Docker Engine API",
+            "--docker-subnet requires gVisor, Kata or Docker with the local Engine API",
         ));
     }
     let selected = match backend {
         "local" => return Ok(()),
         "docker" | "gvisor" | "kata" => {
             check_local_docker().await?;
-            if direct {
+            let mut cli_host = None;
+            if direct || subnet.is_some() {
                 if let Some(subnet) = subnet {
                     network::configure(subnet)?;
                 }
-                let host = env::var_os("DOCKER_HOST").unwrap_or_default();
+                let host = env::var_os("DOCKER_HOST")
+                    .filter(|host| !host.is_empty())
+                    .unwrap_or_else(|| "unix:///var/run/docker.sock".into());
                 let path = host
                     .as_encoded_bytes()
                     .strip_prefix(b"unix://")
                     .unwrap_or(b"/var/run/docker.sock");
-                http::configure(std::os::unix::ffi::OsStrExt::from_bytes(path))?;
+                http::configure(std::os::unix::ffi::OsStrExt::from_bytes(path), direct)?;
+                if network::dedicated() && !direct {
+                    cli_host = Some(host);
+                }
             }
-            Engine::Docker
+            Engine::Docker { host: cli_host }
         }
         "podman" => Engine::Podman,
         "docker-remote" => Engine::Remote(ssh_host(context.unwrap_or_default()).await?),
@@ -89,7 +100,7 @@ pub async fn configure(
         .map_err(|_| io::Error::other("Engine already configured"))?;
     match ENGINE.get() {
         Some(Engine::Podman) => check_podman().await,
-        Some(Engine::Docker) if container_runtime(backend).is_some() => {
+        Some(Engine::Docker { .. }) if container_runtime(backend).is_some() => {
             check_docker_runtime(backend).await
         }
         Some(Engine::Remote(host)) => pin_remote(dir, host).await,
