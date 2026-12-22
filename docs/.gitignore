@@ -1,0 +1,8 @@
+/.astro/
+/dist/
+/node_modules/
+/src/content/docs/generated/
+/public/*.md
+/public/compatibility.csv
+/public/examples/quickstart.sh
+/public/favicon.svg

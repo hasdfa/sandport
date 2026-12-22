@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="280" color="#4368b6" viewBox="0 0 400 280" aria-hidden="true">
+  <defs>
+    <path id="sandport-mark" fill="currentColor" d="M18 1 34 9.5 27 13 18 8.4 8.3 13.5 27.1 23.6 20.3 27.2 2 17.4V9.5ZM18 37 2 28.5 9 25 18 29.6 27.7 24.5 8.9 14.4 15.7 10.8 34 20.6v7.9Z"/>
+    <pattern id="blueprint" width="48" height="24" patternUnits="userSpaceOnUse">
+      <path d="m0 0 48 24M48 0 0 24" stroke="currentColor" stroke-width=".7" opacity=".32"/>
+      <circle cx="24" cy="12" r="1" fill="currentColor"/>
+    </pattern>
+    <radialGradient id="fade"><stop offset=".48" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/></radialGradient>
+    <mask id="field"><ellipse cx="200" cy="140" rx="205" ry="148" fill="url(#fade)"/></mask>
+    <linearGradient id="lid" x2="1" y2=".6"><stop stop-color="#98bdff"/><stop offset="1" stop-color="#427bff"/></linearGradient>
+    <linearGradient id="front" x2=".95" y2=".4"><stop stop-color="#437dff"/><stop offset="1" stop-color="#2154e4"/></linearGradient>
+    <linearGradient id="side" x2=".9" y2=".75"><stop stop-color="#234ccc"/><stop offset="1" stop-color="#102d97"/></linearGradient>
+    <g id="pad" stroke="#4368b6" stroke-linejoin="round" stroke-width="1.25">
+      <path d="m100 161 100 50 100-50v13l-100 50-100-50Z" fill="#dce7ff"/>
+      <path d="m100 161 100-50 100 50-100 50Z" fill="#fff"/>
+      <path d="M200 211v13m62-37 25-12" fill="none"/>
+      <path d="m111 173 1 .5m5 2.5 1 .5m5 2.5 1 .5" stroke-width="3" stroke-linecap="round"/>
+    </g>
+    <g id="node" fill="#fff" stroke="#4368b6" stroke-width="1.4"><circle r="4"/><circle r="1" fill="#4368b6"/></g>
+  </defs>
+  <path d="M0 0h400v280H0z" fill="url(#blueprint)" mask="url(#field)"/>
+  <g stroke="#4368b6" stroke-width="1.2" fill="none">
+    <path d="m144 183-48 24H62l-22 11m120-28-70 35m161-59 55-27v-22l40-20m-128 8 68-34h32l22-11M148 106l-61-31H56M252 186l44 22h28l32 16M97 160l-32-16H30"/>
+    <path d="m128 113-47-24m186 86 65 32m-32-46 37-19h32" stroke-dasharray="3 4"/>
+  </g>
+  <use href="#node" x="40" y="218"/><use href="#node" x="90" y="225"/><use href="#node" x="346" y="97"/>
+  <use href="#node" x="340" y="60"/><use href="#node" x="56" y="75"/><use href="#node" x="356" y="224"/><use href="#node" x="30" y="144"/>
+  <path fill="#3564ff" opacity=".12" d="m94 192 106-53 106 53-106 53Z"/>
+  <use href="#pad" y="15"/>
+  <use href="#pad" y="-6"/>
+  <path fill="#4368b6" opacity=".17" d="m117 155 83-42 83 42-83 42Z"/>
+  <g stroke-linejoin="round">
+    <path fill="url(#front)" d="m127 76 73 37v71l-73-37Z"/>
+    <path fill="url(#side)" d="m200 113 73-37v71l-73 37Z"/>
+    <path fill="#153eae" d="m127 76 73-37 73 37-73 37Z"/>
+    <path fill="url(#front)" d="m127 63 73 37v8l-73-37Z"/>
+    <path fill="url(#side)" d="m200 100 73-37v8l-73 37Z"/>
+    <path fill="url(#lid)" stroke="#719fff" d="m127 63 73-37 73 37-73 37Z"/>
+    <path fill="none" stroke="#fff" opacity=".6" d="m142 63 58-29 58 29-58 29Z"/>
+    <use href="#sandport-mark" transform="translate(171.2 45.9) scale(1.6 .9)" color="#fff"/>
+    <path d="m128 77 72 36 72-36m-72 36v70m-72-120 72 37 72-37" fill="none" stroke="#bbd5ff" opacity=".65"/>
+    <g transform="matrix(1 .5 0 1 146 107)" stroke="#fff" stroke-linecap="round" stroke-width="4" fill="none">
+      <path d="m0 0 10 10-10 10m16 0h15"/>
+    </g>
+    <g transform="matrix(1 -.5 0 1 219 121)" stroke-linecap="round" stroke-width="3">
+      <path d="M0 0h35M0 6h35M0 12h35" stroke="#071f79"/>
+      <path d="M0 24h9" stroke="#76f7f0"/>
+      <path d="M15 24h4" stroke="#fff"/>
+    </g>
+  </g>
+</svg>

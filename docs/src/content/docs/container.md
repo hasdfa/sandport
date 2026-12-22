@@ -1,0 +1,50 @@
+---
+title: Docker image
+description: Run the Sandport server from GitHub Container Registry on a dedicated Linux host.
+---
+
+The [public GHCR image](https://github.com/hasdfa/sandport/pkgs/container/sandport) includes the release binary, Docker CLI and Buildx for Linux AMD64 and ARM64. Pin `1.1.0` or `v1.1.0` for this release. The `latest` tag follows the newest stable release.
+
+## Check the image
+
+```bash
+docker run --rm ghcr.io/hasdfa/sandport:1.1.0 --version
+```
+
+## Start the service
+
+:::caution[Use a dedicated Linux host]
+Access to the Docker socket grants the equivalent of root privileges on the host. Sandport uses the socket to create sibling containers and host networking to reach private preview ports. The API listens on loopback.
+:::
+
+Use a local Docker Engine and make sure port 8787 is free. Start in a private directory on a filesystem that allows execution. Choose a path without spaces or commas. Run these commands once and save the generated key privately for upgrades.
+
+```bash
+image=ghcr.io/hasdfa/sandport:1.1.0
+root="$(pwd -P)/sandport-runtime"
+export SANDPORT_KEY="$(openssl rand -hex 32)"
+export SANDPORT_URL=http://127.0.0.1:8787
+docker pull "$image" &&
+docker pull alpine:3.22 &&
+mkdir -m 700 "$root" &&
+docker run -d --name sandport --network host --stop-timeout 60 \
+  --user "$(id -u):$(id -g)" --group-add "$(stat -c %g /var/run/docker.sock)" \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
+  --mount "type=bind,src=$root,dst=$root" --workdir "$root" \
+  -e SANDPORT_KEY "$image" &&
+curl -fs --retry 5 --retry-connrefused -o /dev/null "$SANDPORT_URL/healthz" &&
+docker exec sandport sandport doctor
+```
+
+Try the [curl examples](/sandport/examples/) in the same shell.
+
+Keep the bind mount and working directory at the same absolute path inside and outside the container. The host daemon mounts `$root/.sandport-helper` and workspace files from `$root/sandport-data` into each guest.
+
+## Stop, restart or upgrade
+
+Stop the guests through the API before running `docker stop sandport`. Restart the service with `docker start sandport`.
+
+To upgrade, take a verified [offline backup](/sandport/storage/#verify-a-backup-before-restore) and recreate the service with the same directory and key.
+
+Use the [standalone binary](/sandport/quick-start/) for local namespaces or live mounts.

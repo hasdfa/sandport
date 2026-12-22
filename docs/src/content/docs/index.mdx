@@ -1,0 +1,56 @@
+---
+title: Linux sandboxes for self-hosted Kortix
+description: Run Linux sandboxes for self-hosted Kortix. Install Sandport, choose a backend, and manage workspaces with the Platinum API.
+template: splash
+head:
+  - tag: script
+    attrs:
+      src: /sandport/legacy.js
+hero:
+  title: Sandport
+  tagline: Run Linux sandboxes for self-hosted Kortix. One Rust binary serves a subset of the Platinum API on Docker or local Linux namespaces.
+  image:
+    file: ../../assets/sandbox.svg
+  actions:
+    - text: Quick start
+      link: /sandport/quick-start/
+      icon: right-arrow
+    - text: Download v1.1.0
+      link: https://github.com/hasdfa/sandport/releases/tag/v1.1.0
+      icon: download
+      variant: secondary
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+<CardGrid>
+  <LinkCard
+    title="Run with Docker"
+    href="/sandport/container/"
+    description="Start the server from the prebuilt image on a dedicated Linux host."
+  />
+  <LinkCard
+    title="Connect Kortix"
+    href="/sandport/kortix/"
+    description="Configure the Platinum provider and verify a session on a private test instance."
+  />
+  <LinkCard
+    title="Use the dashboard"
+    href="/sandport/dashboard/"
+    description="Inspect workloads, open a terminal and edit files in the optional web console."
+  />
+  <LinkCard
+    title="Try the HTTP API"
+    href="/sandport/examples/"
+    description="Run a command with curl and check that a workspace survives a restart."
+  />
+</CardGrid>
+
+## Plan your deployment
+
+Use a private host for trusted workloads. Docker and local sandboxes share its kernel.
+[Compare backends](/sandport/backends/) before choosing one for your server.
+
+Sandport stores metadata in SQLite by default. You can [switch to PostgreSQL](/sandport/storage/#choose-sqlite-or-postgresql)
+and [keep files on named volumes](/sandport/volumes/). If you already run Sandport,
+[back up your data before upgrading](/sandport/operations/#upgrade-to-v110).
