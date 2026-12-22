@@ -237,12 +237,12 @@ The default Docker container gets 2 CPUs, 4 GiB RAM and a 512-process limit. Kat
 
 Sandport reuses the local Docker Engine connection and guest channels for commands and files. Keep the Docker CLI installed for streaming operations and builds. Set `SANDPORT_DOCKER_CLI=1` to use the previous transport.
 
-Both of these options are off by default and require the local Engine API. See [Docker configuration](docs/operations.md#tune-local-docker) for requirements and limits.
+Both of these options are off by default and use the local Engine API. See [Docker configuration](docs/operations.md#tune-local-docker) for requirements and limits.
 
-- `--warm-pool 1` keeps a single-use default sandbox ready when capacity allows. It reserves a sandbox slot, 2 CPUs, 4 GiB of memory and a bridge.
-- `--docker-subnet` allocates a separate /29 bridge per new sandbox from a dedicated private range. Choose a range that avoids existing networks and routes.
+- `--warm-pool 1` keeps a single-use default sandbox ready under `--backend docker` when capacity allows. It reserves a sandbox slot, 2 CPUs, 4 GiB of memory and a bridge.
+- `--docker-subnet` allocates a separate /29 bridge per new sandbox on Docker, gVisor or Kata. Choose a private range that avoids existing networks and routes.
 
-Use the [Docker networking guide](https://hasdfa.github.io/sandport/networking/) to apply the host firewall and check it at startup with `--require-egress-filter`.
+For untrusted workloads, pair Kata or gVisor with the [host firewall](https://hasdfa.github.io/sandport/networking/) and check it at startup with `--require-egress-filter`. Guarded online sandboxes also require explicit `--sandbox-dns` entries.
 
 ### Live mounts
 

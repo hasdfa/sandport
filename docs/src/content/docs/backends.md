@@ -132,9 +132,10 @@ Run `kill "$server_pid"` when finished. The CI suite also tests stop/start with 
 | Template builds | Opt in with `--builds` for trusted inputs | Preloaded images only |
 | PID limits | Docker receives `--pids-limit=512` | Kata does not apply the 512-process setting in the guest. The VM bounds memory and CPU use. |
 | Writable-layer disk quota | Requires Docker overlay2 on XFS with project quotas. Outside the isolation CI checks. | Refuses `--disk-quota-gb` |
-| Live mounts, warm pools and custom bridge subnet pools | Require `--backend docker` | Require `--backend docker` |
+| Dedicated bridge subnet pool and host egress filter | [Supported](/sandport/networking/) | [Supported](/sandport/networking/) |
+| Live mounts and warm pools | Require `--backend docker` | Require `--backend docker` |
 
-Both backends use an internal Docker bridge by default. To enable egress, start Sandport with `--internet`. Add `--sandbox-dns IP` once per upstream IPv4 resolver. Choose addresses reachable under your host’s egress policy. Without the flag, Sandport copies nameservers from `/etc/resolv.conf` or falls back to `/run/systemd/resolve/resolv.conf`. The guest can read and edit its private `/etc/resolv.conf`. Sandport initializes each new sandbox from the controller’s resolver settings. Sandport copies nameservers only, so host search domains stay on the host. A missing resolver fails online provisioning. Requests with `allow_internet_access: false` can still start offline sandboxes.
+Both backends use an internal Docker bridge by default. For untrusted workloads, configure a dedicated `--docker-subnet`, apply the [host egress filter](/sandport/networking/) and start Sandport with `--require-egress-filter`. To enable routed access, start Sandport with `--internet`. Add `--sandbox-dns IP` once per upstream IPv4 resolver and choose addresses reachable under your host’s egress policy. Guarded online sandboxes require these explicit addresses. Without the flag, Sandport copies nameservers from `/etc/resolv.conf` or falls back to `/run/systemd/resolve/resolv.conf`. The guest can read and edit its private `/etc/resolv.conf`. Sandport copies nameservers only, so host search domains stay on the host. A missing resolver fails online provisioning. Requests with `allow_internet_access: false` can still start offline sandboxes.
 
 ## Other experimental backends
 

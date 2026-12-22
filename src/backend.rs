@@ -155,7 +155,7 @@ pub(crate) async fn image_available(image: &str) -> bool {
     if image.is_empty() {
         return false;
     }
-    if http::enabled() {
+    if http::direct() {
         let name = percent_encoding::utf8_percent_encode(image, percent_encoding::NON_ALPHANUMERIC);
         return http::get(&format!("/images/{name}/json")).await.is_ok();
     }
@@ -166,7 +166,7 @@ pub(crate) async fn image_available(image: &str) -> bool {
 
 pub async fn check_quota_driver() -> Result<()> {
     // Docker's containerd snapshotter can accept --storage-opt size without enforcing it.
-    let rows = if http::enabled() {
+    let rows = if http::direct() {
         let data = http::get("/info").await?;
         (data["Driver"] == "overlay2").then(|| data["DriverStatus"].clone())
     } else {
@@ -191,6 +191,10 @@ pub async fn check_quota_driver() -> Result<()> {
 }
 
 impl Sandbox {
+    fn resolver_file(&self, c: &Config) -> std::path::PathBuf {
+        self.path(c).join("resolv.conf")
+    }
+
     fn container_profile(&self, c: &Config, entry: &str) -> ContainerProfile {
         if entry.is_empty() && self.template == "default" && c.template == "default" {
             return ContainerProfile::idle();
@@ -207,7 +211,7 @@ impl Sandbox {
     }
 
     pub(crate) fn container_target(&self) -> Result<String> {
-        if http::enabled() {
+        if http::direct() {
             let (id, _) = self.generation.split_once('@').ok_or_else(unavailable)?;
             return Ok(id.to_owned());
         }
@@ -240,7 +244,7 @@ impl Sandbox {
     }
 
     pub(crate) async fn container_env_keys(&self) -> Result<BTreeSet<String>> {
-        if http::enabled() {
+        if http::direct() {
             return runtime::env_keys(self).await;
         }
         let output = docker(&[
@@ -256,7 +260,7 @@ impl Sandbox {
     }
 
     pub async fn inspect(&mut self) -> Result<()> {
-        if http::enabled() {
+        if http::direct() {
             return runtime::inspect(self).await;
         }
         let format = match self.backend.as_str() {
@@ -344,7 +348,7 @@ impl Sandbox {
             } else {
                 name.clone()
             };
-            let result = if http::enabled() {
+            let result = if http::direct() {
                 runtime::transition(self, action).await
             } else if action == "stop" {
                 docker(&["stop", "-t", "5", &name]).await.map(drop)
@@ -411,13 +415,13 @@ impl Sandbox {
             }
             return Ok(());
         }
-        if http::enabled() {
+        if http::direct() {
             runtime::create(self, c, image, entry, env, mounts, internet).await?;
             return self.start_container().await;
         }
         let resolver = if internet && container_runtime(&self.backend).is_some() {
             let contents = engine::sandbox_resolv_conf(&c.sandbox_dns)?;
-            let path = self.path(c).join("resolv.conf");
+            let path = self.resolver_file(c);
             tokio::fs::write(&path, contents).await?;
             // The data directory is private and the guest UID can differ from the service UID.
             tokio::fs::set_permissions(&path, Permissions::from_mode(0o666)).await?;
@@ -431,8 +435,12 @@ impl Sandbox {
         let name = self.container();
         let label = format!("sandport.id={}", self.id);
         let podman = self.backend == "podman";
+        let network_id;
         let network = if podman {
             if internet { "pasta" } else { "none" }
+        } else if network::dedicated() {
+            network_id = network::create(self, internet).await?;
+            &network_id
         } else {
             let mut network = vec!["network", "create", "--label", &label];
             if !internet {
@@ -502,6 +510,11 @@ impl Sandbox {
             args.extend(["--mount", mount]);
         }
         let dns: Vec<_> = c.sandbox_dns.iter().map(|ip| ip.to_string()).collect();
+        let dns_label;
+        if resolver.is_some() && network::dedicated() {
+            dns_label = format!("sandport.dns={}", dns.join(","));
+            args.extend(["--label", &dns_label]);
+        }
         if self.backend == "docker" && internet {
             args.extend(dns.iter().flat_map(|ip| ["--dns", ip.as_str()]));
         }
@@ -562,7 +575,7 @@ impl Sandbox {
     }
 
     pub async fn cleanup(&self) -> Result<()> {
-        if http::enabled() {
+        if http::direct() {
             return runtime::cleanup(self).await;
         }
         if self.backend != "local" {

@@ -1,4 +1,6 @@
-use super::{ContainerProfile, engine, http, runtime, unavailable};
+use super::{
+    ContainerProfile, container_runtime, engine, http, runtime, unavailable, wrong_runtime,
+};
 use crate::{Config, Result, Sandbox, err};
 use serde_json::json;
 use std::{
@@ -68,6 +70,10 @@ static POOL: OnceLock<Pool> = OnceLock::new();
 pub(super) fn configure(subnet: DockerSubnet) -> io::Result<()> {
     POOL.set(Pool::new(subnet))
         .map_err(|_| io::Error::other("Docker subnet already configured"))
+}
+
+pub(super) fn dedicated() -> bool {
+    POOL.get().is_some()
 }
 
 impl Pool {
@@ -239,7 +245,7 @@ async fn run_probe(c: &Config, b: &Sandbox, target: SocketAddrV4) -> Result<()> 
     let host = SocketAddrV4::new(gateway, listener.local_addr()?.port()).to_string();
     let path = format!("/containers/create?name={}", b.container());
     let profile = ContainerProfile::idle();
-    let request = json!({
+    let mut request = json!({
         "Image": c.image,
         "Labels": {"sandport.id": b.id},
         "Entrypoint": ["/.sandport"],
@@ -253,6 +259,10 @@ async fn run_probe(c: &Config, b: &Sandbox, target: SocketAddrV4) -> Result<()> 
             "Mounts": [{"Type":"bind","Source":c.executable,"Target":"/.sandport","ReadOnly":true}]
         }
     });
+    let selected = container_runtime(&c.backend);
+    if let Some(selected) = selected {
+        request["HostConfig"]["Runtime"] = selected.into();
+    }
     let (status, data) = http::request("POST", &path, Some(&request)).await?;
     if !status.is_success() {
         return Err(err(
@@ -262,6 +272,14 @@ async fn run_probe(c: &Config, b: &Sandbox, target: SocketAddrV4) -> Result<()> 
         ));
     }
     let id = runtime::object_id(&data)?;
+    if let Some(selected) = selected {
+        let probe = runtime::lookup(b, "containers")
+            .await?
+            .ok_or_else(unavailable)?;
+        if probe["Id"] != id || probe["HostConfig"]["Runtime"] != selected {
+            return Err(wrong_runtime(selected));
+        }
+    }
     let (status, _) = http::request("POST", &format!("/containers/{id}/start"), None).await?;
     if !status.is_success() {
         return Err(err(503, "egress_probe", "Cannot start probe container"));
@@ -281,6 +299,10 @@ async fn run_probe(c: &Config, b: &Sandbox, target: SocketAddrV4) -> Result<()> 
             "Host listener was reachable or the forward filter did not reply. Check sandport firewall --help",
         ));
     }
+    eprintln!(
+        "Egress probe passed on {}: {target} returned ENOPROTOOPT and its neighboring port timed out",
+        selected.unwrap_or("Docker")
+    );
     drop(listener);
     Ok(())
 }
@@ -304,9 +326,14 @@ pub(crate) async fn verify_existing(b: &Sandbox, c: &Config) -> Result<()> {
     let attached = container["NetworkSettings"]["Networks"]
         .as_object()
         .ok_or_else(rejected)?;
-    let cidr = network["IPAM"]["Config"][0]["Subnet"]
-        .as_str()
-        .ok_or_else(rejected)?;
+    let [ipam] = network["IPAM"]["Config"]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(rejected)?
+    else {
+        return Err(rejected());
+    };
+    let cidr = ipam["Subnet"].as_str().ok_or_else(rejected)?;
     let base = cidr
         .strip_suffix("/29")
         .and_then(|s| s.parse::<Ipv4Addr>().ok())
@@ -320,13 +347,43 @@ pub(crate) async fn verify_existing(b: &Sandbox, c: &Config) -> Result<()> {
         })
         || network["Driver"] != "bridge"
         || network["EnableIPv6"] != false
+        || !network["Internal"].is_boolean()
         || (!c.internet && network["Internal"] != true)
+        || !base.to_bits().is_multiple_of(8)
         || !POOL.get().is_some_and(|p| p.contains(base))
         || network["Options"]["com.docker.network.bridge.name"] != bridge(base)
+        || ipam["Gateway"] != json!(Ipv4Addr::from_bits(base.to_bits() + 1))
     {
         return Err(rejected());
     }
-    if network["Internal"] != true && container["HostConfig"]["Dns"] != json!(c.sandbox_dns) {
+    if let Some(selected) = container_runtime(&b.backend)
+        && container["HostConfig"]["Runtime"] != selected
+    {
+        return Err(wrong_runtime(selected));
+    }
+    if network["Internal"] == true {
+        return Ok(());
+    }
+    let resolvers_match = if container_runtime(&b.backend).is_some() {
+        let expected = c
+            .sandbox_dns
+            .iter()
+            .map(Ipv4Addr::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        container["Config"]["Labels"]["sandport.dns"] == expected
+            && container["Mounts"].as_array().is_some_and(|mounts| {
+                mounts.iter().any(|m| {
+                    m["Type"] == "bind"
+                        && m["Source"] == json!(b.resolver_file(c))
+                        && m["Destination"] == "/etc/resolv.conf"
+                        && m["RW"] == true
+                })
+            })
+    } else {
+        container["HostConfig"]["Dns"] == json!(c.sandbox_dns)
+    };
+    if !resolvers_match {
         return Err(err(
             503,
             "egress_filter",

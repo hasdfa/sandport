@@ -122,7 +122,7 @@ impl Metrics {
 
 impl App {
     pub(crate) async fn collect_metrics(self: Arc<Self>) {
-        if !http::enabled() {
+        if !http::direct() {
             return;
         }
         loop {

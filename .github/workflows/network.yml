@@ -11,7 +11,17 @@ permissions:
 
 jobs:
   docker-egress:
-    name: Docker egress and previews
+    name: ${{ matrix.name }} egress and previews
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: docker
+            name: Docker
+          - backend: gvisor
+            name: gVisor
+          - backend: kata
+            name: Kata
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -26,11 +36,27 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y musl-tools nftables dnsmasq-base
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --target "$TARGET"
+      - name: Install the pinned runtime
+        if: matrix.backend != 'docker'
+        run: bash scripts/install-ci-runtime.sh "${{ matrix.backend }}"
       - name: Verify the Rust code
+        if: matrix.backend == 'docker'
         run: |
           cargo fmt --all --check
           cargo clippy --locked --all-targets --target "$TARGET" -- -D warnings
           cargo test --locked --target "$TARGET"
-          cargo build --locked --target "$TARGET"
+      - name: Build Sandport
+        run: cargo build --locked --target "$TARGET"
       - name: Probe sandboxes through the API
-        run: bash scripts/test-network.sh "$PWD/target/$TARGET/debug/sandport"
+        run: |
+          docker version
+          bash scripts/test-network.sh "$PWD/target/$TARGET/debug/sandport" "${{ matrix.backend }}"
+      - name: Docker and runtime diagnostics
+        if: failure()
+        run: |
+          sudo journalctl -u docker -u containerd -n 55 --no-pager
+          if [[ "${{ matrix.backend }}" == kata ]]; then
+            sudo journalctl -t kata -p warning -n 20 --no-pager
+          elif [[ "${{ matrix.backend }}" == gvisor ]]; then
+            sudo find /tmp/runsc-debug -type f -exec tail -n 10 {} + | tail -n 50
+          fi

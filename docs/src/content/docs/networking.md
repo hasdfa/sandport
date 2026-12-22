@@ -1,11 +1,11 @@
 ---
 title: Docker networking
-description: Check what Docker sandboxes can reach and restrict egress with the Sandport host firewall.
+description: Restrict egress for Docker, gVisor and Kata sandboxes with the Sandport host firewall.
 ---
 
-Sandport creates a separate Docker bridge for each sandbox. By default it is an internal bridge with no external route. It can still reach services listening on the bridge gateway. With `--internet`, Sandport can use a bridge that routes through the Docker host. Without an egress filter, that includes routes to private networks and cloud metadata. A create request with `{"allow_internet_access":false}` still gets an internal bridge.
+Sandport creates a separate Docker bridge for each Docker, gVisor or Kata sandbox. By default it is an internal bridge with no external route. It can still reach services listening on the bridge gateway. With `--internet`, Sandport can use a bridge that routes through the Docker host. Without an egress filter, that includes routes to private networks and cloud metadata. A create request with `{"allow_internet_access":false}` still gets an internal bridge.
 
-The table shows what the [network CI job](https://github.com/hasdfa/sandport/actions/workflows/network.yml) observed with test listeners and routes in place. A dash means CI did not exercise that combination. The default internal bridge prevents routed access. A refusal on that bridge alone does not verify the filter. Docker can impose additional restrictions, including isolation between bridges.
+The [Network workflow](https://github.com/hasdfa/sandport/actions/workflows/network.yml) runs a reachability matrix for Docker, gVisor and Kata with test listeners and routes in place. A dash means CI does not exercise that combination. The default internal bridge prevents routed access. A refusal on that bridge alone does not verify the filter. Docker can impose additional restrictions, including isolation between bridges.
 
 | Connection | Default bridge, no filter | `--internet`, no filter | Filter, default bridge | Filter and `--internet` |
 | --- | --- | --- | --- | --- |
@@ -14,13 +14,15 @@ The table shows what the [network CI job](https://github.com/hasdfa/sandport/act
 | Peer sandbox, simulated metadata and private service on an unlisted port | — | Reachable | Blocked | Blocked |
 | Private service on the allowlisted port | — | Reachable | Blocked | Reachable |
 | Public HTTPS | Blocked | Reachable | Blocked | Reachable |
-| External name resolution through Docker DNS | Blocked | Worked | Blocked | Worked |
+| Public DNS resolution | Blocked | Worked | Blocked | Worked |
 | Host IPv6 listener with IPv6 configured on the test bridge | — | Reachable | — | Blocked |
 | Private HTTP preview opened by Sandport | Worked | Worked | Worked | Worked |
 
+The IPv6 case uses a dedicated dual-stack fixture because Sandport's regular sandbox bridges disable IPv6. Kata discovers its Docker interface after VM startup. CI waits for the VM's IPv6 address to become usable and binds to it explicitly because an early connection in Kata used `::1` as its source on the bridge.
+
 ## Install the egress filter
 
-Use the local Engine API on a rootful Linux Docker host. You need `nft` and host firewall privileges for installation. Run `sandport firewall --help` to check that your Sandport build includes the command.
+Use a rootful Linux Docker host with a local Engine socket. Choose `--backend kata` for a separate Linux guest kernel with KVM, or `--backend gvisor` for a userspace kernel without KVM. Follow the [runtime setup guide](/sandport/backends/) for either backend. The filter also supports the default `--backend docker`. You need `nft` and host firewall privileges for installation.
 
 1. Choose an unused, aligned private IPv4 range between `/16` and `/28`. Check Docker networks, host and VPN routes, and the networks the host can reach. Keep the SSH client address you use to administer the host outside the range. The filter also matches those source addresses, so an overlap can cut off SSH. Reserve the `sp-eg-*` bridge name prefix for Sandport. Each sandbox uses one `/29`, including stopped sandboxes. A `/24` provides 32 bridges. Leave one free for the startup probe.
 2. Before the first install, print the rules and check them with `nft`. Substitute your range for the example.
@@ -50,9 +52,9 @@ Use the local Engine API on a rootful Linux Docker host. You need `nft` and host
 
 `--require-egress-filter` requires `--docker-subnet` and Docker Engine 26 or newer (API 1.45). Earlier engines can forward DNS from internal bridges through the host, outside this filter. Sandport refuses guarded startup if the Engine reports an older API version or the version cannot be read. [Docker advisory for CVE-2024-29018](https://github.com/moby/moby/security/advisories/GHSA-mq39-4gv4-mvpx)
 
-The check starts a disposable container from the preloaded template image on a bridge in that range. The probe must fail to reach a real TCP listener on the host gateway and observe the expected rejection and drop for the configured CIDR. The host needs a route to the reserved probe address so the packet reaches the forward filter. Sandport refuses to serve if the check fails. The server uses its normal Docker access for the probe. The check detects a missing or mismatched table under normal routing and assumes the upstream network does not forge replies.
+The check starts a disposable container under the selected runtime from the preloaded template image on a bridge in that range. The probe must fail to reach a real TCP listener on the host gateway, receive the expected ICMP rejection on the TCP port assigned to the exact CIDR, and time out on its neighbor. The host needs a route to the reserved probe address so the packet reaches the forward filter. Sandport refuses to serve if the check fails. The check assumes the upstream network does not forge replies.
 
-Adding or changing the subnet affects new bridges. Before using the startup check, recreate sandboxes whose Docker networks were created before the filter support or outside the selected range. If you are switching off `--internet`, recreate existing sandboxes with internet-enabled bridges. With `--internet` and the guard, existing online sandboxes must have the same explicit `--sandbox-dns` entries as the server. Recreate any that inherited their resolvers or used a different list.
+Adding or changing the subnet affects new bridges. Before using the startup check, recreate sandboxes whose Docker networks were created before the filter support or outside the selected range. If you are switching off `--internet`, recreate existing sandboxes with internet-enabled bridges. With `--internet` and the guard, existing online sandboxes must have been provisioned with the server's explicit `--sandbox-dns` entries. Recreate any that inherited their resolvers or used a different list. For gVisor and Kata, Sandport checks the original resolver configuration recorded at creation and the private `/etc/resolv.conf` bind mount. Guests can edit that file and their DNS traffic still goes through the host filter.
 
 The guard runs only at startup. Removing the table exposes running sandboxes immediately to whatever the remaining Docker and host rules permit. Monitor the `input` and `forward` chains in `sudo nft list table inet sandport_egress` and alert if they disappear after a firewall change.
 
@@ -95,11 +97,11 @@ Enable the nftables service at boot and order it before Docker or any service th
 2. From inside the sandbox, look up the name and test the connection separately. For a sandbox with internet enabled and these tools installed, try the following public destination.
 
    ```bash
-   nslookup -type=A example.com 127.0.0.11
+   nslookup -type=A example.com
    curl --noproxy '*' --connect-timeout 2 -fsS https://example.com/
    ```
 
-   Docker's embedded resolver is at `127.0.0.11`. Docker can send queries to inherited upstream resolvers from the host network namespace, outside this filter. Guarded online sandboxes require explicit `--sandbox-dns IP` entries so queries pass through the filter from the sandbox. Repeat the flag for multiple IPv4 resolvers. Use a reachable public server or allowlist your routed private resolver on port 53. Even after a successful lookup, the filter checks the actual destination address and port.
+   The Docker backend uses the embedded resolver at `127.0.0.11`. Docker can send queries to inherited upstream resolvers from the host network namespace, outside this filter. gVisor and Kata query their upstream resolvers directly. Guarded online sandboxes require explicit `--sandbox-dns IP` entries so queries pass through the filter from the sandbox. Repeat the flag for multiple IPv4 resolvers. Use a reachable public server or allowlist your routed private resolver on port 53. Even after a successful lookup, the filter checks the actual destination address and port.
 3. Run `sudo nft list table inet sandport_egress` on the host before and after the test. Check whether a drop counter increases, and compare the destination IP and port with the allowlist. If the policy permits the flow, check Docker's firewall rules, the host route and whether the service is listening.
 
 ## Remove the filter
@@ -116,4 +118,4 @@ Removal leaves Docker's firewall rules in place. Running the removal command aga
 
 One host table applies to all supported Sandport bridges in the configured range. The allowlist is numeric IPv4 and port only. There are no hostname rules, per-sandbox allowlists or controls through the Platinum network-policy API. The filter blocks IPv6 from those bridges at the host. Image builds use the builder's own networking.
 
-The filter and probe cover `--backend docker` with the local Engine API. Local namespaces, rootless Docker, `gvisor`, `podman`, `docker-remote`, and the `SANDPORT_DOCKER_CLI=1` transport are outside that coverage. Backends without the dedicated subnet allocator require their own network controls.
+The filter and probe cover `--backend docker` with the local Engine API and `gvisor` and `kata` with the local Engine socket and Docker CLI. Local namespaces, rootless Docker, `podman`, `docker-remote` and the Docker backend with `SANDPORT_DOCKER_CLI=1` require their own network controls.
