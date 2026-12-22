@@ -369,6 +369,13 @@ impl Sandbox {
             runtime_arg = format!("--runtime={runtime}");
             args.push(&runtime_arg);
         }
+        let resolver;
+        if self.backend == "kata" && internet {
+            let path = engine::kata_resolver()
+                .map_err(|e| err(503, "resolver_unavailable", &e.to_string()))?;
+            resolver = format!("type=bind,src={path},target=/etc/resolv.conf,readonly");
+            args.extend(["--mount", &resolver]);
+        }
         let quota = format!("size={}G", self.disk);
         if c.limits.disk_quota_gb > 0 {
             args.extend(["--storage-opt", &quota]);

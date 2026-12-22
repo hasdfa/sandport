@@ -482,6 +482,14 @@ impl App {
         {
             return Err(unsupported());
         }
+        let internet = c.internet && input.allow_internet_access.unwrap_or(true);
+        if c.backend == "kata" && internet && input.volumes.contains_key("/etc/resolv.conf") {
+            return Err(err(
+                400,
+                "invalid_volume",
+                "Kata reserves /etc/resolv.conf when Internet access is enabled",
+            ));
+        }
         let hash = hex::encode(Sha256::digest(serde_json::to_vec(&input)?));
         let mut env = input.env;
         env.extend(input.env_vars);
@@ -615,7 +623,6 @@ impl App {
             failures: mounts.failures,
             ..Default::default()
         };
-        let internet = c.internet && input.allow_internet_access.unwrap_or(true);
         let warm = self
             .admit(
                 &mut b,

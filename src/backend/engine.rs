@@ -1,6 +1,7 @@
 use super::{container_runtime, docker, http, network};
 use std::{
     env, fs, io,
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -105,7 +106,25 @@ pub async fn configure(
     }
 }
 
-pub async fn check_kata(image: &str, executable: &Path) -> io::Result<()> {
+pub fn kata_resolver() -> io::Result<&'static str> {
+    // Docker's embedded resolver listens in the host-side network namespace.
+    ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"]
+        .into_iter()
+        .find(|path| fs::read_to_string(path).is_ok_and(|text| {
+            text.lines().any(|line| {
+                let mut fields = line.split_whitespace();
+                fields.next() == Some("nameserver")
+                    && fields.next().and_then(|s| s.parse::<Ipv4Addr>().ok())
+                        .is_some_and(|ip| !ip.is_loopback() && !ip.is_unspecified())
+            })
+        }))
+        .ok_or_else(|| io::Error::other("Kata --internet requires a reachable non-loopback IPv4 resolver in /etc/resolv.conf or /run/systemd/resolve/resolv.conf"))
+}
+
+pub async fn check_kata(image: &str, executable: &Path, internet: bool) -> io::Result<()> {
+    if internet {
+        kata_resolver()?;
+    }
     let missing = || {
         io::Error::other(
             "Kata requires a working io.containerd.kata.v2 shim, KVM and a preloaded --image; could not boot and verify the guest kernel",
