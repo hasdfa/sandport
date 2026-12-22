@@ -18,7 +18,7 @@ The [Network workflow](https://github.com/hasdfa/sandport/actions/workflows/netw
 | Host IPv6 listener with IPv6 configured on the test bridge | — | Reachable | — | Blocked |
 | Private HTTP preview opened by Sandport | Worked | Worked | Worked | Worked |
 
-The IPv6 case uses a dedicated dual-stack fixture because Sandport's `sp-eg-*` sandbox bridges disable IPv6. Kata can discover its Docker interface after VM startup, so the fixture waits for the guest route and sets Docker's assigned IPv6 address inside the VM.
+The IPv6 case uses a dedicated dual-stack fixture because Sandport's regular sandbox bridges disable IPv6. Kata discovers its Docker interface after VM startup. CI waits for the VM's IPv6 address to become usable and binds to it explicitly because an early connection in Kata used `::1` as its source on the bridge.
 
 ## Install the egress filter
 

@@ -124,18 +124,17 @@ probe() {
 }
 probe_ipv6() {
   local status=0
-  sudo timeout 7 tcpdump -p -nei sp-eg-0af760f8 -l 'ip6' >"$root/ipv6.log" 2>&1 &
-  docker exec sandport-ci-ipv6 curl -qfsS --noproxy '*' --connect-timeout 2 --max-time 6 \
+  docker exec sandport-ci-ipv6 curl -qfsS --noproxy '*' --interface fd96:247::2 \
+    --connect-timeout 5 --max-time 6 --output /dev/null \
     'http://[fd96:247::1]:18081/' || status=$?
   case "$1:$status" in
     allowed:0|blocked:7|blocked:28) echo "$1 | host IPv6 listener" ;;
     *)
       echo "::error::host IPv6 listener expected $1, curl returned $status"
       docker inspect -f '{{.State.Pid}} {{json .NetworkSettings.Networks}}' sandport-ci-ipv6
-      docker exec sandport-ci-ipv6 sh -c 'ip -6 addr; ip -6 route; ip -6 neigh; cat /proc/net/tcp6'
+      docker exec sandport-ci-ipv6 sh -c 'ip -6 addr; ip -6 route; ip -6 neigh'
       ip -6 addr show dev sp-eg-0af760f8
       ip -6 neigh show dev sp-eg-0af760f8
-      cat "$root/ipv6.log"
       curl -qgfsS --noproxy '*' -m 2 'http://[fd96:247::1]:18081/' || true
       return 1
       ;;
@@ -473,11 +472,10 @@ docker create --init --name sandport-ci-ipv6 --runtime "$runtime" --network sand
   --ip6 fd96:247::2 "${ipv6_caps[@]}" "$image" sleep 3600
 docker start sandport-ci-ipv6
 if [[ "$backend" == kata ]]; then
-  # Kata discovers Docker's interface after VM creation.
+  # Kata discovers Docker's interface after VM creation. Wait for a usable source address.
   docker exec sandport-ci-ipv6 sh -ec '
     for i in $(seq 1 50); do
-      if ip -4 route show default dev eth0 2>/dev/null | grep -q "^default"; then
-        ip -6 addr replace fd96:247::2/64 dev eth0 nodad
+      if ip -6 -o addr show dev eth0 scope global -tentative -dadfailed 2>/dev/null | grep -q "fd96:247::2/64"; then
         exit
       fi
       sleep .2
