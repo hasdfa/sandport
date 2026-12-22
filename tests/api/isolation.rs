@@ -189,12 +189,15 @@ async fn verify_runtime(s: &Server, backend: &str, runtime: &str, id: &str) {
 }
 
 async fn verify(backend: &str, runtime: &str) {
-    let host = "api.github.com";
+    let host = "example.com";
     let endpoint = (host, 443)
         .to_socket_addrs()
         .unwrap()
         .find(|addr| {
-            addr.is_ipv4() && TcpStream::connect_timeout(addr, Duration::from_secs(3)).is_ok()
+            // Some runners resolve names to a proxy on their own loopback, which guests cannot reach.
+            addr.is_ipv4()
+                && !addr.ip().is_loopback()
+                && TcpStream::connect_timeout(addr, Duration::from_secs(3)).is_ok()
         })
         .expect("runner must reach the outbound probe by IP");
     let ip = endpoint.ip();

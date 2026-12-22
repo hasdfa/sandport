@@ -3,7 +3,7 @@ title: Backends
 description: Compare Docker, local Linux, gVisor and Kata, and set up and verify the backend you choose.
 ---
 
-**Choose Docker for the documented Kortix setup.** Use local mode for trusted, offline development. Consider gVisor or Kata when you need an additional isolation boundary. The `--backend` flag selects one backend for the whole server. Each backend uses a separate data directory. API requests cannot switch backends or mount arbitrary host paths.
+**Choose Docker for the documented Kortix setup.** Use local mode for trusted, offline development. For code you do not trust, use Kata or gVisor and follow the [isolation guide](/sandport/isolation/). The `--backend` flag selects one backend for the whole server. Each backend uses a separate data directory. API requests cannot switch backends or mount arbitrary host paths.
 
 :::caution[Keep the API private]
 The service key grants control over all managed sandboxes. Docker and local sandboxes share the host kernel. gVisor and Kata are experimental. A sandbox on an internal bridge can still reach services on the host.

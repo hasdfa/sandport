@@ -32,7 +32,7 @@ Check that the guest process is listening on its container interface at the expo
 
 ## 503 during provisioning
 
-For Docker, gVisor or Kata, check the local daemon, the preloaded image, available Docker bridge subnets and the Sandport executable path. The [custom subnet pool](/sandport/storage/#reserve-docker-capacity) requires `--backend docker`. In local mode, verify that the user can create unprivileged namespaces and the host has a merged `/usr`.
+For Docker, gVisor or Kata, check the local daemon, the preloaded image, available Docker bridge subnets and the Sandport executable path. The [custom subnet pool](/sandport/storage/#reserve-docker-capacity) works with all three. In local mode, verify that the user can create unprivileged namespaces and the host has a merged `/usr`.
 
 ## gVisor or Kata will not start
 
