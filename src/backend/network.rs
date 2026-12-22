@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 use tokio::time::{sleep, timeout};
 
 pub(crate) const BRIDGE_PREFIX: &str = "sp-eg-";
+const GUARD_API_REQUIREMENT: &str = "--require-egress-filter requires Docker Engine 26 or later (API 1.45) to prevent internal-bridge DNS forwarding through the host";
 
 #[derive(Clone, Copy)]
 pub(crate) struct DockerSubnet {
@@ -163,7 +164,38 @@ pub(super) async fn create(b: &Sandbox, internet: bool) -> Result<String> {
     }).await.map_err(|_| unavailable())?
 }
 
+fn parse_api_version(value: &str) -> Option<(u32, u32)> {
+    let (major, minor) = value.split_once('.')?;
+    if !major
+        .bytes()
+        .chain(minor.bytes())
+        .all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+fn require_guard_api(value: Option<&str>) -> io::Result<()> {
+    match value.and_then(parse_api_version) {
+        Some(version) if version >= (1, 45) => Ok(()),
+        Some((major, minor)) => Err(io::Error::other(format!(
+            "{GUARD_API_REQUIREMENT}. The Engine reports API {major}.{minor}"
+        ))),
+        None => Err(io::Error::other(format!(
+            "{GUARD_API_REQUIREMENT}. The Engine did not report a valid API version"
+        ))),
+    }
+}
+
 pub(crate) async fn probe(c: &Config, subnet: DockerSubnet) -> io::Result<()> {
+    let engine = http::get("/version").await.map_err(|_| {
+        io::Error::other(format!(
+            "{GUARD_API_REQUIREMENT}. Cannot read the Engine API version"
+        ))
+    })?;
+    require_guard_api(engine["ApiVersion"].as_str())?;
+
     let mut b = Sandbox::default();
     let marker = engine::probe_marker(&c.dir);
     b.id = format!("egress-probe-{}", &marker[..32]);
@@ -310,6 +342,32 @@ pub(crate) async fn verify_existing(b: &Sandbox, c: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_networks_require_numeric_engine_api_1_45() {
+        for value in ["1.45", "1.46", "1.100", "2.0"] {
+            assert!(require_guard_api(Some(value)).is_ok(), "{value}");
+        }
+        for value in ["1.9", "1.44", "0.99"] {
+            let error = require_guard_api(Some(value)).unwrap_err();
+            assert!(error.to_string().contains(&format!("reports API {value}")));
+        }
+        for value in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("1.45.0"),
+            Some("+1.45"),
+            Some("1.x"),
+        ] {
+            let error = require_guard_api(value).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("did not report a valid API version")
+            );
+        }
+    }
 
     #[test]
     fn probe_target_identifies_the_whole_pool() {

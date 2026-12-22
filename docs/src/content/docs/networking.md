@@ -48,7 +48,9 @@ Use the local Engine API on a rootful Linux Docker host. You need `nft` and host
 
 ### What the startup check verifies
 
-`--require-egress-filter` requires `--docker-subnet`. It starts a disposable container from the preloaded template image on a bridge in that range. The probe must fail to reach a real TCP listener on the host gateway and observe the expected rejection and drop for the configured CIDR. The host needs a route to the reserved probe address so the packet reaches the forward filter. Sandport refuses to serve if the check fails. The server uses its normal Docker access for the probe.
+`--require-egress-filter` requires `--docker-subnet` and Docker Engine 26 or newer (API 1.45). Earlier engines can forward DNS from internal bridges through the host, outside this filter. Sandport refuses guarded startup if the Engine reports an older API version or the version cannot be read. [Docker advisory for CVE-2024-29018](https://github.com/moby/moby/security/advisories/GHSA-mq39-4gv4-mvpx)
+
+The check starts a disposable container from the preloaded template image on a bridge in that range. The probe must fail to reach a real TCP listener on the host gateway and observe the expected rejection and drop for the configured CIDR. The host needs a route to the reserved probe address so the packet reaches the forward filter. Sandport refuses to serve if the check fails. The server uses its normal Docker access for the probe. The check detects a missing or mismatched table under normal routing and assumes the upstream network does not forge replies.
 
 Adding or changing the subnet affects new bridges. Before using the startup check, recreate sandboxes whose Docker networks were created before the filter support or outside the selected range. If you are switching off `--internet`, recreate existing sandboxes with internet-enabled bridges. With `--internet` and the guard, existing online sandboxes must have the same explicit `--sandbox-dns` entries as the server. Recreate any that inherited their resolvers or used a different list.
 
@@ -81,7 +83,9 @@ delete table inet sandport_egress
 include "/etc/nftables.d/sandport.nft"
 ```
 
-Keep Docker's rules outside any global `flush ruleset` in your firewall reload or stop configuration. Prefer `sudo systemctl reload nftables` after adding the include. Some units flush all rules on stop. To use `systemctl restart nftables` on those hosts, clear that stop action with `ExecStop=` in a `[Service]` drop-in before restarting. Check the configuration with `sudo nft -c -f /etc/nftables.conf` and list the Sandport table after the reload.
+**Before reloading**, check `/etc/nftables.conf` for `flush ruleset`, which is present in the stock Debian and Ubuntu configuration. Remove that line or replace it with a flush scoped to a table you manage. A global flush deletes Docker's nftables rules, including those installed through `iptables-nft`. That can break NAT, published ports and bridge isolation.
+
+Check the edited configuration with `sudo nft -c -f /etc/nftables.conf`, then run `sudo systemctl reload nftables` and list the Sandport table. Some units flush all rules on stop. To use `systemctl restart nftables` on those hosts, clear that stop action with `ExecStop=` in a `[Service]` drop-in before restarting.
 
 Enable the nftables service at boot and order it before Docker or any service that starts the sandboxes. Update the saved file whenever you change the subnet or allowlist. After reboot, verify the table is listed and guarded Sandport startup succeeds.
 
