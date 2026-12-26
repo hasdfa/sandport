@@ -2,7 +2,7 @@ use super::{
     container_runtime, docker, engine, engine_command, invoke, unavailable, wrong_runtime,
 };
 use crate::{Config, Result, Sandbox, image::Image};
-use std::{fs::File, io, path::Path, process::Stdio, time::Duration};
+use std::{fs::File, io, path::Path, process::Stdio};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::SyncIoBridge;
 
@@ -47,17 +47,7 @@ fn container(c: &Config, template: &str) -> Sandbox {
 }
 
 pub(crate) async fn cleanup(c: &Config, template: &str) -> Result<()> {
-    let b = container(c, template);
-    let mut result = Ok(());
-    // Docker can finish a create or a removal after its client is gone.
-    for delay in [0, 200, 1000] {
-        tokio::time::sleep(Duration::from_millis(delay)).await;
-        result = b.cleanup().await;
-        if result.is_ok() {
-            break;
-        }
-    }
-    result
+    container(c, template).cleanup().await
 }
 
 // A previous server can leave a builder behind after its template already failed.
@@ -104,7 +94,7 @@ pub(crate) async fn build(
         "none".into()
     };
     let resolver = if c.internet {
-        Some(super::write_resolver(c, &dir.join("resolv.conf")).await?)
+        Some(super::write_resolver(c, &dir.join("resolv.conf"), ",readonly").await?)
     } else {
         None
     };

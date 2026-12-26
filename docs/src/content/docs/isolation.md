@@ -70,7 +70,7 @@ For each build, Sandport:
 2. Gives it the same network rules as an online sandbox, including the egress filter and `--sandbox-dns`. Without `--internet` it has no network, so only `FROM scratch` can work.
 3. Checks the finished image: layer digests, total size and archive entries that would expand on disk.
 4. Discards the tags, labels, history and `ONBUILD` instructions in the image and gives it a new Sandport tag. A build cannot replace another template.
-5. Deletes the guest and everything in it.
+5. Deletes the guest and everything in it. Stopping Sandport ends running builds, and their templates become `failed`. Removing a busy Kata guest takes about 10 seconds, so stopping or restarting can take that much longer.
 
 **Pros**
 - Users can bring their own Dockerfiles without a second machine.

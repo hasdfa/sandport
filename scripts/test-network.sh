@@ -173,6 +173,11 @@ check_dns() {
     | jq -e 'if .exit_code==0 then true else error(.stdout + .stderr) end' >/dev/null
   echo 'allowed | public DNS'
 }
+# A cold public resolver can take longer than the connection timeout that probe allows.
+check_private_name() {
+  guest "$client" "nslookup -type=A '$private_name' $dns_server" \
+    | jq -e --arg ip "$private" 'if .exit_code==0 and (.stdout | contains($ip)) then true else error(.stdout + .stderr) end' >/dev/null
+}
 check_offline() {
   probe "$client" blocked 'public IPv4 HTTPS' 'https://1.1.1.1/'
   guest "$client" "timeout 6 nslookup example.com $dns_server" | jq -e '.exit_code!=0' >/dev/null
@@ -413,6 +418,7 @@ create_targets
 assert_private_targets allowed
 check_build allowed
 probe "$client" allowed 'routed private endpoint at the allowlisted port' "http://$private:8081/"
+check_private_name
 probe "$client" allowed 'public name resolving to the routed private endpoint' "http://$private_name:8080/"
 check_dns
 probe "$client" allowed 'public HTTPS' 'https://example.com/'
@@ -453,8 +459,7 @@ assert_private_targets blocked
 check_build blocked
 probe "$client" allowed 'routed private endpoint at the allowlisted port' "http://$private:8081/"
 probe "$client" allowed 'direct route to the public-address DNAT target' "http://$public_peer:8080/"
-guest "$client" "nslookup -type=A '$private_name' $dns_server" \
-  | jq -e --arg ip "$private" 'if .exit_code==0 and (.stdout | contains($ip)) then true else error(.stdout + .stderr) end' >/dev/null
+check_private_name
 probe "$client" blocked 'public name resolving to the routed private endpoint' "http://$private_name:8080/"
 check_dns
 probe "$client" allowed 'public HTTPS' 'https://example.com/'

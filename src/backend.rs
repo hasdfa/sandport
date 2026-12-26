@@ -436,7 +436,7 @@ impl Sandbox {
             return self.start_container().await;
         }
         let resolver = if internet && container_runtime(&self.backend).is_some() {
-            Some(write_resolver(c, &self.resolver_file(c)).await?)
+            Some(write_resolver(c, &self.resolver_file(c), "").await?)
         } else {
             None
         };
@@ -615,13 +615,13 @@ impl Sandbox {
     }
 }
 
-async fn write_resolver(c: &Config, path: &std::path::Path) -> Result<String> {
+async fn write_resolver(c: &Config, path: &std::path::Path, options: &str) -> Result<String> {
     let contents = engine::sandbox_resolv_conf(&c.sandbox_dns)?;
     tokio::fs::write(path, contents).await?;
     // The data directory is private and the guest UID can differ from the service UID.
     tokio::fs::set_permissions(path, Permissions::from_mode(0o666)).await?;
     Ok(format!(
-        "type=bind,src={},target=/etc/resolv.conf",
+        "type=bind,src={},target=/etc/resolv.conf{options}",
         path.display()
     ))
 }

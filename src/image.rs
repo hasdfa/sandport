@@ -149,8 +149,13 @@ fn scan_layer(layer: &mut impl Read) -> io::Result<()> {
             || kind.is_gnu_longlink()
             || kind.is_pax_local_extensions()
             || kind.is_pax_global_extensions();
+        // Go reads an old-style NUL type with a trailing slash as a directory without data.
+        let known = match entry.header().as_bytes()[156] {
+            0 => entry.size() == 0,
+            flag => matches!(flag, b'0'..=b'7' | b'x' | b'g' | b'L' | b'K'),
+        };
         if n == MAX_FILES
-            || kind.is_gnu_sparse()
+            || !known
             || (header_only && entry.size() != 0)
             || (extension && entry.size() > 1 << 20)
         {
@@ -398,6 +403,28 @@ mod tests {
             let data = layer(kind, size, pax);
             assert!(read(&data, LIMIT).is_err(), "{kind:?} {pax:?}");
         }
+    }
+
+    #[test]
+    fn refuses_entries_hidden_in_an_old_style_directory() {
+        let mut hidden = tar::Builder::new(Vec::new());
+        hidden
+            .append_pax_extensions([("GNU.sparse.size", b"1099511627776".as_slice())])
+            .unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_size(0);
+        hidden.append_data(&mut header, "big", io::empty()).unwrap();
+        let mut hidden = hidden.into_inner().unwrap();
+        hidden.truncate(1536);
+        let mut header = tar::Header::new_ustar();
+        header.set_path("d/").unwrap();
+        header.set_size(hidden.len() as u64);
+        header.as_mut_bytes()[156] = 0;
+        header.set_cksum();
+        let mut tar = tar::Builder::new(Vec::new());
+        tar.append(&header, hidden.as_slice()).unwrap();
+        let data = tar.into_inner().unwrap();
+        assert!(scan_layer(&mut data.as_slice()).is_err());
     }
 
     #[test]

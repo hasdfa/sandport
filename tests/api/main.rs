@@ -89,7 +89,8 @@ impl Server {
             base: format!("http://{addr}/v1/sandboxes"),
             key,
         };
-        timeout(Duration::from_secs(10), async {
+        // Startup removes an interrupted Kata build, which takes Docker ten seconds.
+        timeout(Duration::from_secs(30), async {
             loop {
                 assert_eq!(server.child.try_wait().unwrap(), None, "server exited");
                 if tokio::net::TcpStream::connect(addr).await.is_ok() {

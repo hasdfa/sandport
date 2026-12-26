@@ -34,6 +34,7 @@ use tokio::{
     sync::{Mutex, Semaphore, watch},
     time::{sleep, timeout},
 };
+use tokio_util::sync::CancellationToken;
 
 const MAX_UPLOAD: u64 = 1 << 30;
 const MAX_EXPANDED: u64 = 4 << 30;
@@ -130,6 +131,7 @@ pub struct Templates {
     uploads: Arc<Mutex<HashMap<String, Upload>>>,
     slots: Arc<Semaphore>,
     building: Arc<AtomicU32>,
+    shutdown: CancellationToken,
 }
 
 async fn available(image: &str) -> bool {
@@ -206,6 +208,7 @@ impl Templates {
             uploads: Arc::default(),
             slots: Arc::new(Semaphore::new(2)),
             building: Arc::default(),
+            shutdown: CancellationToken::new(),
         })
     }
 
@@ -222,7 +225,9 @@ impl Templates {
     }
 
     pub async fn drain(&self) {
-        if timeout(Duration::from_secs(15), self.slots.acquire_many(2))
+        self.shutdown.cancel();
+        // Docker takes ten seconds to remove a Kata guest that is still running a build step.
+        if timeout(Duration::from_secs(25), self.slots.acquire_many(2))
             .await
             .is_err()
         {
@@ -623,6 +628,7 @@ impl Templates {
         let rows = self.rows.clone();
         let dir = self.dir.clone();
         let config = self.config.clone();
+        let shutdown = self.shutdown.clone();
         let mut records = rows.lock().await;
         if !row.source_template_id.is_empty() && !records.contains_key(&row.source_template_id) {
             return Err(err(409, "template_not_found", "Source template removed"));
@@ -635,7 +641,7 @@ impl Templates {
             let _slot = slot;
             let result = match context {
                 Context::Full(file, name) if config.builder.is_some() => {
-                    build_isolated(&config, &dir, &row, file, name).await
+                    build_isolated(&config, &dir, &row, (file, name), &shutdown).await
                 }
                 context => timeout(DEADLINE, build(&dir, &row, context))
                     .await
@@ -745,8 +751,8 @@ async fn build_isolated(
     c: &Config,
     dir: &Path,
     row: &Template,
-    file: File,
-    dockerfile: String,
+    (file, dockerfile): (File, String),
+    shutdown: &CancellationToken,
 ) -> std::result::Result<(), &'static str> {
     const FAILED: &str =
         "Isolated build failed. Check the Dockerfile, its network access and --build-memory-mb.";
@@ -781,13 +787,21 @@ async fn build_isolated(
             Err("Docker could not load the built image")
         }
     };
-    let result = timeout(DEADLINE, run)
-        .await
-        .unwrap_or(Err("Isolated build deadline exceeded"));
-    if crate::backend::builder::cleanup(c, &row.id).await.is_err() {
+    let result = tokio::select! {
+        result = timeout(DEADLINE, run) => {
+            result.unwrap_or(Err("Isolated build deadline exceeded"))
+        }
+        _ = shutdown.cancelled() => Err("server stopped during build"),
+    };
+    // The caller holds the reservation until the guest is really gone.
+    while crate::backend::builder::cleanup(c, &row.id).await.is_err() {
         eprintln!("{}", json!({"event":"build_cleanup_failed","id":row.id}));
+        sleep(Duration::from_secs(5)).await;
     }
     if result.is_err() {
+        // Docker can finish a create after its client is gone.
+        sleep(Duration::from_secs(1)).await;
+        let _ = crate::backend::builder::cleanup(c, &row.id).await;
         let _ = docker(&["image", "rm", &row.image]).await;
     }
     result

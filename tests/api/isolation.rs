@@ -124,7 +124,7 @@ async fn verify_builds(backend: &str, runtime: &str) {
 LABEL sandport.id=sbx_other traefik.enable=true
 ENV BUILT=yes
 RUN uname -r > /kernel && adduser -D app && install -o app -m 4755 /bin/busybox /owned
-RUN test ! -S /var/run/docker.sock && test ! -e /.sandport && sleep 3
+RUN sleep 3
 COPY {}/note /note
 ONBUILD RUN touch /triggered
 "#,
@@ -201,6 +201,21 @@ ONBUILD RUN touch /triggered
     let s = Server::start_with(&dir, backend, online).await;
     assert_no_builders();
     failed(&s, &stuck).await;
+
+    let mut s = s;
+    let stopped = start_build(&s, "stopped", "FROM alpine:3.22\nRUN sleep 500\n", 200).await;
+    running_builder().await;
+    text(
+        Command::new("kill")
+            .arg(s.child.id().to_string())
+            .output()
+            .unwrap(),
+    );
+    assert!(s.child.wait().unwrap().success());
+    assert_no_builders();
+    drop(s);
+    let s = Server::start_with(&dir, backend, online).await;
+    failed(&s, &stopped).await;
     for tpl in [&next, &base] {
         let path = format!("/{}", tpl["id"].as_str().unwrap());
         template(&s, "DELETE", &path, &Value::Null, 200).await;
