@@ -85,10 +85,10 @@ impl App {
                 for b in boxes.values().filter(|b| !b.standby) {
                     *states.entry(&b.state).or_insert(0_u64) += 1;
                 }
+                let (cpu, ram) = self.reserved(&boxes);
                 Ok(Json(json!({"backend":c.backend,"database":c.store.engine(),"states":states,
                     "warm_pool":{"target":c.warm_pool,"ready":boxes.values().filter(|b| b.standby && b.state=="running").count()},
-                    "reserved":{"sandboxes":boxes.len(),"cpu":boxes.values().map(|b|u64::from(b.cpu)).sum::<u64>(),
-                    "memory_mb":boxes.values().map(|b|u64::from(b.ram)).sum::<u64>()},
+                    "reserved":{"sandboxes":boxes.len(),"cpu":cpu,"memory_mb":ram},
                     "limits":{"sandboxes":c.limits.max_sandboxes,"cpu":c.limits.max_cpu,"memory_mb":c.limits.max_memory_mb,
                     "disk_gb":c.limits.disk_quota_gb,"volume_bytes":c.volume_quota}})).into_response())
             }
@@ -98,6 +98,10 @@ impl App {
                     return Err(err(409, "template_in_use", "Template in use"));
                 }
                 self.templates.handle(req).await
+            }
+            ("POST", ["v1", "templates", "from-build"]) if c.builds => {
+                let slot = self.reserve_build().await?;
+                self.templates.start_build(req, slot).await
             }
             (_, ["v1", "templates", ..]) => self.templates.handle(req).await,
             ("GET", ["v1", "volumes", name, "mounts"]) if volumes => self.volume_mounts(name).await,

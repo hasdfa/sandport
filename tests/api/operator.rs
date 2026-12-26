@@ -134,7 +134,13 @@ async fn docker_environment_and_commands() {
     check_env("docker").await;
 }
 
-async fn template(s: &Server, method: &str, path: &str, input: &Value, status: u16) -> Value {
+pub(super) async fn template(
+    s: &Server,
+    method: &str,
+    path: &str,
+    input: &Value,
+    status: u16,
+) -> Value {
     let url = s.base.replace("/sandboxes", "/templates") + path;
     let req = Request::builder()
         .method(method)
@@ -145,7 +151,7 @@ async fn template(s: &Server, method: &str, path: &str, input: &Value, status: u
     decode(&res)
 }
 
-async fn upload(s: &Server, content: Vec<u8>) -> Value {
+pub(super) async fn upload(s: &Server, content: Vec<u8>) -> Value {
     let grant = template(s, "POST", "/from-build/presign", &json!({}), 200).await;
     assert_eq!(
         s.send(Request::put(grant["upload_url"].as_str().unwrap()), content)
@@ -156,7 +162,7 @@ async fn upload(s: &Server, content: Vec<u8>) -> Value {
     grant["context_s3_key"].clone()
 }
 
-async fn ready(s: &Server, tpl: &Value) {
+pub(super) async fn ready(s: &Server, tpl: &Value) {
     let path = format!("/{}", tpl["id"].as_str().unwrap());
     for _ in 0..240 {
         let row = template(s, "GET", &path, &Value::Null, 200).await;

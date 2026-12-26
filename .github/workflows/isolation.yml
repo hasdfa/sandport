@@ -21,6 +21,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.99.1
       TARGET: x86_64-unknown-linux-musl
+      BUILDER_IMAGE: moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
       SANDBOX_IMAGE: python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -32,6 +33,7 @@ jobs:
         run: |
           docker version
           docker pull "$SANDBOX_IMAGE"
+          docker pull "$BUILDER_IMAGE"
           if [[ "${{ matrix.backend }}" == gvisor ]]; then
             docker run --rm --runtime=runsc --network=none --entrypoint uname "$SANDBOX_IMAGE" -r
           fi
@@ -42,6 +44,10 @@ jobs:
         env:
           BACKEND: ${{ matrix.backend }}
         run: cargo test --locked --release --target "$TARGET" --test api -- --ignored "isolation::optional_runtime_$BACKEND" --exact --nocapture
+      - name: Verify isolated builds through the Sandport API
+        env:
+          BACKEND: ${{ matrix.backend }}
+        run: cargo test --locked --release --target "$TARGET" --test api -- --ignored "isolation::isolated_builds_$BACKEND" --exact --nocapture
       - name: Docker and runtime diagnostics
         if: failure()
         run: |

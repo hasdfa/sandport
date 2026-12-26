@@ -1,0 +1,413 @@
+// A finished isolated build is untrusted input. Check it and write a new archive for `docker load`.
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::{self, Read, Write},
+    os::unix::{ffi::OsStrExt, fs::FileExt},
+};
+use tar::EntryType;
+
+const MAX_BLOBS: usize = 4096;
+const MAX_LAYERS: usize = 127;
+const MAX_FILES: usize = 2_000_000;
+const MAX_METADATA: u64 = 4 << 20;
+
+// Labels, history and ONBUILD are dropped: host tools act on labels, and a later build runs ONBUILD.
+const CONFIG_KEYS: [&str; 11] = [
+    "User",
+    "Env",
+    "Entrypoint",
+    "Cmd",
+    "WorkingDir",
+    "Volumes",
+    "ExposedPorts",
+    "StopSignal",
+    "StopTimeout",
+    "Healthcheck",
+    "Shell",
+];
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Manifest {
+    config: String,
+    layers: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+struct Blob {
+    offset: u64,
+    size: u64,
+}
+
+pub struct Image {
+    file: File,
+    config: Vec<u8>,
+    layers: Vec<(String, Blob)>,
+}
+
+fn invalid(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+struct Section<'a> {
+    file: &'a File,
+    offset: u64,
+    end: u64,
+}
+
+impl<'a> Section<'a> {
+    fn new(file: &'a File, blob: Blob) -> Self {
+        Self {
+            file,
+            offset: blob.offset,
+            end: blob.offset + blob.size,
+        }
+    }
+}
+
+impl Read for Section<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = usize::try_from(self.end - self.offset).unwrap_or(usize::MAX);
+        let len = left.min(buf.len());
+        let n = self.file.read_at(&mut buf[..len], self.offset)?;
+        self.offset += n as u64;
+        Ok(n)
+    }
+}
+
+struct Hashed<R>(R, Sha256);
+
+impl<R: Read> Read for Hashed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        self.1.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+fn index(file: &File, size: u64) -> io::Result<HashMap<String, Blob>> {
+    let mut blobs = HashMap::new();
+    let mut archive = tar::Archive::new(Section::new(file, Blob { offset: 0, size }));
+    for (n, entry) in archive.entries()?.raw(true).enumerate() {
+        let entry = entry?;
+        if n == MAX_BLOBS {
+            return Err(invalid("Too many image archive entries"));
+        }
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            continue;
+        }
+        let blob = Blob {
+            offset: entry.raw_file_position(),
+            size: entry.size(),
+        };
+        let name = String::from_utf8(entry.path_bytes().into_owned())
+            .map_err(|_| invalid("Invalid image archive path"))?;
+        if !kind.is_file()
+            || blob
+                .offset
+                .checked_add(blob.size)
+                .is_none_or(|end| end > size)
+            || blobs.insert(name, blob).is_some()
+        {
+            return Err(invalid("Unexpected image archive entry"));
+        }
+    }
+    Ok(blobs)
+}
+
+fn metadata(file: &File, blobs: &HashMap<String, Blob>, name: &str) -> io::Result<Vec<u8>> {
+    let blob = *blobs
+        .get(name)
+        .filter(|b| b.size <= MAX_METADATA)
+        .ok_or_else(|| invalid("Missing or oversized image metadata"))?;
+    let mut data = Vec::new();
+    Section::new(file, blob).read_to_end(&mut data)?;
+    Ok(data)
+}
+
+// Docker writes a sparse file's full logical size, and disagreeing parsers could hide one.
+fn scan_layer(layer: &mut impl Read) -> io::Result<()> {
+    let mut archive = tar::Archive::new(layer);
+    for (n, entry) in archive.entries()?.raw(true).enumerate() {
+        let mut entry = entry?;
+        let kind = entry.header().entry_type();
+        let header_only = matches!(
+            kind,
+            EntryType::Link
+                | EntryType::Symlink
+                | EntryType::Char
+                | EntryType::Block
+                | EntryType::Directory
+                | EntryType::Fifo
+        );
+        let extension = kind.is_gnu_longname()
+            || kind.is_gnu_longlink()
+            || kind.is_pax_local_extensions()
+            || kind.is_pax_global_extensions();
+        if n == MAX_FILES
+            || kind.is_gnu_sparse()
+            || (header_only && entry.size() != 0)
+            || (extension && entry.size() > 1 << 20)
+        {
+            return Err(invalid("Unsupported image layer entry"));
+        }
+        if (kind.is_pax_local_extensions() || kind.is_pax_global_extensions())
+            && let Some(fields) = entry.pax_extensions()?
+        {
+            for field in fields {
+                let field = field?;
+                let key = field.key_bytes();
+                if key == b"size" || key.starts_with(b"GNU.sparse") {
+                    return Err(invalid("Unsupported image layer entry"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn clean_config(data: &[u8], template: &str) -> io::Result<(Vec<u8>, Vec<String>)> {
+    let source: Value = serde_json::from_slice(data)?;
+    let digests: Vec<String> = serde_json::from_value(source["rootfs"]["diff_ids"].clone())?;
+    let digests = digests
+        .iter()
+        .map(|id| {
+            id.strip_prefix("sha256:")
+                .filter(|hex| {
+                    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+                .map(str::to_owned)
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| invalid("Invalid image layer digest"))?;
+    if source["os"] != "linux" || !source["architecture"].is_string() {
+        return Err(invalid("Expected a Linux image"));
+    }
+    let mut config: Map<String, Value> = CONFIG_KEYS
+        .iter()
+        .filter_map(|key| {
+            let value = source["config"].get(key).filter(|v| !v.is_null())?;
+            Some((key.to_string(), value.clone()))
+        })
+        .collect();
+    config.insert("Labels".into(), json!({"sandport.template":template}));
+    let mut clean = json!({
+        "architecture":source["architecture"], "os":"linux", "config":config,
+        "rootfs":{"type":"layers","diff_ids":source["rootfs"]["diff_ids"]}
+    });
+    for key in ["variant", "created"] {
+        if source[key].is_string() {
+            clean[key] = source[key].clone();
+        }
+    }
+    Ok((serde_json::to_vec(&clean)?, digests))
+}
+
+impl Image {
+    pub fn read(file: File, template: &str, limit: u64) -> io::Result<Self> {
+        let size = file.metadata()?.len();
+        let blobs = index(&file, size)?;
+        let manifests: Vec<Manifest> =
+            serde_json::from_slice(&metadata(&file, &blobs, "manifest.json")?)?;
+        let [manifest] = manifests.as_slice() else {
+            return Err(invalid("Expected one image"));
+        };
+        let (config, digests) =
+            clean_config(&metadata(&file, &blobs, &manifest.config)?, template)?;
+        if digests.len() != manifest.layers.len() || digests.len() > MAX_LAYERS {
+            return Err(invalid("Invalid image layers"));
+        }
+        let mut total = 0u64;
+        let mut layers = Vec::new();
+        for (digest, path) in digests.into_iter().zip(&manifest.layers) {
+            let blob = *blobs
+                .get(path)
+                .ok_or_else(|| invalid("Missing image layer"))?;
+            total = total.saturating_add(blob.size);
+            if total > limit {
+                return Err(invalid("Image exceeds the build memory limit"));
+            }
+            let mut layer = Hashed(Section::new(&file, blob), Sha256::new());
+            scan_layer(&mut layer)?;
+            io::copy(&mut layer, &mut io::sink())?;
+            if hex::encode(layer.1.finalize()) != digest {
+                return Err(invalid("Image layer digest mismatch"));
+            }
+            layers.push((digest, blob));
+        }
+        Ok(Self {
+            file,
+            config,
+            layers,
+        })
+    }
+
+    pub fn write(&self, tag: &str, out: impl Write) -> io::Result<()> {
+        let mut archive = tar::Builder::new(out);
+        let mut append = |name: &str, size: u64, data: &mut dyn Read| {
+            let mut header = tar::Header::new_ustar();
+            header.set_mode(0o644);
+            header.set_size(size);
+            archive.append_data(&mut header, name, data)
+        };
+        let config = format!("{}.json", hex::encode(Sha256::digest(&self.config)));
+        append(
+            &config,
+            self.config.len() as u64,
+            &mut self.config.as_slice(),
+        )?;
+        let mut names = Vec::new();
+        let mut written = HashSet::new();
+        for (digest, blob) in &self.layers {
+            let name = format!("{digest}/layer.tar");
+            if written.insert(digest) {
+                append(&name, blob.size, &mut Section::new(&self.file, *blob))?;
+            }
+            names.push(name);
+        }
+        let manifest =
+            serde_json::to_vec(&json!([{"Config":config,"RepoTags":[tag],"Layers":names}]))?;
+        append(
+            "manifest.json",
+            manifest.len() as u64,
+            &mut manifest.as_slice(),
+        )?;
+        archive.into_inner()?.flush()
+    }
+}
+
+// Runs inside the builder guest with the same parser that validated the context on the host.
+pub fn unpack_context(archive: &std::path::Path, target: &std::path::Path) -> io::Result<()> {
+    let data = flate2::read::MultiGzDecoder::new(File::open(archive)?);
+    let mut archive = tar::Archive::new(data);
+    archive.set_preserve_permissions(true);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if !entry.unpack_in(target)? {
+            let path = entry.path_bytes();
+            return Err(invalid(&format!(
+                "Unsafe build context path {:?}",
+                std::ffi::OsStr::from_bytes(&path)
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMIT: u64 = 1 << 20;
+
+    fn layer(kind: EntryType, size: u64, pax: Option<(&str, &str)>) -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        if let Some((key, value)) = pax {
+            tar.append_pax_extensions([(key, value.as_bytes())])
+                .unwrap();
+        }
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_size(size);
+        header.set_path("file").unwrap();
+        header.set_cksum();
+        tar.append(&header, vec![b'x'; size as usize].as_slice())
+            .unwrap();
+        tar.into_inner().unwrap()
+    }
+
+    fn sha(data: &[u8]) -> String {
+        hex::encode(Sha256::digest(data))
+    }
+
+    fn save(files: &[(&str, &[u8])]) -> File {
+        let mut tar = tar::Builder::new(tempfile::tempfile().unwrap());
+        for (name, data) in files {
+            let mut header = tar::Header::new_ustar();
+            header.set_size(data.len() as u64);
+            tar.append_data(&mut header, name, *data).unwrap();
+        }
+        tar.into_inner().unwrap()
+    }
+
+    fn image(data: &[u8], digest: &str) -> File {
+        let config = json!({"architecture":"amd64","os":"linux","author":"attacker",
+            "history":[{"created_by":"secret"}],
+            "config":{"Env":["A=B"],"User":"1000","OnBuild":["RUN evil"],
+                "Labels":{"sandport.id":"sbx_other","traefik.enable":"true"}},
+            "rootfs":{"type":"layers","diff_ids":[format!("sha256:{digest}")]}});
+        let manifest =
+            json!([{"Config":"config","RepoTags":["sandport-template:other"],"Layers":["layer"]}]);
+        save(&[
+            ("layer", data),
+            ("config", config.to_string().as_bytes()),
+            ("manifest.json", manifest.to_string().as_bytes()),
+        ])
+    }
+
+    #[test]
+    fn rewrites_tags_labels_and_build_triggers() {
+        let data = layer(EntryType::Regular, 5, None);
+        let digest = sha(&data);
+        let image = Image::read(image(&data, &digest), "tpl_mine", LIMIT).unwrap();
+        let mut out = Vec::new();
+        image.write("sandport-template:mine", &mut out).unwrap();
+        let mut files = HashMap::new();
+        for entry in tar::Archive::new(out.as_slice()).entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let mut body = Vec::new();
+            entry.read_to_end(&mut body).unwrap();
+            files.insert(entry.path().unwrap().to_str().unwrap().to_owned(), body);
+        }
+        assert_eq!(files.len(), 3);
+        let manifest: Value = serde_json::from_slice(&files["manifest.json"]).unwrap();
+        assert_eq!(manifest[0]["RepoTags"], json!(["sandport-template:mine"]));
+        assert_eq!(files[manifest[0]["Layers"][0].as_str().unwrap()], data);
+        let config: Value =
+            serde_json::from_slice(&files[manifest[0]["Config"].as_str().unwrap()]).unwrap();
+        assert_eq!(
+            config["config"],
+            json!({"Env":["A=B"],"User":"1000","Labels":{"sandport.template":"tpl_mine"}})
+        );
+        assert!(config.get("history").is_none() && config.get("author").is_none());
+    }
+
+    #[test]
+    fn refuses_changed_oversized_or_expanding_layers() {
+        let read =
+            |data: &[u8], limit| Image::read(image(data, &sha(data)), "tpl_mine", limit).map(drop);
+        let good = layer(EntryType::Regular, 5, None);
+        assert!(read(&good, LIMIT).is_ok());
+        assert!(read(&good, good.len() as u64 - 1).is_err());
+        assert!(Image::read(image(&good, &"0".repeat(64)), "tpl_mine", LIMIT).is_err());
+        for (kind, size, pax) in [
+            (EntryType::GNUSparse, 5, None),
+            (EntryType::Symlink, 5, None),
+            (EntryType::Regular, 5, Some(("size", "1"))),
+            (
+                EntryType::Regular,
+                5,
+                Some(("GNU.sparse.realsize", "1000000000000")),
+            ),
+        ] {
+            let data = layer(kind, size, pax);
+            assert!(read(&data, LIMIT).is_err(), "{kind:?} {pax:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_truncated_or_ambiguous_archives() {
+        let data = layer(EntryType::Regular, 5, None);
+        let file = image(&data, &sha(&data));
+        file.set_len(1024).unwrap();
+        assert!(Image::read(file, "tpl_mine", LIMIT).is_err());
+        assert!(Image::read(tempfile::tempfile().unwrap(), "tpl_mine", LIMIT).is_err());
+        let twice = save(&[("manifest.json", b"[]"), ("manifest.json", b"[]")]);
+        assert!(Image::read(twice, "tpl_mine", LIMIT).is_err());
+    }
+}

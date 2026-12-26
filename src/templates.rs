@@ -23,7 +23,10 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::Stdio,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -35,6 +38,7 @@ use tokio::{
 const MAX_UPLOAD: u64 = 1 << 30;
 const MAX_EXPANDED: u64 = 4 << 30;
 const DEADLINE: Duration = Duration::from_secs(600);
+const WORK_PREFIX: &str = ".build-";
 const MAX_AGE: Duration = Duration::from_secs(900);
 static NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("^[a-z0-9][a-z0-9._-]{0,127}$").unwrap());
@@ -110,12 +114,22 @@ struct Upload {
     cancel: watch::Sender<()>,
 }
 
+// Holds an isolated build's CPU and memory until its guest is gone.
+pub struct Reservation(Arc<AtomicU32>);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct Templates {
     config: Config,
     dir: PathBuf,
     rows: Arc<Mutex<HashMap<String, Template>>>,
     uploads: Arc<Mutex<HashMap<String, Upload>>>,
     slots: Arc<Semaphore>,
+    building: Arc<AtomicU32>,
 }
 
 async fn available(image: &str) -> bool {
@@ -139,6 +153,13 @@ impl Templates {
         if c.backend != "local" {
             for entry in fs::read_dir(&dir)? {
                 let path = entry?.path();
+                if path
+                    .file_name()
+                    .is_some_and(|f| f.as_bytes().starts_with(WORK_PREFIX.as_bytes()))
+                {
+                    fs::remove_dir_all(&path)?;
+                    continue;
+                }
                 let Some(file) = path
                     .file_name()
                     .and_then(|f| f.to_str())
@@ -155,6 +176,9 @@ impl Templates {
                 };
                 row.image = image_name(&row.id);
                 if row.state == "building" {
+                    if crate::backend::container_runtime(&c.backend).is_some() {
+                        crate::backend::builder::cleanup(c, &row.id).await?;
+                    }
                     row.state = "failed".into();
                     row.build_logs = "[build failed] server restarted during build".into();
                     save_json(&path, &row)?;
@@ -181,6 +205,19 @@ impl Templates {
             rows: Arc::new(Mutex::new(rows)),
             uploads: Arc::default(),
             slots: Arc::new(Semaphore::new(2)),
+            building: Arc::default(),
+        })
+    }
+
+    pub fn reserve(&self) -> Reservation {
+        self.building.fetch_add(1, Ordering::Relaxed);
+        Reservation(self.building.clone())
+    }
+
+    pub fn reserved(&self) -> (u64, u64) {
+        let active = u64::from(self.building.load(Ordering::Relaxed));
+        self.config.builder.as_ref().map_or((0, 0), |b| {
+            (active * u64::from(b.cpu), active * u64::from(b.ram))
         })
     }
 
@@ -257,7 +294,6 @@ impl Templates {
                 }
                 match tail {
                     ["presign"] => self.presign(req).await,
-                    [] => self.start_build(req).await,
                     _ => Err(unsupported()),
                 }
             }
@@ -411,7 +447,11 @@ impl Templates {
         }
     }
 
-    async fn start_build(&self, req: Request) -> Result<Response> {
+    pub async fn start_build(
+        &self,
+        req: Request,
+        reservation: Option<Reservation>,
+    ) -> Result<Response> {
         static FILE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new("^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,254}$").unwrap());
         let mut body: Build = read_json(req, false).await?;
@@ -473,8 +513,12 @@ impl Templates {
             disk: body.default_disk_gb,
             source_template_id: String::new(),
         };
-        self.enqueue(row, Context::Full(file, body.dockerfile), permit)
-            .await
+        self.enqueue(
+            row,
+            Context::Full(file, body.dockerfile),
+            (permit, reservation),
+        )
+        .await
     }
 
     async fn start_patch(&self, body: Patch) -> Result<Response> {
@@ -513,6 +557,18 @@ impl Templates {
                 "template_not_ready",
                 "Source template image is unavailable on this host",
             ));
+        }
+        // The patch layer is added by the host's builder, which must never run a tenant's trigger.
+        if self.config.builder.is_some() {
+            let format = "{{range .Config.OnBuild}}x{{end}}";
+            let triggers = docker(&["image", "inspect", "--format", format, &source.image]).await?;
+            if !triggers.is_empty() {
+                return Err(err(
+                    409,
+                    "template_not_ready",
+                    "Rebuild the source template. It has ONBUILD instructions from an earlier version",
+                ));
+            }
         }
         let permit = self
             .slots
@@ -553,7 +609,7 @@ impl Templates {
             created_at: Utc::now(),
             ..Template::default()
         };
-        self.enqueue(row, Context::Layer(source.image, files), permit)
+        self.enqueue(row, Context::Layer(source.image, files), (permit, None))
             .await
     }
 
@@ -561,11 +617,12 @@ impl Templates {
         &self,
         mut row: Template,
         context: Context,
-        permit: tokio::sync::OwnedSemaphorePermit,
+        slot: (tokio::sync::OwnedSemaphorePermit, Option<Reservation>),
     ) -> Result<Response> {
         let path = self.dir.join(format!("{}.json", row.id));
         let rows = self.rows.clone();
         let dir = self.dir.clone();
+        let config = self.config.clone();
         let mut records = rows.lock().await;
         if !row.source_template_id.is_empty() && !records.contains_key(&row.source_template_id) {
             return Err(err(409, "template_not_found", "Source template removed"));
@@ -575,9 +632,16 @@ impl Templates {
         drop(records);
         let response = Json(&row).into_response();
         tokio::spawn(async move {
-            let _slot = permit;
-            let result = timeout(DEADLINE, build(&dir, &row, context)).await;
-            match result.unwrap_or(Err("Docker build deadline exceeded")) {
+            let _slot = slot;
+            let result = match context {
+                Context::Full(file, name) if config.builder.is_some() => {
+                    build_isolated(&config, &dir, &row, file, name).await
+                }
+                context => timeout(DEADLINE, build(&dir, &row, context))
+                    .await
+                    .unwrap_or(Err("Docker build deadline exceeded")),
+            };
+            match result {
                 Ok(()) => row.state = "ready".into(),
                 Err(reason) => {
                     row.state = "failed".into();
@@ -673,6 +737,62 @@ fn layer(dir: &Path, image: String, files: Vec<(PatchFile, File)>) -> io::Result
     Ok((tar, "Dockerfile".into()))
 }
 
+fn work_dir(dir: &Path) -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new().prefix(WORK_PREFIX).tempdir_in(dir)
+}
+
+async fn build_isolated(
+    c: &Config,
+    dir: &Path,
+    row: &Template,
+    file: File,
+    dockerfile: String,
+) -> std::result::Result<(), &'static str> {
+    const FAILED: &str =
+        "Isolated build failed. Check the Dockerfile, its network access and --build-memory-mb.";
+    let work = work_dir(dir).map_err(|_| "Cannot create isolated directory")?;
+    let limit = c.builder.as_ref().ok_or(FAILED)?.bytes();
+    let run = async {
+        let (target, name) = (work.path().join("context.tgz"), dockerfile.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut file = validate(file, &name, MAX_EXPANDED)?;
+            io::copy(&mut file, &mut File::create(target)?)
+        })
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .ok_or("invalid or oversized gzip input, or missing Dockerfile")?;
+        let output = crate::backend::builder::build(c, &row.id, &dockerfile, work.path())
+            .await
+            .map_err(|_| FAILED)?;
+        let id = row.id.clone();
+        let image =
+            tokio::task::spawn_blocking(move || crate::image::Image::read(output, &id, limit))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .ok_or("The build returned an invalid or oversized image")?;
+        crate::backend::builder::load(image, row.image.clone())
+            .await
+            .map_err(|_| "Docker could not load the built image")?;
+        if available(&row.image).await {
+            Ok(())
+        } else {
+            Err("Docker could not load the built image")
+        }
+    };
+    let result = timeout(DEADLINE, run)
+        .await
+        .unwrap_or(Err("Isolated build deadline exceeded"));
+    if crate::backend::builder::cleanup(c, &row.id).await.is_err() {
+        eprintln!("{}", json!({"event":"build_cleanup_failed","id":row.id}));
+    }
+    if result.is_err() {
+        let _ = docker(&["image", "rm", &row.image]).await;
+    }
+    result
+}
+
 async fn build(
     dir: &Path,
     row: &Template,
@@ -689,7 +809,7 @@ async fn build(
     .ok()
     .and_then(|f| f.ok())
     .ok_or("invalid or oversized gzip input, or missing Dockerfile")?;
-    let cwd = tempfile::tempdir_in(dir).map_err(|_| "Cannot create isolated directory")?;
+    let cwd = work_dir(dir).map_err(|_| "Cannot create isolated directory")?;
     // Keep Docker's relative file lookups isolated and avoid logging credentials from RUN.
     let mut engine = crate::backend::engine_command();
     engine.arg("build");

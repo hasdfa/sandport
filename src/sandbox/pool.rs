@@ -1,20 +1,50 @@
 use super::{App, Boxes, Sandbox, err, id, now};
-use crate::{Config, Result, backend, guest};
+use crate::{Config, Result, backend, guest, templates::Reservation};
 use std::{fs, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-fn fits(c: &Config, boxes: &Boxes, cpu: u32, ram: u32) -> bool {
+fn resources_fit(c: &Config, (used_cpu, used_ram): (u64, u64), cpu: u32, ram: u32) -> bool {
     let l = &c.limits;
-    boxes.len() < l.max_sandboxes as usize
-        && (l.max_cpu == 0
-            || boxes.values().map(|b| u64::from(b.cpu)).sum::<u64>() + u64::from(cpu)
-                <= u64::from(l.max_cpu))
-        && (l.max_memory_mb == 0
-            || boxes.values().map(|b| u64::from(b.ram)).sum::<u64>() + u64::from(ram)
-                <= u64::from(l.max_memory_mb))
+    (l.max_cpu == 0 || used_cpu + u64::from(cpu) <= u64::from(l.max_cpu))
+        && (l.max_memory_mb == 0 || used_ram + u64::from(ram) <= u64::from(l.max_memory_mb))
 }
 
 impl App {
+    // CPUs and MiB held by sandboxes and isolated builds.
+    pub(crate) fn reserved(&self, boxes: &Boxes) -> (u64, u64) {
+        boxes
+            .values()
+            .fold(self.templates.reserved(), |(cpu, ram), b| {
+                (cpu + u64::from(b.cpu), ram + u64::from(b.ram))
+            })
+    }
+
+    fn fits(&self, boxes: &Boxes, cpu: u32, ram: u32) -> bool {
+        boxes.len() < self.config.limits.max_sandboxes as usize
+            && resources_fit(&self.config, self.reserved(boxes), cpu, ram)
+    }
+
+    pub(crate) async fn reserve_build(&self) -> Result<Option<Reservation>> {
+        let Some(builder) = &self.config.builder else {
+            return Ok(None);
+        };
+        let _admission = self.admission.lock().await;
+        let boxes = self.boxes.lock().await;
+        if !resources_fit(
+            &self.config,
+            self.reserved(&boxes),
+            builder.cpu,
+            builder.ram,
+        ) {
+            return Err(err(
+                409,
+                "capacity",
+                "Not enough unreserved CPU or memory for an isolated build",
+            ));
+        }
+        Ok(Some(self.templates.reserve()))
+    }
+
     // Admission serializes assignment. A used sandbox is never returned to the pool.
     pub(super) async fn admit(
         &self,
@@ -43,7 +73,7 @@ impl App {
                 self.remove(&mut ready).await?;
                 continue;
             }
-            if fits(c, &boxes, b.cpu, b.ram) {
+            if self.fits(&boxes, b.cpu, b.ram) {
                 return Ok(None);
             }
             if spare.is_none()
@@ -109,7 +139,7 @@ impl App {
         {
             let boxes = self.boxes.lock().await;
             if boxes.values().filter(|b| b.standby).count() >= c.warm_pool as usize
-                || !fits(c, &boxes, 2, 4096)
+                || !self.fits(&boxes, 2, 4096)
             {
                 return Ok(false);
             }

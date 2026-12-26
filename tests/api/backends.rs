@@ -46,7 +46,7 @@ case "$1" in
             kata) echo '{}' ;;
             docker-remote) /bin/cat daemon ;;
         esac ;;
-    image|network) : ;;
+    image|network|ps) : ;;
     rm)
         if [ "$MODE" = kata ] && [ "$last" = 0000000000000000000000000000000000000000000000000000000000000002 ]; then
             /bin/rm probe
@@ -169,11 +169,6 @@ async fn unavailable_runtime_never_falls_back_to_another_backend() {
         ("kata", "--live-mounts", "Live mounts"),
         ("kata", "--warm-pool=1", "Warm pools"),
         ("kata", "--disk-quota-gb=1", "disk-quota"),
-        (
-            "kata",
-            "--builds",
-            "Docker builds run outside the Kata guest VM",
-        ),
         ("docker-remote", "--builds", "builds"),
     ] {
         refused(&dir, backend, reason, |cmd| {

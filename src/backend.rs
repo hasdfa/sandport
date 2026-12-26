@@ -1,3 +1,4 @@
+pub(crate) mod builder;
 mod engine;
 pub(crate) mod http;
 pub(crate) mod network;
@@ -16,7 +17,7 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
-fn container_runtime(backend: &str) -> Option<&'static str> {
+pub(crate) fn container_runtime(backend: &str) -> Option<&'static str> {
     match backend {
         "gvisor" => Some("runsc"),
         "kata" => Some("io.containerd.kata.v2"),
@@ -204,6 +205,21 @@ impl Sandbox {
             capabilities: IMAGE_CAPABILITIES,
             security_opt: (!c.allow_setuid).then_some("no-new-privileges"),
         }
+    }
+
+    async fn create_network(&self, internet: bool) -> Result<String> {
+        if network::dedicated() {
+            return network::create(self, internet).await;
+        }
+        let name = self.container();
+        let label = format!("sandport.id={}", self.id);
+        let mut args = vec!["network", "create", "--label", &label];
+        if !internet {
+            args.push("--internal");
+        }
+        args.push(&name);
+        docker(&args).await?;
+        Ok(name)
     }
 
     pub fn container(&self) -> String {
@@ -420,35 +436,17 @@ impl Sandbox {
             return self.start_container().await;
         }
         let resolver = if internet && container_runtime(&self.backend).is_some() {
-            let contents = engine::sandbox_resolv_conf(&c.sandbox_dns)?;
-            let path = self.resolver_file(c);
-            tokio::fs::write(&path, contents).await?;
-            // The data directory is private and the guest UID can differ from the service UID.
-            tokio::fs::set_permissions(&path, Permissions::from_mode(0o666)).await?;
-            Some(format!(
-                "type=bind,src={},target=/etc/resolv.conf",
-                path.display()
-            ))
+            Some(write_resolver(c, &self.resolver_file(c)).await?)
         } else {
             None
         };
         let name = self.container();
         let label = format!("sandport.id={}", self.id);
         let podman = self.backend == "podman";
-        let network_id;
         let network = if podman {
-            if internet { "pasta" } else { "none" }
-        } else if network::dedicated() {
-            network_id = network::create(self, internet).await?;
-            &network_id
+            if internet { "pasta" } else { "none" }.to_owned()
         } else {
-            let mut network = vec!["network", "create", "--label", &label];
-            if !internet {
-                network.push("--internal");
-            }
-            network.push(&name);
-            docker(&network).await?;
-            &name
+            self.create_network(internet).await?
         };
         let cpu = self.cpu.to_string();
         let ram = format!("{}m", self.ram);
@@ -464,7 +462,7 @@ impl Sandbox {
             "--label",
             &label,
             "--network",
-            network,
+            &network,
             "--pull=never",
             "--init",
             "--cpus",
@@ -615,6 +613,17 @@ impl Sandbox {
         }
         Ok(())
     }
+}
+
+async fn write_resolver(c: &Config, path: &std::path::Path) -> Result<String> {
+    let contents = engine::sandbox_resolv_conf(&c.sandbox_dns)?;
+    tokio::fs::write(path, contents).await?;
+    // The data directory is private and the guest UID can differ from the service UID.
+    tokio::fs::set_permissions(path, Permissions::from_mode(0o666)).await?;
+    Ok(format!(
+        "type=bind,src={},target=/etc/resolv.conf",
+        path.display()
+    ))
 }
 
 fn wrong_runtime(runtime: &str) -> crate::ApiError {
