@@ -85,10 +85,10 @@ POST,/v1/sandboxes/{id}/volumes/{mount}/commit,No,No,No handler implementing thi
 POST,/v1/sandboxes/{id}/volumes/{mount}/pull,No,No,No handler implementing this operation
 GET,/v1/templates,Subset,Subset,Local exposes the configured template only
 POST,/v1/templates,No,No,No handler implementing this operation
-POST,/v1/templates/from-build,Subset,No,"Requires builds enabled and signed gzip uploads. gVisor uses the Docker builder outside runsc. Kata refuses builds."
-POST,/v1/templates/from-build/presign,Subset,No,"Requires builds enabled and signed gzip uploads. gVisor uses the Docker builder outside runsc. Kata refuses builds."
+POST,/v1/templates/from-build,Subset,No,"Requires builds enabled and signed gzip uploads. gVisor and Kata build in a disposable guest."
+POST,/v1/templates/from-build/presign,Subset,No,"Requires builds enabled and signed gzip uploads. gVisor and Kata build in a disposable guest."
 POST,/v1/templates/from-image,No,No,No handler implementing this operation
-POST,/v1/templates/from-patch,Subset,No,Requires builds enabled and an owned ready image. Add 1 to 4 signed gzip files. Kata refuses builds.
+POST,/v1/templates/from-patch,Subset,No,Requires builds enabled and an owned ready image. Add 1 to 4 signed gzip files. The host builder adds the files without running template code.
 POST,/v1/templates/from-snapshot,No,No,No handler implementing this operation
 POST,/v1/templates/from-spec,No,No,No handler implementing this operation
 GET,/v1/templates/{id},Subset,Subset,Local exposes the configured template only

@@ -9,6 +9,23 @@ use std::{
     sync::Arc,
 };
 
+pub const BUILDER_IMAGE: &str =
+    "moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c";
+
+// Kata and gVisor build submitted Dockerfiles in a disposable guest instead of the host's builder.
+#[derive(Clone)]
+pub struct Builder {
+    pub image: String,
+    pub cpu: u32,
+    pub ram: u32,
+}
+
+impl Builder {
+    pub fn bytes(&self) -> u64 {
+        u64::from(self.ram) << 20
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub dir: PathBuf,
@@ -19,6 +36,7 @@ pub struct Config {
     pub image: String,
     pub origin: String,
     pub builds: bool,
+    pub builder: Option<Builder>,
     pub internet: bool,
     pub sandbox_dns: Vec<Ipv4Addr>,
     pub allow_setuid: bool,
@@ -50,7 +68,7 @@ pub struct Limits {
     version,
     args_conflicts_with_subcommands = true,
     about = "Sandport Linux sandbox API. Set SANDPORT_KEY to a fresh service secret.",
-    after_help = "Start the API with sandport serve [OPTIONS] or sandport [OPTIONS].\nExperimental Kata requires Docker, io.containerd.kata.v2 and KVM. ARM64 is unverified.\nKata does not support --builds, --live-mounts, --warm-pool or --disk-quota-gb.\nPodman requires delegated cgroup v2 controllers and supports whole-volume mounts.\nPodman and remote Docker lack previews. Remote Docker also lacks builds and volumes.\nSandbox metadata uses embedded SQLite by default. Set SANDPORT_DATABASE_URL to a dedicated PostgreSQL connection URL to use PostgreSQL. Both modes also require a persistent --data directory."
+    after_help = "Start the API with sandport serve [OPTIONS] or sandport [OPTIONS].\nExperimental Kata requires Docker, io.containerd.kata.v2 and KVM. ARM64 is unverified.\nKata does not support --live-mounts, --warm-pool or --disk-quota-gb.\nPodman requires delegated cgroup v2 controllers and supports whole-volume mounts.\nPodman and remote Docker lack previews. Remote Docker also lacks builds and volumes.\nSandbox metadata uses embedded SQLite by default. Set SANDPORT_DATABASE_URL to a dedicated PostgreSQL connection URL to use PostgreSQL. Both modes also require a persistent --data directory."
 )]
 pub struct Args {
     #[command(subcommand)]
@@ -86,9 +104,19 @@ pub struct Args {
     /// Name of the preloaded template. The default runs an idle container.
     #[arg(long, default_value = "default")]
     template: String,
-    /// Allow trusted clients to submit image build contexts to the local engine.
+    /// Accept image build contexts. Kata and gVisor build them in a disposable guest.
+    /// Docker and Podman build on the host kernel, for trusted clients only.
     #[arg(long)]
     builds: bool,
+    /// Preloaded BuildKit image for isolated Kata and gVisor builds.
+    #[arg(long, requires = "builds", value_name = "IMAGE", default_value = BUILDER_IMAGE, hide_default_value = true)]
+    builder_image: String,
+    /// CPUs for each isolated build.
+    #[arg(long, requires = "builds", default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..=64))]
+    build_cpu: u32,
+    /// Memory for each isolated build in MiB. It also holds the build's files and bounds the image size.
+    #[arg(long, requires = "builds", default_value_t = 8192, value_parser = clap::value_parser!(u32).range(2048..=262144))]
+    build_memory_mb: u32,
     /// Enable outbound networking for containers. Rootless Podman requires pasta.
     #[arg(long)]
     internet: bool,
@@ -183,15 +211,8 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
             ));
         }
     }
-    if args.backend == "kata" {
-        if args.builds {
-            return Err(invalid(
-                "Kata does not support --builds: Docker builds run outside the Kata guest VM",
-            ));
-        }
-        if args.limits.disk_quota_gb != 0 {
-            return Err(invalid("Kata does not support --disk-quota-gb"));
-        }
+    if args.backend == "kata" && args.limits.disk_quota_gb != 0 {
+        return Err(invalid("Kata does not support --disk-quota-gb"));
     }
     if args.backend == "podman" && args.limits.disk_quota_gb != 0 {
         return Err(invalid("Rootless Podman does not support --disk-quota-gb"));
@@ -205,6 +226,27 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
         }
     } else if args.docker_context.is_some() {
         return Err(invalid("--docker-context requires --backend docker-remote"));
+    }
+    let builder =
+        (args.builds && crate::backend::container_runtime(&args.backend).is_some()).then(|| {
+            Builder {
+                image: args.builder_image.clone(),
+                cpu: args.build_cpu,
+                ram: args.build_memory_mb,
+            }
+        });
+    if let Some(b) = &builder {
+        if b.image.is_empty() || b.image.starts_with('-') {
+            return Err(invalid("Invalid builder image"));
+        }
+        let l = &args.limits;
+        if (l.max_cpu != 0 && b.cpu > l.max_cpu)
+            || (l.max_memory_mb != 0 && b.ram > l.max_memory_mb)
+        {
+            return Err(invalid(
+                "An isolated build exceeds --max-cpu or --max-memory-mb. Lower --build-cpu or --build-memory-mb",
+            ));
+        }
     }
     if args.image.is_empty() || args.image.starts_with('-') || args.template.is_empty() {
         return Err(invalid("Invalid image or template"));
@@ -254,6 +296,14 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
     if args.backend == "kata" {
         crate::backend::check_kata(&args.image, &executable, &dir).await?;
     }
+    if let Some(b) = &builder
+        && !crate::backend::image_available(&b.image).await
+    {
+        return Err(io::Error::other(format!(
+            "Isolated builds need a preloaded builder image. Run: docker pull {}",
+            b.image
+        )));
+    }
     let store = Arc::new(Store::connect(&dir, &args.backend, database).await?);
     Ok((
         Config {
@@ -265,6 +315,7 @@ pub async fn init(args: &Args, key: String, database: &str) -> io::Result<(Confi
             image: args.image.clone(),
             origin,
             builds: args.builds,
+            builder,
             internet: args.internet,
             sandbox_dns: args.sandbox_dns.clone(),
             allow_setuid: args.allow_setuid,
@@ -322,6 +373,7 @@ impl Config {
             template: args.template,
             origin: args.origin.unwrap(),
             builds: true,
+            builder: None,
             internet: false,
             sandbox_dns: Vec::new(),
             allow_setuid: false,

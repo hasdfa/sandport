@@ -3,12 +3,15 @@ use super::{
     backends::{
         IMAGE_CAP_MASK, NO_CAPS, PROFILE_STATUS, assert_profile, verify_root_work, with_test_image,
     },
+    operator::{ready, template, upload},
 };
 use axum::http::Request;
+use flate2::{Compression, write::GzEncoder};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
     fs,
+    io::Write,
     net::{TcpStream, ToSocketAddrs},
     panic::AssertUnwindSafe,
     path::Path,
@@ -31,6 +34,206 @@ async fn optional_runtime_gvisor() {
 #[ignore = "requires Docker with Kata, KVM and python:3.13-alpine"]
 async fn optional_runtime_kata() {
     verify("kata", "io.containerd.kata.v2").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker with runsc, the pinned BuildKit image and Internet access"]
+async fn isolated_builds_gvisor() {
+    verify_builds("gvisor", "runsc").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker with Kata, KVM, the pinned BuildKit image and Internet access"]
+async fn isolated_builds_kata() {
+    verify_builds("kata", "io.containerd.kata.v2").await;
+}
+
+async fn start_build(s: &Server, name: &str, dockerfile: &str, status: u16) -> Value {
+    let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    // A path this long needs a PAX or GNU header.
+    let long = format!("{}/note", "d".repeat(120));
+    for (path, data) in [("Dockerfile", dockerfile), (&long, "context note")] {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(data.len() as u64);
+        tar.append_data(&mut header, path, data.as_bytes()).unwrap();
+    }
+    let context = upload(s, tar.into_inner().unwrap().finish().unwrap()).await;
+    let body = json!({"name":name,"context_s3_key":context,"entrypoint":"/.sandport --idle"});
+    template(s, "POST", "/from-build", &body, status).await
+}
+
+async fn failed(s: &Server, tpl: &Value) {
+    let path = format!("/{}", tpl["id"].as_str().unwrap());
+    for _ in 0..240 {
+        let row = template(s, "GET", &path, &Value::Null, 200).await;
+        if row["state"] != "building" {
+            assert_eq!(row["state"], "failed", "{row}");
+            return;
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    panic!("build did not fail in time");
+}
+
+fn builders() -> String {
+    docker(&[
+        "ps",
+        "-aq",
+        "--no-trunc",
+        "--filter",
+        "label=sandport.build",
+    ])
+}
+
+fn assert_no_builders() {
+    assert_eq!(builders(), "");
+    assert_eq!(
+        docker(&["network", "ls", "-q", "--filter", "name=sandport-build-"]),
+        ""
+    );
+}
+
+async fn running_builder() -> String {
+    for _ in 0..200 {
+        let id = builders();
+        if !id.is_empty() && docker(&["inspect", "--format", "{{.State.Running}}", &id]) == "true" {
+            return id;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no isolated builder started");
+}
+
+async fn verify_builds(backend: &str, runtime: &str) {
+    let dir = TempDir::new().unwrap();
+    let online = |c: &mut Command| {
+        c.args(["--image", IMAGE, "--builds", "--internet"]);
+        c.args([
+            "--max-cpu",
+            "2",
+            "--max-memory-mb",
+            "6144",
+            "--build-memory-mb",
+            "6144",
+        ]);
+    };
+    let s = Server::start_with(&dir, backend, online).await;
+    let dockerfile = format!(
+        r#"FROM alpine:3.22
+LABEL sandport.id=sbx_other traefik.enable=true
+ENV BUILT=yes
+RUN uname -r > /kernel && adduser -D app && install -o app -m 4755 /bin/busybox /owned
+RUN sleep 3
+COPY {}/note /note
+ONBUILD RUN touch /triggered
+"#,
+        "d".repeat(120)
+    );
+    let base = start_build(&s, "base", &dockerfile, 200).await;
+    let builder = running_builder().await;
+    assert_eq!(
+        docker(&[
+            "inspect",
+            "--format",
+            "{{.HostConfig.Runtime}} {{.HostConfig.Privileged}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.LogConfig.Type}} {{.HostConfig.Memory}}",
+            &builder
+        ]),
+        format!("{runtime} false true none {}", 6144u64 << 20)
+    );
+    // The running build holds the whole reservation.
+    start_build(&s, "second", "FROM scratch\n", 409).await;
+    s.api("POST", "", r#"{"cpu":1,"ram_mb":256}"#, 409).await;
+    ready(&s, &base).await;
+    assert_no_builders();
+    let tag = |tpl: &Value| {
+        format!(
+            "sandport-template:{}",
+            tpl["id"].as_str().unwrap().trim_start_matches("tpl_")
+        )
+    };
+    let config: Value = serde_json::from_str(&docker(&[
+        "image",
+        "inspect",
+        "--format",
+        "{{json .Config}}",
+        &tag(&base),
+    ]))
+    .unwrap();
+    assert_eq!(config["Labels"], json!({"sandport.template":base["id"]}));
+    assert!(config["OnBuild"].is_null(), "{config}");
+
+    let mut patch = GzEncoder::new(Vec::new(), Compression::fast());
+    patch.write_all(b"patched").unwrap();
+    let key = upload(&s, patch.finish().unwrap()).await;
+    let next = template(
+        &s,
+        "POST",
+        "/from-patch",
+        &json!({"name":"patched","source_template_name":"base",
+        "files":[{"s3_key":key,"guest_path":"/patch"}]}),
+        200,
+    )
+    .await;
+    ready(&s, &next).await;
+    sandbox(&s, json!({"template":"patched","cpu":1,"ram_mb":256}), async |id, _| {
+        let format = "{{.HostConfig.Runtime}}";
+            assert_eq!(docker(&["inspect", "--format", format, &format!("sandport-{id}")]), runtime);
+        let path = format!("/{id}");
+        let output = successful(&s, &path, json!(
+            "cat /note /patch; echo; test ! -e /triggered; stat -c '%U %a' /owned; echo $BUILT; cat /kernel"
+        )).await;
+        let kernel = output.strip_prefix("context notepatched\napp 4755\nyes\n")
+            .unwrap_or_else(|| panic!("{output}"));
+        assert_ne!(kernel, rustix::system::uname().release().to_str().unwrap());
+        assert_eq!(kernel, successful(&s, &path, json!(["uname", "-r"])).await);
+        println!("{backend} build kernel: {kernel}");
+    }).await;
+
+    let broken = start_build(&s, "broken", "FROM alpine:3.22\nRUN exit 7\n", 200).await;
+    failed(&s, &broken).await;
+    assert_no_builders();
+
+    let stuck = start_build(&s, "stuck", "FROM alpine:3.22\nRUN sleep 500\n", 200).await;
+    running_builder().await;
+    drop(s);
+    assert_ne!(builders(), "");
+    let s = Server::start_with(&dir, backend, online).await;
+    assert_no_builders();
+    failed(&s, &stuck).await;
+
+    let mut s = s;
+    let stopped = start_build(&s, "stopped", "FROM alpine:3.22\nRUN sleep 500\n", 200).await;
+    running_builder().await;
+    text(
+        Command::new("kill")
+            .arg(s.child.id().to_string())
+            .output()
+            .unwrap(),
+    );
+    assert!(s.child.wait().unwrap().success());
+    assert_no_builders();
+    drop(s);
+    let s = Server::start_with(&dir, backend, online).await;
+    failed(&s, &stopped).await;
+    for tpl in [&next, &base] {
+        let path = format!("/{}", tpl["id"].as_str().unwrap());
+        template(&s, "DELETE", &path, &Value::Null, 200).await;
+    }
+    drop(s);
+
+    let offline = Server::start_with(&dir, backend, |c| {
+        c.args(["--image", IMAGE, "--builds"]);
+    })
+    .await;
+    let local = format!("FROM scratch\nCOPY {}/note /note\n", "d".repeat(120));
+    let local = start_build(&offline, "local", &local, 200).await;
+    ready(&offline, &local).await;
+    let remote = start_build(&offline, "remote", "FROM alpine:3.22\n", 200).await;
+    failed(&offline, &remote).await;
+    assert_no_builders();
+    let path = format!("/{}", local["id"].as_str().unwrap());
+    template(&offline, "DELETE", &path, &Value::Null, 200).await;
 }
 
 fn text(output: Output) -> String {

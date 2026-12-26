@@ -5,6 +5,7 @@ mod backup;
 mod config;
 mod egress;
 mod guest;
+mod image;
 mod local;
 mod mounts;
 mod preview;
@@ -165,6 +166,13 @@ fn main() -> io::Result<()> {
         }
         return result;
     }
+    if program == "/.sandport" && flag.as_deref() == Some(std::ffi::OsStr::new("--unpack")) {
+        let mut path = || {
+            argv.next()
+                .ok_or_else(|| io::Error::other("Missing build context path"))
+        };
+        return image::unpack_context(Path::new(&path()?), Path::new(&path()?));
+    }
     if let Some(flag) = flag
         && argv.next().is_none()
     {
@@ -254,6 +262,11 @@ async fn serve(args: Args, key: String, database: String) -> io::Result<()> {
     drop(database);
     if args.require_egress_filter {
         backend::network::probe(&config, args.docker_subnet.unwrap()).await?;
+    }
+    if backend::container_runtime(&config.backend).is_some() {
+        backend::builder::cleanup_all(&config)
+            .await
+            .map_err(|_| io::Error::other("Cannot remove interrupted isolated builds"))?;
     }
     let templates = Templates::new(&config)
         .await
