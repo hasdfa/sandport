@@ -6,7 +6,7 @@ description: Upgrade safely, choose a database, persist workspaces, reserve Dock
 ## Upgrade an existing server
 
 :::caution[Upgrading from an earlier version]
-Stop running and paused containers through the API before replacing the binary. A running container can retain the old helper. Stop the service, then create and verify an offline backup with the old executable. Keep the executable and backup for rollback. Follow the [upgrade and rollback procedure](/sandport/operations/#upgrade-to-v120).
+Stop running and paused containers through the API before replacing the binary. A running container can retain the old helper. Stop the service, then create and verify an offline backup with the old executable. Keep the executable and backup for rollback. Follow the [upgrade and rollback procedure](/sandport/operations/#upgrade-to-v130).
 :::
 
 If you’re upgrading from Rust v0.3.0, stop all writers and back up your data before the first start. Keep the same backend and absolute paths for the data directory and executable so existing Docker bindings still work. Sandport imports valid JSON sandbox records once. Check the startup log for skipped records. Run one server per private data directory.

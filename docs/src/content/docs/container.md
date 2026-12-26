@@ -3,14 +3,14 @@ title: Docker image
 description: Run the Sandport server from GitHub Container Registry on a dedicated Linux host.
 ---
 
-The [public GHCR image](https://github.com/hasdfa/sandport/pkgs/container/sandport) includes the release binary, Docker CLI and Buildx for Linux AMD64 and ARM64. Pin `1.2.0` or `v1.2.0` for this release. The `latest` tag follows the newest stable release.
+The [public GHCR image](https://github.com/hasdfa/sandport/pkgs/container/sandport) includes the release binary, Docker CLI and Buildx for Linux AMD64 and ARM64. Pin `1.3.0` or `v1.3.0` for this release. The `latest` tag follows the newest stable release.
 
 This setup runs the Sandport server in a container. In the [quick start](/sandport/quick-start/) the server runs directly on Linux. Both use the host’s Docker Engine to create a separate container for each sandbox. That’s why the commands below pull two images. The server runs `ghcr.io/hasdfa/sandport` and the default sandbox runs `alpine:3.22`.
 
 ## Check the image
 
 ```bash
-docker run --rm ghcr.io/hasdfa/sandport:1.2.0 --version
+docker run --rm ghcr.io/hasdfa/sandport:1.3.0 --version
 ```
 
 ## Start the service
@@ -22,7 +22,7 @@ Access to the Docker socket grants the equivalent of root privileges on the host
 Use a local Docker Engine and make sure port 8787 is free. Start in a private directory on a filesystem that allows execution. Choose a path without spaces or commas. Run these commands once and save the generated key privately for upgrades.
 
 ```bash
-image=ghcr.io/hasdfa/sandport:1.2.0
+image=ghcr.io/hasdfa/sandport:1.3.0
 root="$(pwd -P)/sandport-runtime"
 export SANDPORT_KEY="$(openssl rand -hex 32)"
 export SANDPORT_URL=http://127.0.0.1:8787

@@ -1,4 +1,4 @@
-Sandport 1.2.0 | Third-party software notices
+Sandport 1.3.0 | Third-party software notices
 ============================================
 
 Linux x86-64 and AArch64, statically linked with musl 1.2.5

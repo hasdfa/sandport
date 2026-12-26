@@ -33,13 +33,13 @@ export DASHBOARD_PASSWORD
 
 ### Prebuilt Linux archive
 
-Download the [v1.2.0 dashboard](https://github.com/hasdfa/sandport/releases/tag/v1.2.0) for x86-64 or ARM64. Use a separate directory from the server. These commands require curl, GNU sha256sum, tar and gzip.
+Download the [v1.3.0 dashboard](https://github.com/hasdfa/sandport/releases/tag/v1.3.0) for x86-64 or ARM64. Use a separate directory from the server. These commands require curl, GNU sha256sum, tar and gzip.
 
 ```bash
-release=https://github.com/hasdfa/sandport/releases/download/v1.2.0
-archive="sandport-dashboard-v1.2.0-$(uname -m)-unknown-linux-musl.tar.gz"
-mkdir -m 700 sandport-dashboard-v1.2.0 &&
-cd sandport-dashboard-v1.2.0 &&
+release=https://github.com/hasdfa/sandport/releases/download/v1.3.0
+archive="sandport-dashboard-v1.3.0-$(uname -m)-unknown-linux-musl.tar.gz"
+mkdir -m 700 sandport-dashboard-v1.3.0 &&
+cd sandport-dashboard-v1.3.0 &&
 curl -fLO "$release/$archive" &&
 curl -fLO "$release/SHA256SUMS" &&
 sha256sum --check --ignore-missing SHA256SUMS &&
@@ -52,7 +52,7 @@ Keep the included `dist/` directory alongside the executable. The dashboard star
 
 ### Docker on Linux
 
-This example connects to the host's loopback API using host networking. The dashboard binds to loopback on port 8788. Run the commands from the root of a [source checkout](https://github.com/hasdfa/sandport/tree/v1.2.0).
+This example connects to the host's loopback API using host networking. The dashboard binds to loopback on port 8788. Run the commands from the root of a [source checkout](https://github.com/hasdfa/sandport/tree/v1.3.0).
 
 ```bash
 docker build -t sandport-dashboard:local dashboard &&
@@ -157,7 +157,7 @@ The dashboard creates a private mount even for a shared volume. To attach the sa
 
 ## Compatibility
 
-- **Sandport v1.1.0 and later** list attached and detached volumes through [the volume inventory](https://github.com/hasdfa/sandport/blob/v1.2.0/docs/volumes.md#find-a-volume).
+- **Sandport v1.1.0 and later** list attached and detached volumes through [the volume inventory](https://github.com/hasdfa/sandport/blob/v1.3.0/docs/volumes.md#find-a-volume).
 - On **Sandport v1.0.0** the Volumes view discovers mounts from up to 1,000 recent sandboxes. Open a detached volume by its exact name.
 - Named volumes require Docker, gVisor or Podman. Local mode keeps the sandbox workspace and has no container logs or live usage counters. The backend determines which controls and metrics are available.
 - Sandbox search examines up to 2,000 matches for the chosen state. The unfiltered inventory is paginated. Opening sandbox files reads them through the guest and counts as activity.
@@ -165,7 +165,7 @@ The dashboard creates a private mount even for a shared volume. To attach the sa
 
 ## Verify the dashboard
 
-Run these checks in `dashboard/` after building both the dashboard and the [Sandport executable](https://github.com/hasdfa/sandport/blob/v1.2.0/README.md#build-from-source). The browser tests launch both services with random loopback ports, fresh credentials and temporary state. They ignore your usual service URL and key. Set `SANDPORT_BIN` to test another local executable, including the v1.0.0 release.
+Run these checks in `dashboard/` after building both the dashboard and the [Sandport executable](https://github.com/hasdfa/sandport/blob/v1.3.0/README.md#build-from-source). The browser tests launch both services with random loopback ports, fresh credentials and temporary state. They ignore your usual service URL and key. Set `SANDPORT_BIN` to test another local executable, including the v1.0.0 release.
 
 ```bash
 bun run typecheck
