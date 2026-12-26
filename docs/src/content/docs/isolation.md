@@ -79,7 +79,7 @@ For each build, Sandport:
 
 **Cons**
 - Every build downloads its base image and starts from nothing. In our CI, a Node.js image with ffmpeg and a PostgreSQL client took about 95 seconds with Kata and 122 with gVisor.
-- Build files live in memory. A build uses up to `--build-memory-mb`, 8 GiB by default, and up to two run at once. The finished, uncompressed image must fit in that limit too.
+- Build files live in memory. A build uses up to `--build-memory-mb`, 8 GiB by default, and up to two run at once. The finished, uncompressed image must fit in that limit too, counting 4 KiB extra for each file.
 - Docker on the host still unpacks the finished layers and applies `from-patch` uploads. Both handle untrusted files without running them. Keep Docker up to date.
 - Private base images are not supported, and a failed build does not return its log.
 

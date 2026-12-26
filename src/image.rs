@@ -12,7 +12,8 @@ use tar::EntryType;
 
 const MAX_BLOBS: usize = 4096;
 const MAX_LAYERS: usize = 127;
-const MAX_FILES: usize = 2_000_000;
+// An empty directory takes 512 bytes in a layer and a whole block on the host.
+const ENTRY_COST: u64 = 4096;
 const MAX_METADATA: u64 = 4 << 20;
 
 // Labels, history and ONBUILD are dropped: host tools act on labels, and a later build runs ONBUILD.
@@ -170,9 +171,10 @@ fn pax_keys(mut data: &[u8]) -> io::Result<Vec<&[u8]>> {
 }
 
 // Docker writes a sparse file's full logical size, and disagreeing parsers could hide one.
-fn scan_layer(layer: &mut impl Read) -> io::Result<()> {
+fn scan_layer(layer: &mut impl Read) -> io::Result<u64> {
+    let mut entries = 0;
     let mut archive = tar::Archive::new(layer);
-    for (n, entry) in archive.entries()?.raw(true).enumerate() {
+    for entry in archive.entries()?.raw(true) {
         let mut entry = entry?;
         let kind = entry.header().entry_type();
         let header_only = matches!(
@@ -193,9 +195,8 @@ fn scan_layer(layer: &mut impl Read) -> io::Result<()> {
             0 => entry.size() == 0,
             flag => matches!(flag, b'0'..=b'7' | b'x' | b'g' | b'L' | b'K'),
         };
-        if n == MAX_FILES
-            || !known
-            || (n == 0 && compressed(entry.header().as_bytes()))
+        if !known
+            || (entries == 0 && compressed(entry.header().as_bytes()))
             || (header_only && entry.size() != 0)
             || (extension && entry.size() > 1 << 20)
         {
@@ -211,8 +212,9 @@ fn scan_layer(layer: &mut impl Read) -> io::Result<()> {
                 return Err(invalid("Unsupported image layer entry"));
             }
         }
+        entries += 1;
     }
-    Ok(())
+    Ok(entries)
 }
 
 fn clean_config(data: &[u8], template: &str) -> io::Result<(Vec<u8>, Vec<String>)> {
@@ -272,12 +274,12 @@ impl Image {
             let blob = *blobs
                 .get(path)
                 .ok_or_else(|| invalid("Missing image layer"))?;
-            total = total.saturating_add(blob.size);
+            let mut layer = Hashed(Section::new(&file, blob), Sha256::new());
+            let entries = scan_layer(&mut layer)?;
+            total = total.saturating_add(blob.size + entries * ENTRY_COST);
             if total > limit {
                 return Err(invalid("Image exceeds the build memory limit"));
             }
-            let mut layer = Hashed(Section::new(&file, blob), Sha256::new());
-            scan_layer(&mut layer)?;
             io::copy(&mut layer, &mut io::sink())?;
             if hex::encode(layer.1.finalize()) != digest {
                 return Err(invalid("Image layer digest mismatch"));
@@ -426,8 +428,9 @@ mod tests {
         let read =
             |data: &[u8], limit| Image::read(image(data, &sha(data)), "tpl_mine", limit).map(drop);
         let good = layer(EntryType::Regular, 5, None);
-        assert!(read(&good, LIMIT).is_ok());
-        assert!(read(&good, good.len() as u64 - 1).is_err());
+        let cost = good.len() as u64 + ENTRY_COST;
+        assert!(read(&good, cost).is_ok());
+        assert!(read(&good, cost - 1).is_err());
         assert!(Image::read(image(&good, &"0".repeat(64)), "tpl_mine", LIMIT).is_err());
         for (kind, size, pax) in [
             (EntryType::GNUSparse, 5, None),
