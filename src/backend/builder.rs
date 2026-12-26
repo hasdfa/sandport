@@ -2,8 +2,8 @@ use super::{
     container_runtime, docker, engine, engine_command, invoke, unavailable, wrong_runtime,
 };
 use crate::{Config, Result, Sandbox, image::Image};
-use std::{fs::File, io, path::Path, process::Stdio};
-use tokio::io::AsyncReadExt;
+use std::{fs::File, io, path::Path, process::Stdio, time::Duration};
+use tokio::{io::AsyncReadExt, time::sleep};
 use tokio_util::io::SyncIoBridge;
 
 const CAPABILITIES: [&str; 15] = [
@@ -34,7 +34,8 @@ mkdir "$HOME" "$work/context"
 mount -o remount,rw /sys/fs/cgroup || true
 export BUILDKITD_FLAGS="--root $work/state --oci-worker-snapshotter=overlayfs"
 export BUILDCTL_CONNECT_RETRIES_MAX=60
-buildctl-daemonless.sh build --progress=plain --frontend=dockerfile.v0 --opt "filename=$1" \
+# A second deadline, in case Sandport is gone.
+timeout 600 buildctl-daemonless.sh build --progress=plain --frontend=dockerfile.v0 --opt "filename=$1" \
   --local "context=$work/context" --local "dockerfile=$work/context" \
   --output type=docker,force-compression=true,compression=uncompressed
 "#;
@@ -47,7 +48,15 @@ fn container(c: &Config, template: &str) -> Sandbox {
 }
 
 pub(crate) async fn cleanup(c: &Config, template: &str) -> Result<()> {
-    container(c, template).cleanup().await
+    let b = container(c, template);
+    // Docker waits ten seconds for a busy Kata guest, kills its VM and can still report a failure.
+    for _ in 0..3 {
+        if b.cleanup().await.is_ok() {
+            return Ok(());
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+    b.cleanup().await
 }
 
 // A previous server can leave a builder behind after its template already failed.

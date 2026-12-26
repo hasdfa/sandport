@@ -130,6 +130,45 @@ fn metadata(file: &File, blobs: &HashMap<String, Blob>, name: &str) -> io::Resul
     Ok(data)
 }
 
+// Docker decompresses any layer that starts with a known signature, even if it is also a valid tar.
+fn compressed(start: &[u8]) -> bool {
+    matches!(
+        start,
+        [0x1f, 0x8b, ..]
+            | [0x28, 0xb5, 0x2f, 0xfd, ..]
+            | [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..]
+            | [0x04, 0x22, 0x4d, 0x18, ..]
+            | [b'B', b'Z', b'h', ..]
+            | [0xfd, b'7', b'z', b'X', b'Z', ..]
+    )
+}
+
+// The tar crate splits records at newlines, which binary attribute values can contain.
+fn pax_keys(mut data: &[u8]) -> io::Result<Vec<&[u8]>> {
+    let malformed = || invalid("Malformed image layer metadata");
+    let mut keys = Vec::new();
+    while !data.is_empty() {
+        let space = data.iter().position(|b| *b == b' ').ok_or_else(malformed)?;
+        let size = std::str::from_utf8(&data[..space])
+            .ok()
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|size| *size > space + 1 && *size <= data.len())
+            .ok_or_else(malformed)?;
+        let (record, rest) = data.split_at(size);
+        let field = record[space + 1..]
+            .strip_suffix(b"\n")
+            .ok_or_else(malformed)?;
+        let equals = field
+            .iter()
+            .position(|b| *b == b'=')
+            .ok_or_else(malformed)?;
+        keys.push(&field[..equals]);
+        data = rest;
+    }
+    Ok(keys)
+}
+
 // Docker writes a sparse file's full logical size, and disagreeing parsers could hide one.
 fn scan_layer(layer: &mut impl Read) -> io::Result<()> {
     let mut archive = tar::Archive::new(layer);
@@ -156,20 +195,20 @@ fn scan_layer(layer: &mut impl Read) -> io::Result<()> {
         };
         if n == MAX_FILES
             || !known
+            || (n == 0 && compressed(entry.header().as_bytes()))
             || (header_only && entry.size() != 0)
             || (extension && entry.size() > 1 << 20)
         {
             return Err(invalid("Unsupported image layer entry"));
         }
-        if (kind.is_pax_local_extensions() || kind.is_pax_global_extensions())
-            && let Some(fields) = entry.pax_extensions()?
-        {
-            for field in fields {
-                let field = field?;
-                let key = field.key_bytes();
-                if key == b"size" || key.starts_with(b"GNU.sparse") {
-                    return Err(invalid("Unsupported image layer entry"));
-                }
+        if kind.is_pax_local_extensions() || kind.is_pax_global_extensions() {
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data)?;
+            if pax_keys(&data)?
+                .iter()
+                .any(|key| *key == b"size" || key.starts_with(b"GNU.sparse"))
+            {
+                return Err(invalid("Unsupported image layer entry"));
             }
         }
     }
@@ -402,6 +441,39 @@ mod tests {
         ] {
             let data = layer(kind, size, pax);
             assert!(read(&data, LIMIT).is_err(), "{kind:?} {pax:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_layers_that_docker_would_decompress() {
+        let named = |start: &[u8]| {
+            let mut header = tar::Header::new_ustar();
+            header.set_size(0);
+            header.as_mut_bytes()[..start.len()].copy_from_slice(start);
+            header.set_cksum();
+            let mut tar = tar::Builder::new(Vec::new());
+            tar.append(&header, io::empty()).unwrap();
+            scan_layer(&mut tar.into_inner().unwrap().as_slice())
+        };
+        assert!(named("файл".as_bytes()).is_ok());
+        for start in [
+            b"\x1f\x8b\x08".as_slice(),
+            b"\x28\xb5\x2f\xfd",
+            b"\x5a\x2a\x4d\x18",
+            b"\x04\x22\x4d\x18",
+            b"BZh9",
+            b"\xfd7zXZ",
+        ] {
+            assert!(named(start).is_err(), "{start:?}");
+        }
+    }
+
+    #[test]
+    fn reads_binary_attributes_by_their_recorded_length() {
+        let keys = pax_keys(b"14 a.b=\x01\n\n=\x02\n\n10 size=1\n").unwrap();
+        assert_eq!(keys, [b"a.b".as_slice(), b"size"]);
+        for bad in [b"9 a=b\n".as_slice(), b"+6 a=b\n", b"6 a=bc", b"2 \n", b"x"] {
+            assert!(pax_keys(bad).is_err(), "{bad:?}");
         }
     }
 
