@@ -177,7 +177,8 @@ ONBUILD RUN touch /triggered
     .await;
     ready(&s, &next).await;
     sandbox(&s, json!({"template":"patched","cpu":1,"ram_mb":256}), async |id, _| {
-        verify_runtime(&s, backend, runtime, id).await;
+        let format = "{{.HostConfig.Runtime}}";
+            assert_eq!(docker(&["inspect", "--format", format, &format!("sandport-{id}")]), runtime);
         let path = format!("/{id}");
         let output = successful(&s, &path, json!(
             "cat /note /patch; echo; test ! -e /triggered; stat -c '%U %a' /owned; echo $BUILT; cat /kernel"
