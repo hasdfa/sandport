@@ -40,7 +40,7 @@ If namespace creation fails, Sandport refuses to run the command. Continue with 
 
 ## gVisor (experimental)
 
-Choose gVisor when you want a userspace kernel to handle sandbox system calls and your host lacks KVM. Sandport launches each sandbox through `runsc`, which still uses the host kernel. Check application compatibility with gVisor’s Linux system call implementation. gVisor keeps create-time volume mounts and private previews. Opt-in `--builds` runs Docker’s builder outside runsc, with the builder’s own isolation and network settings.
+Choose gVisor when you want a userspace kernel to handle sandbox system calls and your host lacks KVM. Sandport launches each sandbox through `runsc`, which still uses the host kernel. Check application compatibility with gVisor’s Linux system call implementation. gVisor keeps create-time volume mounts and private previews. With `--builds`, submitted Dockerfiles [build in their own gVisor guest](/sandport/isolation/#build-untrusted-dockerfiles) in v1.3.0 and later.
 
 ### Install and verify runsc
 
@@ -75,7 +75,7 @@ docker run --rm --runtime=runsc --network=none --entrypoint uname alpine:3.22 -r
 
 ## Kata (experimental)
 
-Choose Kata when each sandbox needs a separate Linux guest kernel and your host can run KVM guests. Kata starts a QEMU VM for each sandbox. It needs hardware virtualization. The VM uses host CPU and memory in addition to the sandbox reservation, outside the `--max-cpu` and `--max-memory-mb` admission limits. Kata does not apply Sandport’s 512-process setting inside the VM. Guest PID limits may still apply. Sandport refuses `--builds` because Docker’s builder would execute submitted Dockerfiles outside the VM. Preload a trusted image and set `--image`. ARM64 is unverified.
+Choose Kata when each sandbox needs a separate Linux guest kernel and your host can run KVM guests. Kata starts a QEMU VM for each sandbox. It needs hardware virtualization. The VM uses host CPU and memory in addition to the sandbox reservation, outside the `--max-cpu` and `--max-memory-mb` admission limits. Kata does not apply Sandport’s 512-process setting inside the VM. Guest PID limits may still apply. With `--builds`, submitted Dockerfiles [build in their own virtual machine](/sandport/isolation/#build-untrusted-dockerfiles) in v1.3.0 and later. Preload a trusted image and set `--image`. ARM64 is unverified.
 
 ### Install and verify Kata
 
@@ -129,7 +129,7 @@ Run `kill "$server_pid"` when finished. The CI suite also tests stop/start with 
 | Named volumes | Whole volumes or subfolders at creation | Whole volumes or subfolders at creation |
 | Private HTTP previews | Yes | Yes |
 | Internet access | Opt in with `--internet` | Opt in with `--internet` |
-| Template builds | Opt in with `--builds` for trusted inputs | Preloaded images only |
+| Template builds | Opt in with `--builds`, in a disposable guest | Opt in with `--builds`, in a disposable guest |
 | PID limits | Docker receives `--pids-limit=512` | Kata does not apply the 512-process setting in the guest. The VM bounds memory and CPU use. |
 | Writable-layer disk quota | Requires Docker overlay2 on XFS with project quotas. Outside the isolation CI checks. | Refuses `--disk-quota-gb` |
 | Dedicated bridge subnet pool and host egress filter | [Supported](/sandport/networking/) | [Supported](/sandport/networking/) |

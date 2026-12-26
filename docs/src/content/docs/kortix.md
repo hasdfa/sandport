@@ -15,7 +15,7 @@ Use a private DNS name reachable by every Kortix API replica and worker. Termina
 
 Before starting Sandport, configure the network and credentials.
 
-- Enable `--builds` only for trusted Dockerfiles. Builds use the builder’s network.
+- With the Docker backend, enable `--builds` only for trusted Dockerfiles. They build on the host kernel and use the builder’s network. For untrusted Dockerfiles, use [Kata or gVisor](/sandport/isolation/#build-untrusted-dockerfiles).
 - Enable `--internet` only after filtering access to cloud metadata and unrelated private services. Allow guests to reach Kortix, model endpoints, repositories and package sources.
 - Set `SANDPORT_KEY` to a dedicated random secret and keep it for restarts.
 - Set `PRIVATE_IP` to the private listen address, `TLS_CERT` to the certificate chain file and `TLS_KEY` to the private key file. Replace `sandport.example.org` in both configurations.

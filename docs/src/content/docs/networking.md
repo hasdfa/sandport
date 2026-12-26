@@ -118,6 +118,6 @@ Removal leaves Docker's firewall rules in place. Running the removal command aga
 
 ## Scope
 
-One host table applies to all supported Sandport bridges in the configured range. The allowlist is numeric IPv4 and port only. There are no hostname rules, per-sandbox allowlists or controls through the Platinum network-policy API. The filter blocks IPv6 from those bridges at the host. Image builds use the builder's own networking.
+One host table applies to all supported Sandport bridges in the configured range. The allowlist is numeric IPv4 and port only. There are no hostname rules, per-sandbox allowlists or controls through the Platinum network-policy API. The filter blocks IPv6 from those bridges at the host. Kata and gVisor [image builds](/sandport/isolation/#build-untrusted-dockerfiles) use these bridges and follow the same rules. Docker backend builds use Docker's own builder network, which the filter does not cover.
 
 The filter and probe cover `--backend docker` with the local Engine API and `gvisor` and `kata` with the local Engine socket and Docker CLI. Local namespaces, rootless Docker, `podman`, `docker-remote` and the Docker backend with `SANDPORT_DOCKER_CLI=1` require their own network controls.
