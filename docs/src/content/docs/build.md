@@ -20,6 +20,6 @@ cd dist/source &&
 
 ## Verify the version
 
-Check that the selected source prints `sandport 1.2.0` before following the [data and recovery guide](/sandport/storage/).
+Check that the selected source prints `sandport 1.3.0` before following the [data and recovery guide](/sandport/storage/).
 
 Continue with [Start Sandport](/sandport/quick-start/#start-sandport) for Docker, or [run without Docker](/sandport/backends/#run-without-docker). Both use the executable and verification script you just copied.
