@@ -840,10 +840,17 @@ async fn build_isolated(
     // The caller holds the reservation until the guest is really gone.
     crate::backend::builder::cleanup_until_gone(c, &row.id).await;
     if result.is_err() {
-        // Docker can finish a create after its client is gone.
+        // Docker can finish a create after its client is gone, and much later on a busy host.
         sleep(Duration::from_secs(1)).await;
         let _ = crate::backend::builder::cleanup(c, &row.id).await;
         let _ = docker(&["image", "rm", &row.image]).await;
+        let (c, id) = (c.clone(), row.id.clone());
+        tokio::spawn(async move {
+            for delay in [10, 60, 600] {
+                sleep(Duration::from_secs(delay)).await;
+                let _ = crate::backend::builder::cleanup(&c, &id).await;
+            }
+        });
     }
     result.map_err(|reason| {
         let log = crate::backend::builder::log_text(&log);

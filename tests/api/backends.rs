@@ -1,4 +1,8 @@
-use super::{Server, command, operator::template};
+use super::{
+    Server, command,
+    isolation::{failed, start_build},
+    operator::template,
+};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
@@ -300,6 +304,21 @@ async fn an_interrupted_build_that_cannot_be_removed_does_not_stop_startup() {
     fs::remove_file(stuck).unwrap();
     wait_until("builders removed", async || reserved().await == 0).await;
     assert!(!leftover.exists());
+}
+
+#[tokio::test]
+async fn a_builder_created_after_a_lost_reply_is_removed() {
+    let dir = TempDir::new().unwrap();
+    let (server, _) = server_with_template(&dir, "ready").await;
+    let late = dir.path().join("late");
+    fs::write(&late, "").unwrap();
+    let build = start_build(&server, "late", "FROM scratch\n", 200).await;
+    failed(&server, &build).await;
+    let calls = || fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert!(!calls().contains("rm -fv "), "{}", calls());
+    // Docker finishes the create after the build has already failed.
+    fs::remove_file(late).unwrap();
+    wait_until("late builder removed", async || calls().contains("rm -fv ")).await;
 }
 
 #[tokio::test]

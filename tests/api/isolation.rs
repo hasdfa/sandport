@@ -48,7 +48,7 @@ async fn isolated_builds_kata() {
     verify_builds("kata", "io.containerd.kata.v2").await;
 }
 
-async fn start_build(s: &Server, name: &str, dockerfile: &str, status: u16) -> Value {
+pub(super) async fn start_build(s: &Server, name: &str, dockerfile: &str, status: u16) -> Value {
     let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
     // A path this long needs a PAX or GNU header.
     let long = format!("{}/note", "d".repeat(120));
@@ -63,7 +63,7 @@ async fn start_build(s: &Server, name: &str, dockerfile: &str, status: u16) -> V
     template(s, "POST", "/from-build", &body, status).await
 }
 
-async fn failed(s: &Server, tpl: &Value) -> String {
+pub(super) async fn failed(s: &Server, tpl: &Value) -> String {
     let path = format!("/{}", tpl["id"].as_str().unwrap());
     for _ in 0..240 {
         let row = template(s, "GET", &path, &Value::Null, 200).await;
