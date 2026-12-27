@@ -23,9 +23,11 @@ For API requests, check that the client and server use the same service key. For
 
 ## A Kata or gVisor template build fails
 
-| `build_logs` | What to check |
+Get the template by ID. `build_logs` starts with a reason, followed by the end of the build output if the build got that far. The template list leaves logs out.
+
+| Reason | What to check |
 | --- | --- |
-| `Isolated build failed` | Test the Dockerfile with `docker build`. A build needs `--internet` to download a base image, and the egress filter blocks private registries and package mirrors. A large build can run out of memory, so raise `--build-memory-mb`. |
+| `Isolated build failed` | Read the output below the reason. A build needs `--internet` to download a base image, and the egress filter blocks private registries and package mirrors. A large build can run out of memory, so raise `--build-memory-mb`. |
 | `The build returned an invalid or oversized image` | The uncompressed image must be smaller than `--build-memory-mb`. |
 | `Isolated build deadline exceeded` | Builds have 10 minutes, including the base image download. |
 
