@@ -104,7 +104,7 @@ fn relative(path: &str) -> Option<&str> {
     .then_some(path)
 }
 
-fn descriptor(file: &File) -> PathBuf {
+pub(crate) fn descriptor(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 

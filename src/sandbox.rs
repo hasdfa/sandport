@@ -310,11 +310,10 @@ impl Sandbox {
         if self.live_mounts {
             mounts::cleanup(c, self)?;
         }
-        match fs::remove_dir_all(self.path(c)) {
-            Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
-        }
+        let path = self.path(c);
+        tokio::task::spawn_blocking(move || crate::local::remove_tree(&path))
+            .await
+            .map_err(std::io::Error::other)??;
         c.store.delete(&self.id).await
     }
 }

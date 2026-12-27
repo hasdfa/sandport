@@ -412,6 +412,43 @@ async fn restart_retries_unfinished_deletion_only_after_ownership_is_confirmed()
 }
 
 #[tokio::test]
+async fn deletion_removes_folders_the_guest_made_read_only() {
+    let dir = TempDir::new().unwrap();
+    let server = start(&dir).await;
+    let sandbox = server.api("POST", "", "{}", 201).await;
+    let id = sandbox["id"].as_str().unwrap();
+    let path = dir.path().join("data/boxes").join(id);
+    // Go writes its module cache with read-only folders.
+    let module = path.join("workspace/go/pkg/mod/example");
+    fs::create_dir_all(&module).unwrap();
+    fs::write(module.join("go.mod"), b"module example").unwrap();
+    for (folder, mode) in [(module.as_path(), 0o555), (module.parent().unwrap(), 0)] {
+        fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    server.api("DELETE", &format!("/{id}"), "", 200).await;
+    assert!(!path.exists());
+    assert_eq!(server.api("GET", "", "", 200).await, json!([]));
+}
+
+#[tokio::test]
+async fn deletion_survives_deeply_nested_guest_folders() {
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+    let dir = TempDir::new().unwrap();
+    let server = start(&dir).await;
+    let sandbox = server.api("POST", "", "{}", 201).await;
+    let id = sandbox["id"].as_str().unwrap();
+    let path = dir.path().join("data/boxes").join(id);
+    let mut parent = std::os::fd::OwnedFd::from(fs::File::open(path.join("workspace")).unwrap());
+    // Recursive deletion at this depth overflows the 2 MiB stack of a server thread.
+    for _ in 0..12_000 {
+        mkdirat(&parent, "d", Mode::RWXU).unwrap();
+        parent = openat(&parent, "d", OFlags::DIRECTORY, Mode::empty()).unwrap();
+    }
+    server.api("DELETE", &format!("/{id}"), "", 200).await;
+    assert!(!path.exists());
+}
+
+#[tokio::test]
 async fn dropped_backend_replies_are_reconciled_and_failed_retries_are_bounded() {
     let dir = TempDir::new().unwrap();
     let server = start(&dir).await;

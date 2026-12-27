@@ -1,5 +1,6 @@
+use crate::volumes::descriptor;
 use rustix::{
-    fs::{OFlags, fcntl_setfl},
+    fs::{AtFlags, CWD, Mode, OFlags, fcntl_setfl, openat, renameat, unlinkat},
     io::retry_on_intr,
     mount::{
         MountFlags as Mount, MountPropagationFlags as Propagation, UnmountFlags, mount, mount_bind,
@@ -11,9 +12,14 @@ use rustix::{
 };
 use std::{
     collections::BTreeMap,
-    env, fs,
-    io::{self, Read},
-    os::{fd::AsRawFd, unix::fs::symlink, unix::process::CommandExt},
+    env,
+    fs::{self, File, Permissions},
+    io::{self, ErrorKind, Read},
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::fs::{PermissionsExt, symlink},
+        unix::process::CommandExt,
+    },
     path::Path,
     process::Command,
 };
@@ -153,4 +159,82 @@ fn setup_root() -> io::Result<()> {
     process::pivot_root(".", ".")?;
     unmount(".", UnmountFlags::DETACH)?;
     env::set_current_dir("/workspace")
+}
+
+// Pin a folder without following links, then restore the owner access that a guest can remove.
+fn unlock(parent: impl AsFd, name: &Path) -> io::Result<File> {
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = File::from(openat(parent, name, flags, Mode::empty())?);
+    let mode = dir.metadata()?.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        fs::set_permissions(descriptor(&dir), Permissions::from_mode(mode | 0o700))?;
+    }
+    Ok(dir)
+}
+
+/// Delete a private directory holding guest files. The guest controls the nesting depth, so move
+/// nested folders to the top instead of recursing, which could exhaust the stack or descriptors.
+pub fn remove_tree(path: &Path) -> io::Result<()> {
+    let top = match unlock(CWD, path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        dir => dir?,
+    };
+    let mut empty = false;
+    while !empty {
+        empty = true;
+        for item in fs::read_dir(descriptor(&top))? {
+            let item = item?;
+            empty = false;
+            if !item.file_type()?.is_dir() {
+                unlinkat(&top, item.file_name(), AtFlags::empty())?;
+                continue;
+            }
+            let dir = unlock(&top, item.file_name().as_ref())?;
+            for child in fs::read_dir(descriptor(&dir))? {
+                let child = child?;
+                if child.file_type()?.is_dir() {
+                    // Moving a folder to a new parent requires write access to the folder itself.
+                    unlock(&dir, child.file_name().as_ref())?;
+                    renameat(&dir, child.file_name(), &top, crate::id())?;
+                } else {
+                    unlinkat(&dir, child.file_name(), AtFlags::empty())?;
+                }
+            }
+            match unlinkat(&top, item.file_name(), AtFlags::REMOVEDIR) {
+                // Changing a folder while listing it can skip entries. The next pass finds them.
+                Ok(()) | Err(rustix::io::Errno::NOTEMPTY) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    fs::remove_dir(path)
+}
+
+#[test]
+fn removing_a_guest_tree_never_follows_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("file"), b"keep").unwrap();
+    fs::set_permissions(&outside, Permissions::from_mode(0o500)).unwrap();
+    let tree = dir.path().join("tree");
+    fs::create_dir_all(tree.join("a/b/c")).unwrap();
+    for link in ["link", "a/link", "a/b/c/link"] {
+        symlink(&outside, tree.join(link)).unwrap();
+    }
+    fs::hard_link(outside.join("file"), tree.join("a/b/file")).unwrap();
+    for locked in ["a/b/c", "a/b", "a"] {
+        fs::set_permissions(tree.join(locked), Permissions::from_mode(0o0)).unwrap();
+    }
+    remove_tree(&tree).unwrap();
+    assert!(!tree.exists());
+    assert_eq!(fs::read(outside.join("file")).unwrap(), b"keep");
+    assert_eq!(
+        outside.metadata().unwrap().permissions().mode() & 0o777,
+        0o500
+    );
+    remove_tree(&tree).unwrap();
+    symlink(&outside, &tree).unwrap();
+    assert!(remove_tree(&tree).is_err());
+    assert!(outside.join("file").exists());
 }
