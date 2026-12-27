@@ -26,7 +26,7 @@ The IPv6 case uses a dedicated dual-stack fixture because Sandport's regular san
 
 Use a rootful Linux Docker host with a local Engine socket. Choose `--backend kata` for a separate Linux guest kernel with KVM, or `--backend gvisor` for a userspace kernel without KVM. Follow the [runtime setup guide](/sandport/backends/) for either backend. The filter also supports the default `--backend docker`. You need `nft` and host firewall privileges for installation.
 
-1. Choose an unused, aligned private IPv4 range between `/16` and `/28`. Check Docker networks, host and VPN routes, and the networks the host can reach. Keep the SSH client address you use to administer the host outside the range. The filter also matches those source addresses, so an overlap can cut off SSH. Reserve the `sp-eg-*` bridge name prefix for Sandport. Each sandbox uses one `/29`, including stopped sandboxes. A `/24` provides 32 bridges. Leave one free for the startup probe.
+1. Choose an unused, aligned private IPv4 range between `/16` and `/28`. Check Docker networks, host and VPN routes, and the networks the host can reach. Keep the SSH client address you use to administer the host outside the range. The filter also matches those source addresses, so an overlap can cut off SSH. Reserve the `sp-eg-*` bridge name prefix for Sandport. Each sandbox uses one `/29`, including stopped sandboxes. With `--require-egress-filter`, Sandport reserves one `/29` for the startup probe. A `/24` then provides 31 bridges for workloads. Before enabling the guard or upgrading a guarded server, leave at least one bridge subnet free for the first probe.
 2. Before the first install, print the rules and check them with `nft`. Substitute your range for the example.
 
    ```bash
