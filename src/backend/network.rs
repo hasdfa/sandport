@@ -63,6 +63,7 @@ struct Pool {
     base: u32,
     count: u32,
     next: AtomicU32,
+    probe_subnet: OnceLock<Ipv4Addr>,
 }
 
 static POOL: OnceLock<Pool> = OnceLock::new();
@@ -82,11 +83,20 @@ impl Pool {
             base: subnet.base.to_bits(),
             count: (1 << (32 - subnet.prefix)) / 8,
             next: AtomicU32::new(0),
+            probe_subnet: OnceLock::new(),
         }
     }
 
     fn contains(&self, base: Ipv4Addr) -> bool {
         base.to_bits().wrapping_sub(self.base) < self.count * 8
+    }
+
+    fn reserve_probe_subnet(&self, gateway: Ipv4Addr) -> Result<()> {
+        let base = Ipv4Addr::from_bits(gateway.to_bits().wrapping_sub(1));
+        if !self.contains(base) || !base.to_bits().is_multiple_of(8) {
+            return Err(unavailable());
+        }
+        self.probe_subnet.set(base).map_err(|_| unavailable())
     }
 
     fn candidates(&self, routes: &str) -> Vec<Ipv4Addr> {
@@ -106,10 +116,12 @@ impl Pool {
         (start..start + self.count)
             .filter_map(|i| {
                 let subnet = self.base + (i % self.count) * 8;
-                reserved
-                    .iter()
-                    .all(|(dst, mask)| subnet & mask != dst & mask)
-                    .then(|| Ipv4Addr::from_bits(subnet))
+                let base = Ipv4Addr::from_bits(subnet);
+                (self.probe_subnet.get() != Some(&base)
+                    && reserved
+                        .iter()
+                        .all(|(dst, mask)| subnet & mask != dst & mask))
+                .then_some(base)
             })
             .take(8)
             .collect()
@@ -225,10 +237,15 @@ pub(crate) async fn probe(c: &Config, subnet: DockerSubnet) -> io::Result<()> {
     let result = run_probe(c, &b, target).await;
     runtime::cleanup(&b).await.map_err(cleanup_error)?;
     result
+        .and_then(|gateway| {
+            POOL.get()
+                .ok_or_else(unavailable)?
+                .reserve_probe_subnet(gateway)
+        })
         .map_err(|e| io::Error::other(format!("Egress filter startup probe failed: {}", e.message)))
 }
 
-async fn run_probe(c: &Config, b: &Sandbox, target: SocketAddrV4) -> Result<()> {
+async fn run_probe(c: &Config, b: &Sandbox, target: SocketAddrV4) -> Result<Ipv4Addr> {
     let network = create(b, true).await?;
     let details = http::get(&format!("/networks/{network}")).await?;
     let gateway = details["IPAM"]["Config"][0]["Gateway"]
@@ -304,7 +321,7 @@ async fn run_probe(c: &Config, b: &Sandbox, target: SocketAddrV4) -> Result<()> 
         selected.unwrap_or("Docker")
     );
     drop(listener);
-    Ok(())
+    Ok(gateway)
 }
 
 pub(crate) async fn verify_existing(b: &Sandbox, c: &Config) -> Result<()> {
@@ -497,5 +514,25 @@ mod tests {
         ));
         assert!(!exhausted("connection timed out"));
         assert!(!exhausted("network with name already exists"));
+    }
+
+    #[test]
+    fn workloads_cannot_take_the_subnet_released_by_the_startup_probe() {
+        let pool = Pool::new("10.2.3.0/28".parse().unwrap());
+        let workload = Ipv4Addr::new(10, 2, 3, 0);
+        let probe_gateway = Ipv4Addr::new(10, 2, 3, 9);
+        pool.reserve_probe_subnet(probe_gateway).unwrap();
+        assert_eq!(pool.candidates(""), [workload]);
+
+        let routes = format!(
+            "header\nsp-eg-0a020300 {:08X} 0 0 0 0 0 {:08X}",
+            workload.to_bits().to_be(),
+            Ipv4Addr::new(255, 255, 255, 248).to_bits().to_be()
+        );
+        assert!(pool.candidates(&routes).is_empty());
+        assert_eq!(
+            Pool::new("10.2.3.0/28".parse().unwrap()).candidates(&routes),
+            [Ipv4Addr::new(10, 2, 3, 8)]
+        );
     }
 }

@@ -535,3 +535,20 @@ fi
 probe_ipv6 allowed
 apply_firewall
 probe_ipv6 blocked
+
+echo '=== Reserve capacity for a guarded restart ==='
+subnet=10.247.96.224/28
+apply_firewall
+start_server --require-egress-filter
+create_box
+status=$(curl -qsS --max-time 25 -o "$root/capacity.json" -w '%{http_code}' \
+  --header @- --json '{"ttl_seconds":600,"cpu":1,"ram_mb":256}' \
+  "$api_url/v1/sandboxes" <<<"Authorization: Bearer $SANDPORT_KEY")
+if [[ "$status" == 201 ]]; then boxes+=("$(jq -er .id "$root/capacity.json")"); fi
+[[ "$status" == 503 ]]
+jq -e '.code == "network_capacity"' "$root/capacity.json" >/dev/null
+stop_server
+start_server --require-egress-filter
+guest "$box" 'true' | jq -e '.exit_code == 0' >/dev/null
+delete_targets
+stop_server
