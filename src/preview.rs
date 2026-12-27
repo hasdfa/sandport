@@ -2,7 +2,7 @@ use crate::{Config, Result, Sandbox, equal, err, header as field, id};
 use axum::{
     body::Body,
     extract::Request,
-    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, Version, header},
     response::Response,
 };
 use chrono::Utc;
@@ -202,12 +202,29 @@ fn strip_credentials(headers: &mut HeaderMap, key: &str) {
     }
 }
 
+// HTTP/2 clients split cookies into several fields. HTTP/1 guests expect one.
+fn join_cookies(headers: &mut HeaderMap) {
+    let cookies: Vec<_> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    if cookies.len() > 1
+        && let Ok(joined) = HeaderValue::from_bytes(&cookies.join(&b"; "[..]))
+    {
+        headers.insert(header::COOKIE, joined);
+    }
+}
+
 pub async fn forward(config: &Config, ip: &str, port: u16, mut req: Request) -> Result<Response> {
     let unavailable = || err(502, "unavailable", "Preview upstream unreachable");
     if req.method() == Method::CONNECT {
         return Err(err(501, "unsupported", "Raw TCP previews are unavailable"));
     }
     *req.uri_mut() = target(req.uri(), ip, port).ok_or_else(unavailable)?;
+    // The client refuses to send an HTTP/2 request to an HTTP/1 guest.
+    *req.version_mut() = Version::HTTP_11;
+    join_cookies(req.headers_mut());
     let upgrade = req.method() == Method::GET && websocket(req.headers());
     let downstream = upgrade.then(|| hyper::upgrade::on(&mut req));
     strip_hop_headers(req.headers_mut(), upgrade);
@@ -245,6 +262,11 @@ pub async fn forward(config: &Config, ip: &str, port: u16, mut req: Request) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::Router;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
 
     #[test]
     fn private_http_only() {
@@ -340,5 +362,56 @@ mod tests {
         assert!(allowed(&format!("t={token}&t=1766880000000"), ""));
         assert!(!allowed("t=1766880000000", ""));
         assert!(!allowed("", ""));
+    }
+
+    async fn proxy(guest: SocketAddr) -> SocketAddr {
+        let config = Config::test(tempfile::tempdir().unwrap().path().to_owned());
+        let app = Router::new().fallback(move |req| {
+            let config = config.clone();
+            async move { forward(&config, "127.0.0.1", guest.port(), req).await }
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = axum_server::from_tcp(listener).unwrap();
+        tokio::spawn(server.serve(app.into_make_service()));
+        address
+    }
+
+    async fn head(stream: &mut TcpStream) -> String {
+        let mut data = Vec::new();
+        while !data.ends_with(b"\r\n\r\n") {
+            data.push(stream.read_u8().await.unwrap());
+        }
+        String::from_utf8(data).unwrap()
+    }
+
+    #[tokio::test]
+    async fn http2_request_reaches_an_http1_guest() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = proxy(listener.local_addr().unwrap()).await;
+        let guest = tokio::spawn(async move {
+            let (mut upstream, _) = listener.accept().await.unwrap();
+            let request = head(&mut upstream).await;
+            let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+            upstream.write_all(reply).await.unwrap();
+            request
+        });
+        let stream = TokioIo::new(TcpStream::connect(address).await.unwrap());
+        let (mut sender, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), stream)
+                .await
+                .unwrap();
+        tokio::spawn(connection);
+        let request = Request::get("http://localhost/preview/sbx/1/page")
+            .header("cookie", "a=1")
+            .header("cookie", "b=2")
+            .body(Body::empty())
+            .unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let request = guest.await.unwrap();
+        assert!(request.starts_with("GET /page HTTP/1.1\r\n"), "{request}");
+        assert!(request.contains("\r\ncookie: a=1; b=2\r\n"), "{request}");
     }
 }
