@@ -604,3 +604,35 @@ async fn retained_history_and_live_writes_never_share_file_data() {
     let path = format!("{note}&at={}", first["commit_id"].as_str().unwrap());
     call(&store, request("GET", &path, ""), 404).await;
 }
+
+#[tokio::test]
+async fn volume_work_never_holds_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = crate::App::test(Config::test(dir.path().to_owned())).await;
+    call(&app.volumes, request("PUT", "", ""), 201).await;
+    let send = |method: &str, path: &str, body: &str| {
+        let req = Request::builder()
+            .method(method)
+            .uri(format!("/v1/{path}"))
+            .header("authorization", format!("Bearer {}", app.config.key))
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        crate::api::route(axum::extract::State(app.clone()), req)
+    };
+    let create = r#"{"volumes":{"/data":{"volume":"demo"}}}"#;
+    // A long commit holds the volume. Nothing may reach the container engine before the test ends.
+    let _commit = app.volumes.lock("demo").await;
+    for (method, path, body) in [
+        ("GET", "volumes/demo/mounts", ""),
+        ("POST", "sandboxes", create),
+        ("POST", "volumes/demo/restore", r#"{"to":"head"}"#),
+        ("DELETE", "volumes/demo", ""),
+    ] {
+        let wait = std::time::Duration::from_millis(200);
+        let mut pending = std::pin::pin!(send(method, path, body));
+        assert!(tokio::time::timeout(wait, &mut pending).await.is_err());
+        assert!(app.admission.try_lock().is_ok(), "{method} {path}");
+    }
+    // The volume stays unavailable to new sandboxes until its restore and deletion finish.
+    assert_eq!(send("POST", "sandboxes", create).await.status(), 409);
+}

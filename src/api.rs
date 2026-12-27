@@ -1,4 +1,4 @@
-use crate::{App, Result, equal, err, header, preview, query, sandbox, unsupported};
+use crate::{App, Result, buffered, equal, err, header, preview, query, unsupported};
 use axum::{
     Json,
     extract::{Request, State},
@@ -108,9 +108,16 @@ impl App {
             ("DELETE", ["v1", "volumes", name]) | ("POST", ["v1", "volumes", name, "restore"])
                 if volumes =>
             {
-                let _guard = self.admission.lock().await;
-                let in_use = sandbox::busy(&*self.boxes.lock().await, name, false);
-                self.volumes.handle(req, in_use).await
+                let req = buffered(req).await?;
+                let (app, name) = (self.clone(), name.to_string());
+                // The claim must outlive a client that disconnects during the operation.
+                self.lifecycle
+                    .spawn(async move {
+                        let claim = app.claim_volume(&name).await;
+                        app.volumes.handle(req, claim.is_none()).await
+                    })
+                    .await
+                    .map_err(|_| err(500, "lifecycle_failed", "Volume operation interrupted"))?
             }
             (_, ["v1", "volumes", ..]) if volumes => self.volumes.handle(req, false).await,
             ("POST" | "PATCH" | "DELETE", ["v1", "sandboxes", rest @ ..])

@@ -1,9 +1,7 @@
 use crate::{
     App, Config, Result, Sandbox,
     backend::engine_command,
-    err, read_json,
-    sandbox::busy,
-    unsupported,
+    err, read_json, unsupported,
     volumes::{self, MOUNT_LIMIT, MountRequest, Volumes},
 };
 use axum::{
@@ -284,8 +282,8 @@ pub fn cleanup(c: &Config, b: &Sandbox) -> Result<()> {
 impl App {
     pub async fn volume_mounts(&self, name: &str) -> Result<Response> {
         let req = serde_json::from_value(json!({"volume":name}))?;
-        let _admission = self.admission.lock().await;
         self.volumes.live_path(&req).await?;
+        let _admission = self.admission.lock().await;
         let boxes = self.boxes.lock().await;
         let mut mounts = Vec::new();
         for b in boxes.values() {
@@ -354,14 +352,14 @@ impl App {
         if b.state != "running" {
             return Err(err(409, "sandbox_not_running", "Sandbox not running"));
         }
-        let admission = self.admission.lock().await;
-        if busy(&*self.boxes.lock().await, &m.volume, m.share == "node") {
-            return Err(err(409, "volume_busy", "Volume already mounted"));
-        }
+        let (volume, shared) = (m.volume.clone(), m.share == "node");
+        self.volume_free(&*self.boxes.lock().await, &volume, shared)?;
         let mut planned = self
             .volumes
             .mounts(&BTreeMap::from([(path.to_string(), m)]))
             .await?;
+        let admission = self.admission.lock().await;
+        self.volume_free(&*self.boxes.lock().await, &volume, shared)?;
         let mut record = planned.mounts.pop().ok_or_else(missing)?;
         record["sandbox_id"] = sid.into();
         // Keep the reservation durable so a restart can finish an interrupted mount.

@@ -618,6 +618,35 @@ async fn deletion_frees_a_full_disk_that_rejects_new_records() {
 }
 
 #[tokio::test]
+async fn stalled_volume_request_does_not_block_other_sandboxes() {
+    use tokio::io::AsyncWriteExt;
+    let dir = TempDir::new().unwrap();
+    let server = start(&dir).await;
+    volume(&server, "PUT", "", r#"{"type":"sharedfs"}"#, 201).await;
+    let row = server.api("POST", "", "{}", 201).await;
+    let uri = server.base.parse::<axum::http::Uri>().unwrap();
+    let address = uri.authority().unwrap().as_str();
+    let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "POST /v1/volumes/demo/restore HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Length: 64\r\n\r\n{{",
+        server.key
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    sleep(Duration::from_millis(200)).await;
+    let id = row["id"].as_str().unwrap();
+    let others = async {
+        server.api("POST", "", "{}", 201).await;
+        server
+            .api("PATCH", &format!("/{id}"), r#"{"name":"renamed"}"#, 200)
+            .await;
+    };
+    timeout(Duration::from_secs(5), others)
+        .await
+        .expect("one stalled request blocked unrelated sandboxes");
+    drop(client);
+}
+
+#[tokio::test]
 async fn deletion_removes_read_only_guest_directories() {
     let dir = TempDir::new().unwrap();
     let server = start(&dir).await;

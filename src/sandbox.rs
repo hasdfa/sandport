@@ -136,7 +136,19 @@ pub struct Sandbox {
 }
 type Boxes = HashMap<String, Sandbox>;
 
-pub fn busy(boxes: &Boxes, name: &str, shared: bool) -> bool {
+// Keeps new mounts away from a volume that is being restored or deleted.
+pub(crate) struct Claim(Arc<App>, String);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut claims = self.0.claims.lock().unwrap();
+        if let Some(i) = claims.iter().position(|name| *name == self.1) {
+            claims.swap_remove(i);
+        }
+    }
+}
+
+fn busy(boxes: &Boxes, name: &str, shared: bool) -> bool {
     boxes.values().any(|b| {
         b.mounts
             .iter()
@@ -380,6 +392,23 @@ impl App {
         Ok(())
     }
 
+    pub(crate) fn volume_free(&self, boxes: &Boxes, name: &str, shared: bool) -> Result<()> {
+        if busy(boxes, name, shared) || self.claims.lock().unwrap().iter().any(|v| v == name) {
+            return Err(err(409, "volume_busy", "Volume already mounted"));
+        }
+        Ok(())
+    }
+
+    // Returns nothing when a sandbox uses the volume. Slow volume work must not hold admission.
+    pub(crate) async fn claim_volume(self: &Arc<Self>, name: &str) -> Option<Claim> {
+        let _admission = self.admission.lock().await;
+        if busy(&*self.boxes.lock().await, name, false) {
+            return None;
+        }
+        self.claims.lock().unwrap().push(name.to_owned());
+        Some(Claim(self.clone(), name.to_owned()))
+    }
+
     async fn maintain(&self, sid: &str) -> Result<()> {
         let (_lease, mut b) = self.checkout(sid).await?;
         b.guest.expire_idle();
@@ -514,68 +543,75 @@ impl App {
         if serde_json::to_vec(&env)?.len() > 96 << 10 {
             return Err(err(413, "invalid_env", "Environment too large"));
         }
-        let admission = self.admission.lock().await;
-        let existing = if key.is_empty() {
-            None
-        } else {
-            self.boxes
-                .lock()
-                .await
-                .values()
-                .find(|b| b.key == key)
-                .map(|b| b.id.clone())
-        };
-        if let Some(sid) = existing {
-            drop(admission);
-            let (_lease, old) = self.checkout(&sid).await?;
-            if old.hash != hash {
-                return Err(err(
-                    409,
-                    "idempotency_conflict",
-                    "Same key used with a different request",
-                ));
-            }
-            if matches!(old.state.as_str(), "provisioning" | "deleting") {
-                return Err(err(
-                    409,
-                    "sandbox_busy",
-                    "Previous attempt is being reconciled",
-                ));
-            }
-            let mut view = old.view(c);
-            view["replayed"] = true.into();
-            return Ok(Json(view).into_response());
-        }
-        let tpl = if input.template == c.template {
-            None
-        } else {
-            Some(
-                self.templates
-                    .resolve(&input.template)
+        let mut planned = input.volumes.is_empty().then(Default::default);
+        let (admission, tpl, mut mounts) = loop {
+            let admission = self.admission.lock().await;
+            let existing = if key.is_empty() {
+                None
+            } else {
+                self.boxes
+                    .lock()
                     .await
-                    .ok_or_else(|| {
-                        err(
-                            404,
-                            "template_not_found",
-                            "No ready template with this ID or name",
-                        )
-                    })?,
-            )
-        };
-        {
-            let boxes = self.boxes.lock().await;
-            unique(&boxes, &input.name, "")?;
-            if boxes.len() >= c.limits.max_sandboxes as usize && !boxes.values().any(|b| b.standby)
-            {
-                return Err(err(409, "capacity", "Sandbox limit reached"));
+                    .values()
+                    .find(|b| b.key == key)
+                    .map(|b| b.id.clone())
+            };
+            if let Some(sid) = existing {
+                drop(admission);
+                let (_lease, old) = self.checkout(&sid).await?;
+                if old.hash != hash {
+                    return Err(err(
+                        409,
+                        "idempotency_conflict",
+                        "Same key used with a different request",
+                    ));
+                }
+                if matches!(old.state.as_str(), "provisioning" | "deleting") {
+                    return Err(err(
+                        409,
+                        "sandbox_busy",
+                        "Previous attempt is being reconciled",
+                    ));
+                }
+                let mut view = old.view(c);
+                view["replayed"] = true.into();
+                return Ok(Json(view).into_response());
             }
-            for m in input.volumes.values() {
-                if busy(&boxes, &m.volume, m.share == "node") {
-                    return Err(err(409, "volume_busy", "Volume already mounted"));
+            let tpl = if input.template == c.template {
+                None
+            } else {
+                Some(
+                    self.templates
+                        .resolve(&input.template)
+                        .await
+                        .ok_or_else(|| {
+                            err(
+                                404,
+                                "template_not_found",
+                                "No ready template with this ID or name",
+                            )
+                        })?,
+                )
+            };
+            {
+                let boxes = self.boxes.lock().await;
+                unique(&boxes, &input.name, "")?;
+                if boxes.len() >= c.limits.max_sandboxes as usize
+                    && !boxes.values().any(|b| b.standby)
+                {
+                    return Err(err(409, "capacity", "Sandbox limit reached"));
+                }
+                for m in input.volumes.values() {
+                    self.volume_free(&boxes, &m.volume, m.share == "node")?;
                 }
             }
-        }
-        let mut mounts = self.volumes.mounts(&input.volumes).await?;
+            if let Some(mounts) = planned.take() {
+                break (admission, tpl, mounts);
+            }
+            // Planning can wait for a long commit. Let other requests in, then check again.
+            drop(admission);
+            planned = Some(self.volumes.mounts(&input.volumes).await?);
+        };
         let sid = format!("sbx_{}", id());
         for v in &mut mounts.mounts {
             v["sandbox_id"] = sid.clone().into();

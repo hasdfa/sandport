@@ -17,7 +17,7 @@ mod volumes;
 
 use axum::{
     Json, Router,
-    body::to_bytes,
+    body::{Body, Bytes, to_bytes},
     extract::Request,
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -44,11 +44,30 @@ struct App {
     boxes: Mutex<HashMap<String, Sandbox>>,
     // Reserve unique names and volume claims before doing slow backend work.
     admission: Mutex<()>,
+    // Volumes that are being restored or deleted.
+    claims: std::sync::Mutex<Vec<String>>,
     events: std::sync::atomic::AtomicU64,
     pool_changed: tokio::sync::Notify,
     lifecycle: TaskTracker,
     templates: Templates,
     volumes: Volumes,
+}
+
+#[cfg(test)]
+impl App {
+    async fn test(config: Config) -> Arc<Self> {
+        Arc::new(Self {
+            templates: Templates::new(&config).await.unwrap(),
+            volumes: Volumes::new(&config).unwrap(),
+            config,
+            boxes: Default::default(),
+            admission: Default::default(),
+            claims: Default::default(),
+            events: Default::default(),
+            pool_changed: Default::default(),
+            lifecycle: TaskTracker::new(),
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -120,10 +139,18 @@ fn header<'a>(req: &'a Request, name: &str) -> &'a str {
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
 }
-async fn read_json<T: DeserializeOwned>(req: Request, optional: bool) -> Result<T> {
-    let buf = to_bytes(req.into_body(), 2 << 20)
+async fn receive(body: Body) -> Result<Bytes> {
+    to_bytes(body, 2 << 20)
         .await
-        .map_err(|_| err(413, "payload_too_large", "Maximum JSON size is 2 MiB"))?;
+        .map_err(|_| err(413, "payload_too_large", "Maximum JSON size is 2 MiB"))
+}
+// A client can stall its body forever. Receive it before taking a claim or reservation.
+async fn buffered(req: Request) -> Result<Request> {
+    let (parts, body) = req.into_parts();
+    Ok(Request::from_parts(parts, receive(body).await?.into()))
+}
+async fn read_json<T: DeserializeOwned>(req: Request, optional: bool) -> Result<T> {
+    let buf = receive(req.into_body()).await?;
     Ok(serde_json::from_slice(if optional && buf.is_empty() {
         b"{}"
     } else {
@@ -281,6 +308,7 @@ async fn serve(args: Args, key: String, database: String) -> io::Result<()> {
         volumes,
         boxes: Mutex::new(boxes),
         admission: Mutex::new(()),
+        claims: Default::default(),
         events: Default::default(),
         pool_changed: Default::default(),
         lifecycle: TaskTracker::new(),
