@@ -372,18 +372,18 @@ impl Templates {
                         )
                             .into_response());
                     }
-                    // An earlier delete can remove the image and then time out or lose its client.
-                    let removed = docker(&["image", "rm", "--no-prune", &row.image])
-                        .await
-                        .is_ok()
-                        || docker(&["image", "ls", "-q", &row.image])
-                            .await
-                            .is_ok_and(|ids| ids.is_empty());
-                    if !removed {
-                        return Err(err(502, "docker_error", "Cannot remove template image"));
-                    }
                 } else if row.state != "failed" {
                     return Err(err(409, "build_in_progress", "Template is busy"));
+                }
+                // An interrupted build can leave an image, and an interrupted delete can leave none.
+                let removed = docker(&["image", "rm", "--no-prune", &row.image])
+                    .await
+                    .is_ok()
+                    || docker(&["image", "ls", "-q", &row.image])
+                        .await
+                        .is_ok_and(|ids| ids.is_empty());
+                if !removed {
+                    return Err(err(502, "docker_error", "Cannot remove template image"));
                 }
                 fs::remove_file(self.dir.join(format!("{key}.json")))?;
                 rows.remove(*key);

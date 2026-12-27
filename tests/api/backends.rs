@@ -287,6 +287,19 @@ async fn a_template_without_its_image_can_be_deleted() {
 }
 
 #[tokio::test]
+async fn deleting_an_interrupted_build_removes_an_image_it_already_loaded() {
+    let dir = TempDir::new().unwrap();
+    let (server, hex) = server_with_template(&dir, "building").await;
+    let path = format!("/tpl_{hex}");
+    let row = template(&server, "GET", &path, &Value::Null, 200).await;
+    assert_eq!(row["state"], "failed");
+    template(&server, "DELETE", &path, &Value::Null, 200).await;
+    let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+    let removal = format!("image rm --no-prune sandport-template:{hex}");
+    assert!(calls.lines().any(|line| line == removal), "{calls}");
+}
+
+#[tokio::test]
 async fn isolated_backends_refuse_a_mismatched_runtime_before_start() {
     for (backend, runtime) in [("gvisor", "runsc"), ("kata", "io.containerd.kata.v2")] {
         let dir = TempDir::new().unwrap();
