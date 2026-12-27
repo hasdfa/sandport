@@ -185,6 +185,7 @@ impl Templates {
                     row.build_logs = "[build failed] server restarted during build".into();
                     save_json(&path, &row)?;
                 }
+                row.build_logs.clear();
                 rows.insert(row.id.clone(), row);
             }
         }
@@ -278,8 +279,15 @@ impl Templates {
                 Ok(Json(page).into_response())
             }
             (Method::GET, ["", "v1", "templates", key]) => {
-                let rows = self.rows.lock().await;
-                Ok(Json(rows.get(*key).ok_or_else(missing)?).into_response())
+                let row = self.rows.lock().await.get(*key).cloned();
+                let mut row = row.ok_or_else(missing)?;
+                if row.state == "failed" && row.build_logs.is_empty() {
+                    let path = self.dir.join(format!("{}.json", row.id));
+                    if let Ok(data) = tokio::fs::read(path).await {
+                        row.build_logs = serde_json::from_slice::<Template>(&data)?.build_logs;
+                    }
+                }
+                Ok(Json(row).into_response())
             }
             _ if self.config.backend == "local" => Err(unsupported()),
             (Method::PUT, ["", "upload", key]) => self.upload(req, key, param("signature")).await,
@@ -645,7 +653,8 @@ impl Templates {
                 }
                 context => timeout(DEADLINE, build(&dir, &row, context))
                     .await
-                    .unwrap_or(Err("Docker build deadline exceeded")),
+                    .unwrap_or(Err("Docker build deadline exceeded"))
+                    .map_err(String::from),
             };
             match result {
                 Ok(()) => row.state = "ready".into(),
@@ -654,7 +663,10 @@ impl Templates {
                     row.build_logs = format!("[build failed] {reason}");
                 }
             }
-            if save_json(&path, &row).is_err() {
+            if save_json(&path, &row).is_ok() {
+                // Logs stay on disk, so failed builds do not fill memory.
+                row.build_logs.clear();
+            } else {
                 row.state = "failed".into();
                 row.build_logs = "[build failed] cannot persist template".into();
             }
@@ -753,11 +765,12 @@ async fn build_isolated(
     row: &Template,
     (file, dockerfile): (File, String),
     shutdown: &CancellationToken,
-) -> std::result::Result<(), &'static str> {
+) -> std::result::Result<(), String> {
     const FAILED: &str =
         "Isolated build failed. Check the Dockerfile, its network access and --build-memory-mb.";
     let work = work_dir(dir).map_err(|_| "Cannot create isolated directory")?;
     let limit = c.builder.as_ref().ok_or(FAILED)?.bytes();
+    let mut log = Vec::new();
     let run = async {
         let (target, name) = (work.path().join("context.tgz"), dockerfile.clone());
         tokio::task::spawn_blocking(move || {
@@ -768,7 +781,7 @@ async fn build_isolated(
         .ok()
         .and_then(|r| r.ok())
         .ok_or("invalid or oversized gzip input, or missing Dockerfile")?;
-        let output = crate::backend::builder::build(c, &row.id, &dockerfile, work.path())
+        let output = crate::backend::builder::build(c, &row.id, &dockerfile, work.path(), &mut log)
             .await
             .map_err(|_| FAILED)?;
         let id = row.id.clone();
@@ -804,7 +817,10 @@ async fn build_isolated(
         let _ = crate::backend::builder::cleanup(c, &row.id).await;
         let _ = docker(&["image", "rm", &row.image]).await;
     }
-    result
+    result.map_err(|reason| {
+        let log = crate::backend::builder::log_text(&log);
+        format!("{reason}\n\n{log}").trim_end().to_owned()
+    })
 }
 
 async fn build(

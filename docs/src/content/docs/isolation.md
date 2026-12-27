@@ -72,6 +72,8 @@ For each build, Sandport:
 4. Discards the tags, labels, history and `ONBUILD` instructions in the image and gives it a new Sandport tag. A build cannot replace another template.
 5. Deletes the guest and everything in it. Stopping Sandport ends running builds, and their templates become `failed`. Removing a busy Kata guest takes about 10 seconds, so stopping or restarting can take that much longer.
 
+In v1.4.0 and later, `GET /v1/templates/{id}` returns the last 64 KiB of a failed build's output in `build_logs`. Earlier versions return only a short reason. Sandport stores that log with the template until you delete it. A `RUN` step can print secrets, and the text comes from the Dockerfile's author, so escape it before you show it on a web page.
+
 **Pros**
 - Users can bring their own Dockerfiles without a second machine.
 - A kernel exploit in a `RUN` step meets the same boundary as one in a sandbox.
@@ -81,7 +83,8 @@ For each build, Sandport:
 - Every build downloads its base image and starts from nothing. In our CI, a Node.js image with ffmpeg and a PostgreSQL client took about 95 seconds with Kata and 122 with gVisor.
 - Build files live in memory. A build uses up to `--build-memory-mb`, 8 GiB by default, and up to two run at once. The finished, uncompressed image must fit in that limit too, counting 4 KiB extra for each file.
 - Docker on the host still unpacks the finished layers and applies `from-patch` uploads. Both handle untrusted files without running them. Keep Docker up to date.
-- Private base images are not supported, and a failed build does not return its log.
+- Private base images are not supported.
+- The build log appears only after a build fails. You cannot follow a running build.
 
 Load the BuildKit image once, then add the flag. Sandport never downloads it by itself, and prints this command if it is missing:
 

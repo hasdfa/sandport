@@ -63,13 +63,13 @@ async fn start_build(s: &Server, name: &str, dockerfile: &str, status: u16) -> V
     template(s, "POST", "/from-build", &body, status).await
 }
 
-async fn failed(s: &Server, tpl: &Value) {
+async fn failed(s: &Server, tpl: &Value) -> String {
     let path = format!("/{}", tpl["id"].as_str().unwrap());
     for _ in 0..240 {
         let row = template(s, "GET", &path, &Value::Null, 200).await;
         if row["state"] != "building" {
             assert_eq!(row["state"], "failed", "{row}");
-            return;
+            return row["build_logs"].as_str().unwrap().to_owned();
         }
         sleep(Duration::from_millis(250)).await;
     }
@@ -190,8 +190,16 @@ ONBUILD RUN touch /triggered
         println!("{backend} build kernel: {kernel}");
     }).await;
 
-    let broken = start_build(&s, "broken", "FROM alpine:3.22\nRUN exit 7\n", 200).await;
-    failed(&s, &broken).await;
+    let broken = "FROM alpine:3.22\nRUN echo to-stdout; echo to-stderr >&2; exit 7\n";
+    let broken = start_build(&s, "broken", broken, 200).await;
+    let log = failed(&s, &broken).await;
+    println!("{backend} failed build:\n{log}");
+    assert!(log.starts_with("[build failed] Isolated build failed."));
+    for line in [" to-stdout\n", " to-stderr\n", "exit code: 7"] {
+        assert!(log.contains(line), "{log}");
+    }
+    let list = template(&s, "GET", "?name=broken", &Value::Null, 200).await;
+    assert!(list[0]["build_logs"].is_null(), "{list}");
     assert_no_builders();
 
     let stuck = start_build(&s, "stuck", "FROM alpine:3.22\nRUN sleep 500\n", 200).await;
@@ -201,10 +209,13 @@ ONBUILD RUN touch /triggered
     let s = Server::start_with(&dir, backend, online).await;
     assert_no_builders();
     failed(&s, &stuck).await;
+    assert_eq!(failed(&s, &broken).await, log);
 
     let mut s = s;
     let stopped = start_build(&s, "stopped", "FROM alpine:3.22\nRUN sleep 500\n", 200).await;
     running_builder().await;
+    // Give BuildKit time to print its first steps.
+    sleep(Duration::from_secs(15)).await;
     text(
         Command::new("kill")
             .arg(s.child.id().to_string())
@@ -215,7 +226,9 @@ ONBUILD RUN touch /triggered
     assert_no_builders();
     drop(s);
     let s = Server::start_with(&dir, backend, online).await;
-    failed(&s, &stopped).await;
+    let log = failed(&s, &stopped).await;
+    assert!(log.contains("server stopped during build"), "{log}");
+    assert!(log.contains("load build definition"), "{log}");
     for tpl in [&next, &base] {
         let path = format!("/{}", tpl["id"].as_str().unwrap());
         template(&s, "DELETE", &path, &Value::Null, 200).await;
@@ -230,7 +243,8 @@ ONBUILD RUN touch /triggered
     let local = start_build(&offline, "local", &local, 200).await;
     ready(&offline, &local).await;
     let remote = start_build(&offline, "remote", "FROM alpine:3.22\n", 200).await;
-    failed(&offline, &remote).await;
+    let log = failed(&offline, &remote).await;
+    assert!(log.contains("docker.io/library/alpine:3.22"), "{log}");
     assert_no_builders();
     let path = format!("/{}", local["id"].as_str().unwrap());
     template(&offline, "DELETE", &path, &Value::Null, 200).await;

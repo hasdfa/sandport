@@ -2,8 +2,12 @@ use super::{
     container_runtime, docker, engine, engine_command, invoke, unavailable, wrong_runtime,
 };
 use crate::{Config, Result, Sandbox, image::Image};
-use std::{fs::File, io, path::Path, process::Stdio, time::Duration};
-use tokio::{io::AsyncReadExt, time::sleep};
+use regex::Regex;
+use std::{fs::File, io, path::Path, process::Stdio, sync::LazyLock, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    time::sleep,
+};
 use tokio_util::io::SyncIoBridge;
 
 const CAPABILITIES: [&str; 15] = [
@@ -24,14 +28,19 @@ const CAPABILITIES: [&str; 15] = [
     "SYS_CHROOT",
 ];
 
+const LOG_LIMIT: usize = 64 << 10;
+// The guest prints this first. Docker's own start errors lack it and can name host paths.
+const LOG_START: &[u8] = b"sandport-build\n";
+
 // Kata drops all output once an attached stdin closes, so the context arrives as a mounted file.
 const SCRIPT: &str = r#"set -eu
 exec </dev/null
+echo sandport-build >&2
 work=/var/lib/buildkit
 mkdir "$HOME" "$work/context"
 /.sandport --unpack /context.tgz "$work/context"
 # Kata mounts the guest's own cgroups read-only. runc needs them for RUN.
-mount -o remount,rw /sys/fs/cgroup || true
+mount -o remount,rw /sys/fs/cgroup 2>/dev/null || true
 export BUILDKITD_FLAGS="--root $work/state --oci-worker-snapshotter=overlayfs"
 export BUILDCTL_CONNECT_RETRIES_MAX=60
 # A second deadline, in case Sandport is gone.
@@ -39,6 +48,47 @@ timeout 600 buildctl-daemonless.sh build --progress=plain --frontend=dockerfile.
   --local "context=$work/context" --local "dockerfile=$work/context" \
   --output type=docker,force-compression=true,compression=uncompressed
 "#;
+
+// Always drains the input, so a build cannot block on its own output.
+async fn read_log(mut input: impl AsyncRead + Unpin, log: &mut Vec<u8>) -> io::Result<()> {
+    let mut start = [0; LOG_START.len()];
+    let started = input.read_exact(&mut start).await.is_ok() && start == LOG_START;
+    let mut chunk = [0; 8192];
+    loop {
+        let size = input.read(&mut chunk).await?;
+        if size == 0 {
+            return Ok(());
+        }
+        if started {
+            log.extend_from_slice(&chunk[..size]);
+            if log.len() > 2 * LOG_LIMIT {
+                // One byte over the limit records that something was dropped.
+                log.drain(..log.len() - LOG_LIMIT - 1);
+            }
+        }
+    }
+}
+
+// The end of the log as plain text. A build controls every byte of it.
+pub(crate) fn log_text(log: &[u8]) -> String {
+    // Terminal escapes, then Unicode characters that reorder or break lines.
+    static UNSAFE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|[\u{2028}-\u{202e}\u{2066}-\u{2069}]").unwrap()
+    });
+    let tail = &log[log.len().saturating_sub(LOG_LIMIT)..];
+    let text = String::from_utf8_lossy(tail);
+    let text = UNSAFE.replace_all(&text, "");
+    let mut text = text.replace("\r\n", "\n").replace('\r', "\n");
+    text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+    // Each invalid byte became three.
+    let start = text.ceil_char_boundary(text.len().saturating_sub(LOG_LIMIT));
+    let text = text[start..].trim_end();
+    if start > 0 || log.len() > LOG_LIMIT {
+        format!("[earlier output omitted]\n{text}")
+    } else {
+        text.to_owned()
+    }
+}
 
 fn container(c: &Config, template: &str) -> Sandbox {
     let mut b = Sandbox::default();
@@ -75,6 +125,7 @@ pub(crate) async fn build(
     template: &str,
     dockerfile: &str,
     dir: &Path,
+    log: &mut Vec<u8>,
 ) -> Result<File> {
     let builder = c.builder.as_ref().ok_or_else(unavailable)?;
     let runtime = container_runtime(&c.backend).ok_or_else(unavailable)?;
@@ -175,14 +226,20 @@ pub(crate) async fn build(
         .args(["start", "--attach", id])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
     let limit = builder.bytes();
     let mut output = child.stdout.take().unwrap().take(limit + 1);
     let mut file = tokio::fs::File::from_std(tempfile::tempfile_in(dir)?);
-    let size = tokio::io::copy(&mut output, &mut file).await?;
-    if size > limit || !child.wait().await?.success() {
+    let image = async {
+        if tokio::io::copy(&mut output, &mut file).await? > limit {
+            return Err(io::Error::other("Image too large"));
+        }
+        Ok(())
+    };
+    tokio::try_join!(image, read_log(child.stderr.take().unwrap(), log))?;
+    if !child.wait().await?.success() {
         return Err(unavailable());
     }
     tokio::io::AsyncWriteExt::flush(&mut file).await?;
@@ -205,5 +262,38 @@ pub(crate) async fn load(image: Image, tag: String) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::other("Docker rejected the image"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn logs_are_bounded_plain_text_from_the_guest() {
+        let mut log = Vec::new();
+        let host = b"Error response from daemon: /var/lib/docker/overlay2";
+        read_log(&host[..], &mut log).await.unwrap();
+        assert!(log.is_empty());
+
+        let mut input = LOG_START.to_vec();
+        input.extend(b"\x1b[31mred\x1b[0m\x07 50%\r100%\r\nbad \xff byte\xe2\x80\xae\n");
+        read_log(&input[..], &mut log).await.unwrap();
+        assert_eq!(log_text(&log), "red 50%\n100%\nbad \u{fffd} byte");
+
+        log.clear();
+        let mut input = LOG_START.to_vec();
+        for i in 0..100_000 {
+            input.extend(format!("line {i}\n").bytes());
+        }
+        read_log(&input[..], &mut log).await.unwrap();
+        assert!(log.len() <= 2 * LOG_LIMIT);
+        let text = log_text(&log);
+        assert!(text.starts_with("[earlier output omitted]\n"));
+        assert!(text.ends_with("\nline 99999"));
+        assert!(text.len() <= LOG_LIMIT + 25);
+        assert!(log_text(&[0xff; LOG_LIMIT]).len() <= LOG_LIMIT + 25);
+        let long = [&[b'x'; LOG_LIMIT][..], b"\ntail\n"].concat();
+        assert!(log_text(&long).len() > LOG_LIMIT - 10);
     }
 }
