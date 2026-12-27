@@ -95,10 +95,18 @@ async fn inventory(server: &Server, id: &str, state: &str) {
     }
 }
 
-#[tokio::test]
-#[ignore = "run in unshare --user --map-root-user --mount --propagation private"]
-async fn isolated_live_mounts_survive_restart_and_guard_attached_volumes() {
-    use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
+// On panic, detach the fixture as one tree. Never recursively walk mount points.
+struct Scratch(TempDir);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        use rustix::mount::{UnmountFlags, unmount};
+        let _ = unmount(self.0.path(), UnmountFlags::DETACH | UnmountFlags::NOFOLLOW);
+        let _ = fs::remove_dir(self.0.path());
+    }
+}
+
+fn scratch() -> Scratch {
+    use rustix::mount::{MountFlags, mount};
 
     let map = fs::read_to_string("/proc/self/uid_map").unwrap();
     let fields = map.split_whitespace().collect::<Vec<_>>();
@@ -111,30 +119,30 @@ async fn isolated_live_mounts_survive_restart_and_guard_attached_volumes() {
             .unwrap()
             .contains(" shared:")
     );
-
-    // On panic, detach the fixture as one tree. Never recursively walk mount points.
-    struct Scratch(TempDir);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = unmount(self.0.path(), UnmountFlags::DETACH | UnmountFlags::NOFOLLOW);
-            let _ = fs::remove_dir(self.0.path());
-        }
-    }
     let tmp = Scratch(
         tempfile::Builder::new()
             .disable_cleanup(true)
             .tempdir()
             .unwrap(),
     );
-    let dir = &tmp.0;
     mount(
         "tmpfs",
-        dir.path(),
+        tmp.0.path(),
         "tmpfs",
         MountFlags::NODEV | MountFlags::NOSUID,
         c"mode=0700,size=16m",
     )
     .unwrap();
+    tmp
+}
+
+#[tokio::test]
+#[ignore = "run in unshare --user --map-root-user --mount --propagation private"]
+async fn isolated_live_mounts_survive_restart_and_guard_attached_volumes() {
+    use rustix::mount::{UnmountFlags, unmount};
+
+    let tmp = scratch();
+    let dir = &tmp.0;
     let server = start_backend(dir, true).await;
     let drive = volume(&server, "PUT", "", r#"{"type":"sharedfs"}"#, 201).await;
     let restore = json!({"to":drive["head_commit_id"]}).to_string();
@@ -202,6 +210,40 @@ async fn isolated_live_mounts_survive_restart_and_guard_attached_volumes() {
     volume(&server, "POST", "/restore", &restore, 200).await;
     server.api("DELETE", &format!("/{id}"), "", 200).await;
     assert!(!base.exists());
+}
+
+#[tokio::test]
+#[ignore = "run in unshare --user --map-root-user --mount --propagation private"]
+async fn isolated_live_mounts_with_a_removed_folder_do_not_block_startup() {
+    use rustix::mount::{UnmountFlags, unmount};
+
+    let tmp = scratch();
+    let dir = &tmp.0;
+    let server = start_backend(dir, true).await;
+    volume(&server, "PUT", "", r#"{"type":"sharedfs"}"#, 201).await;
+    let row = server.api("POST", "", "{}", 201).await;
+    let id = row["id"].as_str().unwrap();
+    let base = dir.path().join("data/live").join(id);
+    let path = |name| format!("/{id}/volumes/%2Fdrives%2F{name}");
+    for name in ["gone", "kept"] {
+        let body = json!({"volume":"demo","share":"node","subdir":format!("/{name}")});
+        server
+            .api("POST", &path(name), &body.to_string(), 201)
+            .await;
+    }
+    fs::write(base.join("kept/file"), b"kept").unwrap();
+    volume(&server, "DELETE", "/files?path=/gone", "", 200).await;
+    drop(server);
+    for name in ["gone", "kept"] {
+        unmount(base.join(name), UnmountFlags::NOFOLLOW).unwrap();
+    }
+    let server = start_backend(dir, true).await;
+    assert_eq!(fs::read(base.join("kept/file")).unwrap(), b"kept");
+    let res = server
+        .send(server.request("DELETE", &path("gone")), "")
+        .await;
+    assert_eq!(res.status(), 204);
+    server.api("DELETE", &format!("/{id}"), "", 200).await;
 }
 
 async fn wait_for(path: &Path) {
