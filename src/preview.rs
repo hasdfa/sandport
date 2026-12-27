@@ -7,6 +7,7 @@ use axum::{
 };
 use chrono::Utc;
 use hmac::{Hmac, Mac};
+use hyper::upgrade::Upgraded;
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo, TokioTimer},
@@ -14,8 +15,14 @@ use hyper_util::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use std::{net::SocketAddr, sync::LazyLock, time::Duration};
+use std::{net::SocketAddr, pin::pin, sync::LazyLock, time::Duration};
+use tokio::{
+    io::{AsyncWriteExt, copy, split},
+    time::timeout,
+};
 use url::form_urlencoded;
+
+const LINGER: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -216,6 +223,24 @@ fn join_cookies(headers: &mut HeaderMap) {
     }
 }
 
+async fn relay(guest: Upgraded, client: Upgraded) {
+    let (mut guest_read, mut guest_write) = split(TokioIo::new(guest));
+    let (mut client_read, mut client_write) = split(TokioIo::new(client));
+    let mut up = pin!(async {
+        let _ = copy(&mut client_read, &mut guest_write).await;
+        let _ = guest_write.shutdown().await;
+    });
+    let mut down = pin!(async {
+        let _ = copy(&mut guest_read, &mut client_write).await;
+        let _ = client_write.shutdown().await;
+    });
+    // A guest can ignore the client's close, so the other direction gets limited time.
+    tokio::select! {
+        () = &mut up => drop(timeout(LINGER, down).await),
+        () = &mut down => drop(timeout(LINGER, up).await),
+    }
+}
+
 pub async fn forward(config: &Config, ip: &str, port: u16, mut req: Request) -> Result<Response> {
     let unavailable = || err(502, "unavailable", "Preview upstream unreachable");
     if req.method() == Method::CONNECT {
@@ -229,7 +254,7 @@ pub async fn forward(config: &Config, ip: &str, port: u16, mut req: Request) -> 
     let downstream = upgrade.then(|| hyper::upgrade::on(&mut req));
     strip_hop_headers(req.headers_mut(), upgrade);
     strip_credentials(req.headers_mut(), &config.key);
-    let mut response = tokio::time::timeout(Duration::from_secs(120), CLIENT.request(req))
+    let mut response = timeout(Duration::from_secs(120), CLIENT.request(req))
         .await
         .map_err(|_| unavailable())?
         .map_err(|_| unavailable())?;
@@ -241,11 +266,7 @@ pub async fn forward(config: &Config, ip: &str, port: u16, mut req: Request) -> 
         let upstream = hyper::upgrade::on(&mut response);
         tokio::spawn(async move {
             if let Ok((guest, client)) = tokio::try_join!(upstream, downstream) {
-                let _ = tokio::io::copy_bidirectional(
-                    &mut TokioIo::new(guest),
-                    &mut TokioIo::new(client),
-                )
-                .await;
+                relay(guest, client).await;
             }
         });
     }
@@ -384,6 +405,48 @@ mod tests {
             data.push(stream.read_u8().await.unwrap());
         }
         String::from_utf8(data).unwrap()
+    }
+
+    // A closed socket disappears or loses its inode, even while the peer keeps its end open.
+    fn open_socket(local: SocketAddr, remote: SocketAddr) -> bool {
+        let ends = [local, remote].map(|a| format!(":{:04X}", a.port()));
+        let table = std::fs::read_to_string("/proc/self/net/tcp").unwrap();
+        table.lines().skip(1).any(|line| {
+            let row: Vec<_> = line.split_whitespace().collect();
+            row[1].ends_with(&ends[0]) && row[2].ends_with(&ends[1]) && row[9] != "0"
+        })
+    }
+
+    #[tokio::test]
+    async fn guest_cannot_keep_a_websocket_open_after_the_client_leaves() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let guest = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(proxy(guest).await).await.unwrap();
+        let request = "GET /preview/sbx/1/ HTTP/1.1\r\nhost: x\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n";
+        client.write_all(request.as_bytes()).await.unwrap();
+        let (mut upstream, relay) = listener.accept().await.unwrap();
+        head(&mut upstream).await;
+        let accept =
+            b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n";
+        upstream.write_all(accept).await.unwrap();
+        assert!(head(&mut client).await.starts_with("HTTP/1.1 101"));
+        client.write_all(b"ping").await.unwrap();
+        let mut ping = [0; 4];
+        upstream.read_exact(&mut ping).await.unwrap();
+        upstream.write_all(b"pong").await.unwrap();
+        client.read_exact(&mut ping).await.unwrap();
+        assert_eq!(&ping, b"pong");
+        assert!(open_socket(relay, guest));
+
+        drop(client);
+        assert_eq!(upstream.read(&mut ping).await.unwrap(), 0);
+        for _ in 0..80 {
+            if !open_socket(relay, guest) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the guest still holds the relay");
     }
 
     #[tokio::test]
