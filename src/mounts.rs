@@ -354,7 +354,7 @@ impl App {
         if b.state != "running" {
             return Err(err(409, "sandbox_not_running", "Sandbox not running"));
         }
-        let _admission = self.admission.lock().await;
+        let admission = self.admission.lock().await;
         if busy(&*self.boxes.lock().await, &m.volume, m.share == "node") {
             return Err(err(409, "volume_busy", "Volume already mounted"));
         }
@@ -367,6 +367,8 @@ impl App {
         // Keep the reservation durable so a restart can finish an interrupted mount.
         b.mounts.push(record.clone());
         self.publish(&b).await?;
+        // The published claim protects the volume. A guest can stall the steps below.
+        drop(admission);
         if let Err(e) = attach(&self.volumes, &base, &record).await {
             b.mounts.pop();
             self.publish(&b).await?;

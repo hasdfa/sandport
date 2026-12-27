@@ -26,6 +26,7 @@ case "$1" in
     exec)
         test "$4" = --mount-status
         if [ -f flood ]; then exec /usr/bin/head -c 67108864 /dev/zero; fi
+        while [ -f exec.hold ]; do echo "$2" > exec.waiting; /bin/sleep 0.02; done
         path="data/live/${2#sandport-}/${5#/drives/}"
         if [ ! -e "$path" ]; then echo absent; exit 0; fi
         if [ "${5##*/}" = view ]; then mode=true; else mode=false; fi
@@ -268,6 +269,28 @@ async fn isolated_live_mounts_bound_guest_status_output() {
     fs::write(dir.path().join("flood"), b"").unwrap();
     server.api("POST", &path, body, 503).await;
     assert!(peak() - before < 32 << 10, "guest output was buffered");
+}
+
+#[tokio::test]
+#[ignore = "run in unshare --user --map-root-user --mount --propagation private"]
+async fn isolated_live_mounts_do_not_block_other_tenants_on_a_stalled_guest() {
+    let tmp = scratch();
+    let dir = &tmp.0;
+    let server = start_backend(dir, true).await;
+    volume(&server, "PUT", "", r#"{"type":"sharedfs"}"#, 201).await;
+    let row = server.api("POST", "", "{}", 201).await;
+    let path = format!("/{}/volumes/%2Fdrives%2Fa", row["id"].as_str().unwrap());
+    let body = r#"{"volume":"demo","share":"node"}"#;
+    let hold = dir.path().join("exec.hold");
+    fs::write(&hold, b"").unwrap();
+    let unrelated = async {
+        wait_for(&dir.path().join("exec.waiting")).await;
+        timeout(Duration::from_secs(5), server.api("POST", "", "{}", 201))
+            .await
+            .expect("unrelated creation blocked");
+        fs::remove_file(&hold).unwrap();
+    };
+    tokio::join!(server.api("POST", &path, body, 201), unrelated);
 }
 
 async fn wait_for(path: &Path) {
