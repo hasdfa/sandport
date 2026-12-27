@@ -3,8 +3,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::RandomState},
     fs::File,
+    hash::BuildHasher,
     io::{self, Read, Write},
     os::unix::{ffi::OsStrExt, fs::FileExt},
 };
@@ -145,9 +146,9 @@ fn compressed(start: &[u8]) -> bool {
 }
 
 // The tar crate splits records at newlines, which binary attribute values can contain.
-fn pax_keys(mut data: &[u8]) -> io::Result<Vec<&[u8]>> {
+fn pax_records(mut data: &[u8]) -> io::Result<Vec<(&[u8], &[u8])>> {
     let malformed = || invalid("Malformed image layer metadata");
-    let mut keys = Vec::new();
+    let mut records = Vec::new();
     while !data.is_empty() {
         let space = data.iter().position(|b| *b == b' ').ok_or_else(malformed)?;
         let size = std::str::from_utf8(&data[..space])
@@ -164,15 +165,64 @@ fn pax_keys(mut data: &[u8]) -> io::Result<Vec<&[u8]>> {
             .iter()
             .position(|b| *b == b'=')
             .ok_or_else(malformed)?;
-        keys.push(&field[..equals]);
+        records.push((&field[..equals], &field[equals + 1..]));
         data = rest;
     }
-    Ok(keys)
+    Ok(records)
+}
+
+fn until_nul(field: &[u8]) -> &[u8] {
+    field.split(|b| *b == 0).next().unwrap_or_default()
+}
+
+// Also reports whether Go can read the prefix field differently.
+fn header_path(header: &[u8; 512]) -> (Vec<u8>, bool) {
+    let (name, prefix) = (until_nul(&header[..100]), until_nul(&header[345..500]));
+    if prefix.is_empty() || !header[257..].starts_with(b"ustar") {
+        return (name.to_vec(), false);
+    }
+    let unclear = header[262] != 0 || header[508..] == *b"tar\0";
+    ([prefix, b"/", name].concat(), unclear)
+}
+
+// Docker creates parent folders that a layer does not list. Count them like listed ones.
+#[derive(Default)]
+struct Folders {
+    listed: HashSet<u64>,
+    hasher: RandomState,
+    // A link can redirect a path that was already counted, so count each later path in full.
+    unclear: bool,
+}
+
+impl Folders {
+    fn count(&mut self, path: &[u8], folder: bool) -> u64 {
+        let parts: Vec<_> = path
+            .split(|b| *b == b'/')
+            .filter(|part| !matches!(*part, b"" | b"."))
+            .collect();
+        let Some((_, parent)) = parts.split_last() else {
+            return 1;
+        };
+        let key = self.hasher.hash_one(parts.as_slice());
+        self.unclear |= parts.contains(&b"..".as_slice())
+            || !(parent.is_empty() || self.listed.contains(&self.hasher.hash_one(parent)))
+            || (!folder && self.listed.contains(&key));
+        if self.unclear {
+            return parts.len() as u64;
+        }
+        if folder {
+            self.listed.insert(key);
+        }
+        1
+    }
 }
 
 // Docker writes a sparse file's full logical size, and disagreeing parsers could hide one.
-fn scan_layer(layer: &mut impl Read) -> io::Result<u64> {
-    let mut entries = 0;
+// Returns the number of files and folders, up to the limit.
+fn scan_layer(layer: &mut impl Read, limit: u64) -> io::Result<u64> {
+    let mut count = 0;
+    let mut folders = Folders::default();
+    let (mut long_name, mut pax_path) = (Vec::new(), Vec::new());
     let mut archive = tar::Archive::new(layer);
     for entry in archive.entries()?.raw(true) {
         let mut entry = entry?;
@@ -196,25 +246,55 @@ fn scan_layer(layer: &mut impl Read) -> io::Result<u64> {
             flag => matches!(flag, b'0'..=b'7' | b'x' | b'g' | b'L' | b'K'),
         };
         if !known
-            || (entries == 0 && compressed(entry.header().as_bytes()))
+            || (count == 0 && compressed(entry.header().as_bytes()))
             || (header_only && entry.size() != 0)
             || (extension && entry.size() > 1 << 20)
         {
             return Err(invalid("Unsupported image layer entry"));
         }
-        if kind.is_pax_local_extensions() || kind.is_pax_global_extensions() {
-            let mut data = Vec::new();
+        let mut data = Vec::new();
+        if extension {
             entry.read_to_end(&mut data)?;
-            if pax_keys(&data)?
+        }
+        if kind.is_pax_local_extensions() || kind.is_pax_global_extensions() {
+            let records = pax_records(&data)?;
+            if records
                 .iter()
-                .any(|key| *key == b"size" || key.starts_with(b"GNU.sparse"))
+                .any(|(key, _)| *key == b"size" || key.starts_with(b"GNU.sparse"))
             {
                 return Err(invalid("Unsupported image layer entry"));
             }
+            // Go applies pending names to a global header, not to the file after it.
+            if kind.is_pax_global_extensions() {
+                long_name.clear();
+            }
+            pax_path = records
+                .iter()
+                .rfind(|(key, _)| *key == b"path" && kind.is_pax_local_extensions())
+                .map_or(Vec::new(), |(_, value)| value.to_vec());
+        } else if kind.is_gnu_longname() {
+            long_name = until_nul(&data).to_vec();
         }
-        entries += 1;
+        if extension {
+            count += 1;
+        } else {
+            let names = [
+                std::mem::take(&mut long_name),
+                std::mem::take(&mut pax_path),
+            ];
+            let path = names.into_iter().find(|name| !name.is_empty());
+            let path = path.unwrap_or_else(|| {
+                let (name, unclear) = header_path(entry.header().as_bytes());
+                folders.unclear |= unclear;
+                name
+            });
+            count += folders.count(&path, kind.is_dir());
+        }
+        if count > limit {
+            return Err(invalid("Image exceeds the build memory limit"));
+        }
     }
-    Ok(entries)
+    Ok(count)
 }
 
 fn clean_config(data: &[u8], template: &str) -> io::Result<(Vec<u8>, Vec<String>)> {
@@ -274,12 +354,12 @@ impl Image {
             let blob = *blobs
                 .get(path)
                 .ok_or_else(|| invalid("Missing image layer"))?;
+            total = total.saturating_add(blob.size);
+            let left = limit
+                .checked_sub(total)
+                .ok_or_else(|| invalid("Image exceeds the build memory limit"))?;
             let mut layer = Hashed(Section::new(&file, blob), Sha256::new());
-            let entries = scan_layer(&mut layer)?;
-            total = total.saturating_add(blob.size + entries * ENTRY_COST);
-            if total > limit {
-                return Err(invalid("Image exceeds the build memory limit"));
-            }
+            total += scan_layer(&mut layer, left / ENTRY_COST)? * ENTRY_COST;
             io::copy(&mut layer, &mut io::sink())?;
             if hex::encode(layer.1.finalize()) != digest {
                 return Err(invalid("Image layer digest mismatch"));
@@ -448,6 +528,92 @@ mod tests {
     }
 
     #[test]
+    fn charges_for_folders_that_a_layer_leaves_out() {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_ustar();
+        header.set_size(0);
+        tar.append_data(&mut header, "d/".repeat(49) + "f", io::empty())
+            .unwrap();
+        let data = tar.into_inner().unwrap();
+        let cost = data.len() as u64 + 50 * ENTRY_COST;
+        let read = |limit| Image::read(image(&data, &sha(&data)), "tpl_mine", limit);
+        assert!(read(cost - 1).is_err());
+        assert!(read(cost).is_ok());
+    }
+
+    #[test]
+    fn counts_every_folder_a_layer_can_create() {
+        use EntryType::{Directory, Regular, Symlink, XGlobalHeader, XHeader};
+        // Raw headers, as a hostile layer would have. The prefix goes in its own field.
+        let count = |entries: &[(EntryType, &str, &str)], magic: &[u8]| {
+            let mut tar = tar::Builder::new(Vec::new());
+            for (kind, prefix, name) in entries {
+                let mut header = tar::Header::new_ustar();
+                let body = match kind {
+                    XHeader | XGlobalHeader => format!("{} path={name}\n", name.len() + 9),
+                    EntryType::GNULongName => format!("{name}\0"),
+                    _ => {
+                        header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+                        String::new()
+                    }
+                };
+                header.as_mut_bytes()[257..][..magic.len()].copy_from_slice(magic);
+                header.as_mut_bytes()[345..][..prefix.len()].copy_from_slice(prefix.as_bytes());
+                header.set_entry_type(*kind);
+                header.set_size(body.len() as u64);
+                header.set_cksum();
+                tar.append(&header, body.as_bytes()).unwrap();
+            }
+            scan_layer(&mut tar.into_inner().unwrap().as_slice(), LIMIT).unwrap()
+        };
+        let ustar = b"ustar\x0000";
+        let listed = [
+            (Directory, "", "./"),
+            (Directory, "", "./a/"),
+            (Directory, "", "a/b"),
+            (Regular, "", "a/b/c"),
+            (Regular, "", "/a/b/d"),
+        ];
+        assert_eq!(count(&listed, ustar), 5);
+        assert_eq!(count(&[(Regular, "", "a/b/c")], ustar), 3);
+        // Go reads the prefix without checking the version, and in some GNU headers.
+        for magic in [ustar.as_slice(), b"ustar\x0099", b"ustar  \0"] {
+            assert_eq!(count(&[(Regular, "a/b", "c")], magic), 3, "{magic:?}");
+        }
+        assert_eq!(
+            count(&[(XHeader, "", "a/b/c"), (Regular, "", "f")], ustar),
+            4
+        );
+        let long = [
+            (EntryType::GNULongName, "", "a/b/c"),
+            (XHeader, "", "x"),
+            (Regular, "", "f"),
+        ];
+        assert_eq!(count(&long, ustar), 5);
+        let global = [
+            (XHeader, "", "xxxx"),
+            (XGlobalHeader, "", "xxxx"),
+            (Regular, "", "a/b/c"),
+        ];
+        assert_eq!(count(&global, ustar), 5);
+        // The same listed path can lead to new folders each time the link changes.
+        let relinked = [
+            (Directory, "", "a"),
+            (Directory, "", "a/b"),
+            (Symlink, "", "a"),
+            (Regular, "", "a/b/c"),
+        ];
+        assert_eq!(count(&relinked, ustar), 6);
+        let aliased = [
+            (Directory, "", "a"),
+            (Symlink, "", "a/s"),
+            (Directory, "", "a/s/a"),
+            (Regular, "", "a/c"),
+        ];
+        assert_eq!(count(&aliased, ustar), 7);
+    }
+
+    #[test]
     fn refuses_layers_that_docker_would_decompress() {
         let named = |start: &[u8]| {
             let mut header = tar::Header::new_ustar();
@@ -456,7 +622,7 @@ mod tests {
             header.set_cksum();
             let mut tar = tar::Builder::new(Vec::new());
             tar.append(&header, io::empty()).unwrap();
-            scan_layer(&mut tar.into_inner().unwrap().as_slice())
+            scan_layer(&mut tar.into_inner().unwrap().as_slice(), LIMIT)
         };
         assert!(named("файл".as_bytes()).is_ok());
         for start in [
@@ -473,10 +639,16 @@ mod tests {
 
     #[test]
     fn reads_binary_attributes_by_their_recorded_length() {
-        let keys = pax_keys(b"14 a.b=\x01\n\n=\x02\n\n10 size=1\n").unwrap();
-        assert_eq!(keys, [b"a.b".as_slice(), b"size"]);
+        let records = pax_records(b"14 a.b=\x01\n\n=\x02\n\n10 size=1\n").unwrap();
+        assert_eq!(
+            records,
+            [
+                (b"a.b".as_slice(), b"\x01\n\n=\x02\n".as_slice()),
+                (b"size", b"1")
+            ]
+        );
         for bad in [b"9 a=b\n".as_slice(), b"+6 a=b\n", b"6 a=bc", b"2 \n", b"x"] {
-            assert!(pax_keys(bad).is_err(), "{bad:?}");
+            assert!(pax_records(bad).is_err(), "{bad:?}");
         }
     }
 
@@ -499,7 +671,7 @@ mod tests {
         let mut tar = tar::Builder::new(Vec::new());
         tar.append(&header, hidden.as_slice()).unwrap();
         let data = tar.into_inner().unwrap();
-        assert!(scan_layer(&mut data.as_slice()).is_err());
+        assert!(scan_layer(&mut data.as_slice(), LIMIT).is_err());
     }
 
     #[test]
