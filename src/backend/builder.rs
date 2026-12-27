@@ -3,7 +3,9 @@ use super::{
 };
 use crate::{Config, Result, Sandbox, image::Image};
 use regex::Regex;
-use std::{fs::File, io, path::Path, process::Stdio, sync::LazyLock, time::Duration};
+use std::{
+    collections::HashSet, fs::File, io, path::Path, process::Stdio, sync::LazyLock, time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     time::sleep,
@@ -110,14 +112,25 @@ pub(crate) async fn cleanup(c: &Config, template: &str) -> Result<()> {
 }
 
 // A previous server can leave a builder behind after its template already failed.
-pub(crate) async fn cleanup_all(c: &Config) -> Result<()> {
+pub(crate) async fn leftovers(c: &Config) -> Result<HashSet<String>> {
     let filter = format!("label=sandport.build={}", engine::probe_marker(&c.dir));
     let format = r#"{{.Label "sandport.id"}}"#;
     let ids = docker(&["ps", "-a", "--filter", &filter, "--format", format]).await?;
-    for id in ids.lines().filter_map(|id| id.strip_prefix("build-")) {
-        cleanup(c, id).await?;
+    Ok(ids
+        .lines()
+        .filter_map(|id| id.strip_prefix("build-"))
+        .map(|id| format!("tpl_{id}"))
+        .collect())
+}
+
+pub(crate) async fn cleanup_until_gone(c: &Config, template: &str) {
+    while cleanup(c, template).await.is_err() {
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"build_cleanup_failed","id":template})
+        );
+        sleep(Duration::from_secs(5)).await;
     }
-    Ok(())
 }
 
 pub(crate) async fn build(

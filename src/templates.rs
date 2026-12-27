@@ -154,6 +154,12 @@ impl Templates {
             .mode(0o700)
             .create(&dir)?;
         let mut rows = HashMap::new();
+        let isolated = crate::backend::container_runtime(&c.backend).is_some();
+        let mut leftovers = if isolated {
+            crate::backend::builder::leftovers(c).await?
+        } else {
+            HashSet::new()
+        };
         if c.backend != "local" {
             for entry in fs::read_dir(&dir)? {
                 let path = entry?.path();
@@ -180,8 +186,8 @@ impl Templates {
                 };
                 row.image = image_name(&row.id);
                 if row.state == "building" {
-                    if crate::backend::container_runtime(&c.backend).is_some() {
-                        crate::backend::builder::cleanup(c, &row.id).await?;
+                    if isolated {
+                        leftovers.insert(row.id.clone());
                     }
                     row.state = "failed".into();
                     row.build_logs = "[build failed] server restarted during build".into();
@@ -204,7 +210,7 @@ impl Templates {
                 },
             );
         }
-        Ok(Self {
+        let templates = Self {
             config: c.clone(),
             dir,
             rows: Arc::new(Mutex::new(rows)),
@@ -212,7 +218,18 @@ impl Templates {
             slots: Arc::new(Semaphore::new(2)),
             building: Arc::default(),
             shutdown: CancellationToken::new(),
-        })
+        };
+        for id in leftovers {
+            if crate::backend::builder::cleanup(c, &id).await.is_err() {
+                // One stuck guest must not stop the server. It keeps its capacity until it is gone.
+                let (c, reservation) = (c.clone(), templates.reserve());
+                tokio::spawn(async move {
+                    let _reservation = reservation;
+                    crate::backend::builder::cleanup_until_gone(&c, &id).await;
+                });
+            }
+        }
+        Ok(templates)
     }
 
     pub fn reserve(&self) -> Reservation {
@@ -821,10 +838,7 @@ async fn build_isolated(
         _ = shutdown.cancelled() => Err("server stopped during build"),
     };
     // The caller holds the reservation until the guest is really gone.
-    while crate::backend::builder::cleanup(c, &row.id).await.is_err() {
-        eprintln!("{}", json!({"event":"build_cleanup_failed","id":row.id}));
-        sleep(Duration::from_secs(5)).await;
-    }
+    crate::backend::builder::cleanup_until_gone(c, &row.id).await;
     if result.is_err() {
         // Docker can finish a create after its client is gone.
         sleep(Duration::from_secs(1)).await;

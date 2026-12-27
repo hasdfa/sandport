@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 use tempfile::TempDir;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
 fn fixture(dir: &TempDir, backend: &str) {
@@ -268,6 +268,38 @@ async fn server_with_template(dir: &TempDir, state: &str) -> (Server, String) {
     })
     .await;
     (server, hex)
+}
+
+async fn wait_until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    timeout(Duration::from_secs(20), async {
+        while !done().await {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting: {what}"));
+}
+
+#[tokio::test]
+async fn an_interrupted_build_that_cannot_be_removed_does_not_stop_startup() {
+    let dir = TempDir::new().unwrap();
+    let leftover = dir.path().join("leftover");
+    let stuck = dir.path().join("stuck");
+    fs::write(&leftover, "build-0123456789abcdef0123456789abcdef\n").unwrap();
+    fs::write(&stuck, "").unwrap();
+    let (server, _) = server_with_template(&dir, "building").await;
+    let url = server.base.replace("/sandboxes", "/diagnostics");
+    let reserved = async || {
+        let key = format!("Bearer {}", server.key);
+        let request = axum::http::Request::get(&url).header("authorization", key);
+        let reply = super::decode(&server.send(request, "").await);
+        reply["reserved"]["cpu"].as_u64().unwrap()
+    };
+    // Both guests may still run, so their capacity stays reserved.
+    assert_eq!(reserved().await, 4);
+    fs::remove_file(stuck).unwrap();
+    wait_until("builders removed", async || reserved().await == 0).await;
+    assert!(!leftover.exists());
 }
 
 #[tokio::test]

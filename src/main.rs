@@ -59,8 +59,13 @@ struct App {
 #[cfg(test)]
 impl App {
     async fn test(config: Config) -> Arc<Self> {
+        // Isolated backends look for leftover builders at startup. Unit tests must not reach an engine.
+        let offline = Config {
+            backend: "docker".into(),
+            ..config.clone()
+        };
         Arc::new(Self {
-            templates: Templates::new(&config).await.unwrap(),
+            templates: Templates::new(&offline).await.unwrap(),
             volumes: Volumes::new(&config).unwrap(),
             config,
             boxes: Default::default(),
@@ -308,11 +313,6 @@ async fn serve(args: Args, key: String, database: String) -> io::Result<()> {
     drop(database);
     if args.require_egress_filter {
         backend::network::probe(&config, args.docker_subnet.unwrap()).await?;
-    }
-    if backend::container_runtime(&config.backend).is_some() {
-        backend::builder::cleanup_all(&config)
-            .await
-            .map_err(|_| io::Error::other("Cannot remove interrupted isolated builds"))?;
     }
     let templates = Templates::new(&config)
         .await
