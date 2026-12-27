@@ -170,7 +170,7 @@ finish_demo
 
 ## Live mounts on a dedicated host
 
-`--live-mounts` is opt-in. It requires a dedicated Linux Docker host, shared mount propagation and host mount privileges for Sandport. Enable the flag before creating a sandbox and keep it enabled across restarts while the data directory contains any live-mount sandboxes. The `/drives` root is read-only. Attachments can be changed at direct children such as `/drives/project`. Other create-time targets such as `/workspace` remain fixed. Attach while the sandbox is running. Close open file handles before detaching. If the mount is busy, the API returns 409. `GET /v1/volumes/{name}/mounts` lists attachments and marks stopped or archived ones as `parked`.
+`--live-mounts` is opt-in. It requires a dedicated Linux Docker host, shared mount propagation and host mount privileges for Sandport. Enable the flag before creating a sandbox and keep it enabled across restarts while the data directory contains any live-mount sandboxes. The `/drives` root is read-only. Attachments can be changed at direct children such as `/drives/project`. Other create-time targets such as `/workspace` remain fixed. Attach while the sandbox is running. Close open file handles before detaching. If the mount is busy, the API returns 409. `GET /v1/volumes/{name}/mounts` lists attachments and marks stopped or archived ones as `parked`. If a mounted folder no longer exists when Sandport restarts, the server still starts and reports that attachment as `failed`.
 
 For a separate test, repeat steps 1–3 with `--live-mounts` on the server command. Run this block in place of step 4, then run step 5. The mount path occupies one URL segment, so encode each slash as `%2F`.
 

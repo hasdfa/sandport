@@ -178,7 +178,7 @@ pub async fn load(c: &Config, volumes: &Volumes, require_egress_filter: bool) ->
             }
             if b.backend != "local" {
                 if b.live_mounts {
-                    mounts::recover(c, volumes, &b).await?;
+                    mounts::recover(c, volumes, &mut b).await?;
                 }
                 b.reconcile().await;
             } else if !b.path(c).join("workspace").is_dir() {

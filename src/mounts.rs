@@ -205,16 +205,33 @@ fn detach(target: &Path) -> Result<()> {
     Ok(())
 }
 
-pub async fn recover(c: &Config, volumes: &Volumes, b: &Sandbox) -> Result<()> {
+fn live(m: &Value) -> bool {
+    m["mount_path"]
+        .as_str()
+        .is_some_and(|s| s == "/drives" || s.starts_with("/drives/"))
+}
+
+pub async fn recover(c: &Config, volumes: &Volumes, b: &mut Sandbox) -> Result<()> {
     let base = root(c, b);
     stage(&base)?;
-    for m in &b.mounts {
-        let path = m["mount_path"].as_str().ok_or_else(invalid)?;
-        if path == "/drives" || path.starts_with("/drives/") {
-            attach(volumes, &base, m).await?;
-        }
-    }
+    reattach(volumes, &base, b).await;
     Ok(())
+}
+
+// Another guest can delete a shared folder. Report that mount instead of refusing to start.
+async fn reattach(volumes: &Volumes, base: &Path, b: &mut Sandbox) {
+    for m in b.mounts.iter_mut().filter(|m| live(m)) {
+        let state = if attach(volumes, base, m).await.is_ok() {
+            "mounted"
+        } else {
+            eprintln!(
+                "{}",
+                json!({"event":"live_mount_failed","id":b.id,"path":m["mount_path"]})
+            );
+            "failed"
+        };
+        m["state"] = state.into();
+    }
 }
 
 pub async fn prepare(
@@ -223,7 +240,11 @@ pub async fn prepare(
     b: &Sandbox,
     args: &mut Vec<String>,
 ) -> Result<()> {
-    recover(c, volumes, b).await?;
+    let base = root(c, b);
+    stage(&base)?;
+    for m in b.mounts.iter().filter(|m| live(m)) {
+        attach(volumes, &base, m).await?;
+    }
     let original = std::mem::take(args);
     for (m, pair) in b.mounts.iter().zip(original.as_chunks::<2>().0) {
         if !m["mount_path"]
@@ -233,7 +254,7 @@ pub async fn prepare(
             args.extend_from_slice(pair);
         }
     }
-    args.extend(["--mount".into(),format!("type=bind,src={},target=/drives,readonly,bind-recursive=writable,bind-propagation=rslave",root(c,b).display())]);
+    args.extend(["--mount".into(),format!("type=bind,src={},target=/drives,readonly,bind-recursive=writable,bind-propagation=rslave",base.display())]);
     Ok(())
 }
 
@@ -367,6 +388,28 @@ mod tests {
             assert!(folder(name).is_err());
         }
         assert_eq!(folder("/drives/Sales 2026").unwrap(), "Sales 2026");
+    }
+
+    #[tokio::test]
+    async fn a_deleted_shared_folder_only_fails_its_own_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let volumes = Volumes::new(&Config::test(dir.path().to_owned())).unwrap();
+        let req = Request::put("/v1/volumes/demo").body("{}".into()).unwrap();
+        volumes.handle(req, false).await.unwrap();
+        let request = serde_json::from_value(json!({"volume":"demo","subdir":"/team"})).unwrap();
+        let mut b = Sandbox::default();
+        b.mounts = volumes
+            .mounts(&BTreeMap::from([("/drives/team".to_owned(), request)]))
+            .await
+            .unwrap()
+            .mounts;
+        let req = serde_json::from_value(json!({"volume":"demo"})).unwrap();
+        let shared = volumes.live_path(&req).await.unwrap();
+        fs::remove_dir(shared.join("team")).unwrap();
+        reattach(&volumes, dir.path(), &mut b).await;
+        // The reservation stays, so no other sandbox can take a private volume.
+        assert_eq!(b.mounts.len(), 1);
+        assert_eq!(b.mounts[0]["state"], "failed");
     }
 
     #[test]

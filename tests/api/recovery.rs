@@ -177,6 +177,17 @@ async fn isolated_live_mounts_survive_restart_and_guard_attached_volumes() {
     server.api("POST", &format!("/{id}/resume"), "", 200).await;
     inventory(&server, id, "mounted").await;
     assert_eq!(fs::read(edit.join("file")).unwrap(), b"through mount");
+    // A guest with the whole volume can move a folder that another sandbox mounts.
+    let users = dir.path().join("data/volumes/demo");
+    let users = users.join(drive["id"].as_str().unwrap()).join("users");
+    fs::rename(users.join("alex"), users.join("moved")).unwrap();
+    drop(server);
+    let server = start_backend(dir, true).await;
+    inventory(&server, id, "failed").await;
+    fs::rename(users.join("moved"), users.join("alex")).unwrap();
+    drop(server);
+    let server = start_backend(dir, true).await;
+    inventory(&server, id, "mounted").await;
     for name in ["edit", "view"] {
         let res = server.send(server.request("DELETE", &path(name)), "").await;
         assert_eq!(res.status(), 204);
