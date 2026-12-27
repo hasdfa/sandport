@@ -1,5 +1,7 @@
 use crate::{
-    App, Config, Result, Sandbox, err, read_json,
+    App, Config, Result, Sandbox,
+    backend::engine_command,
+    err, read_json,
     sandbox::busy,
     unsupported,
     volumes::{self, MOUNT_LIMIT, MountRequest, Volumes},
@@ -24,7 +26,10 @@ use std::{
     fs::{self, File},
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
 };
+use tokio::{io::AsyncReadExt, time::timeout};
 
 fn unavailable() -> crate::ApiError {
     err(
@@ -96,9 +101,20 @@ async fn confirm(b: &Sandbox, path: &str, expected: Option<(&Path, bool)>) -> Re
         }
         None => "absent".to_owned(),
     };
-    let actual =
-        crate::docker(&["exec", &b.container(), "/.sandport", "--mount-status", path]).await?;
-    if actual != wanted {
+    let mut child = engine_command()
+        .args(["exec", &b.container(), "/.sandport", "--mount-status", path])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    // Guest processes can write to the helper's stdout, so never read it to the end.
+    let mut output = child.stdout.take().ok_or_else(unavailable)?.take(128);
+    let mut actual = Vec::new();
+    timeout(Duration::from_secs(20), output.read_to_end(&mut actual))
+        .await
+        .map_err(|_| unavailable())??;
+    if actual.trim_ascii() != wanted.as_bytes() {
         return Err(unavailable());
     }
     Ok(())

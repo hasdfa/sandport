@@ -25,6 +25,7 @@ id=${last#sandport-}
 case "$1" in
     exec)
         test "$4" = --mount-status
+        if [ -f flood ]; then exec /usr/bin/head -c 67108864 /dev/zero; fi
         path="data/live/${2#sandport-}/${5#/drives/}"
         if [ ! -e "$path" ]; then echo absent; exit 0; fi
         if [ "${5##*/}" = view ]; then mode=true; else mode=false; fi
@@ -244,6 +245,29 @@ async fn isolated_live_mounts_with_a_removed_folder_do_not_block_startup() {
         .await;
     assert_eq!(res.status(), 204);
     server.api("DELETE", &format!("/{id}"), "", 200).await;
+}
+
+#[tokio::test]
+#[ignore = "run in unshare --user --map-root-user --mount --propagation private"]
+async fn isolated_live_mounts_bound_guest_status_output() {
+    let tmp = scratch();
+    let dir = &tmp.0;
+    let server = start_backend(dir, true).await;
+    volume(&server, "PUT", "", r#"{"type":"sharedfs"}"#, 201).await;
+    let row = server.api("POST", "", "{}", 201).await;
+    let path = format!("/{}/volumes/%2Fdrives%2Fa", row["id"].as_str().unwrap());
+    let body = r#"{"volume":"demo","share":"node"}"#;
+
+    let peak = || {
+        let status = fs::read_to_string(format!("/proc/{}/status", server.child.id())).unwrap();
+        let line = status.lines().find(|s| s.starts_with("VmHWM")).unwrap();
+        let kib = line.split_whitespace().nth(1).unwrap();
+        kib.parse::<u64>().unwrap()
+    };
+    let before = peak();
+    fs::write(dir.path().join("flood"), b"").unwrap();
+    server.api("POST", &path, body, 503).await;
+    assert!(peak() - before < 32 << 10, "guest output was buffered");
 }
 
 async fn wait_for(path: &Path) {
