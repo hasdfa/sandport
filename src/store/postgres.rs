@@ -231,13 +231,14 @@ impl Postgres {
             let id: &str = row.try_get(0).map_err(database_error)?;
             let data: &str = row.try_get(1).map_err(database_error)?;
             let sandbox = serde_json::from_str::<Sandbox>(data).ok();
-            let Some(b) = sandbox.filter(|b| valid_id(id) && b.id == id) else {
+            let Some(b) =
+                sandbox.filter(|b| valid_id(id) && b.id == id && b.backend == self.backend)
+            else {
                 eprintln!(
                     "Sandport skipped an invalid stored sandbox record. Database row retained"
                 );
                 continue;
             };
-            check_backend(&b.backend, &self.backend)?;
             boxes.push(b);
         }
         Ok(boxes)

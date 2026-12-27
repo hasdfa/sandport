@@ -155,16 +155,18 @@ impl Sqlite {
         let mut rows = statement.query([]).map_err(Error::other)?;
         let mut boxes = Vec::new();
         while let Some(row) = rows.next().map_err(Error::other)? {
-            let id: String = row.get(0).map_err(Error::other)?;
-            let data: String = row.get(1).map_err(Error::other)?;
-            let b = serde_json::from_str::<Sandbox>(&data).ok();
-            let Some(b) = b.filter(|b| valid_id(&id) && b.id == id) else {
+            // Corruption can also change the type or encoding of a value.
+            let fields = row.get(0).and_then(|id: String| Ok((id, row.get(1)?)));
+            let record = fields.ok().and_then(|(id, data): (String, String)| {
+                let b = serde_json::from_str::<Sandbox>(&data).ok()?;
+                (valid_id(&id) && b.id == id && b.backend == self.backend).then_some(b)
+            });
+            let Some(b) = record else {
                 eprintln!(
                     "Sandport skipped an invalid stored sandbox record. Database row retained"
                 );
                 continue;
             };
-            check_backend(&b.backend, &self.backend)?;
             boxes.push(b);
         }
         Ok(boxes)
@@ -424,6 +426,31 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, good.id);
         assert!(bad.is_file() && stale.is_file() && link.is_symlink());
+    }
+
+    #[test]
+    fn a_corrupt_row_does_not_hide_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Sqlite::open(dir.path(), "local").unwrap();
+        let good = sandbox();
+        store.save(&good).unwrap();
+        let mut foreign = sandbox();
+        foreign.backend = "locaL".into();
+        let db = store.connection().unwrap();
+        let insert = "INSERT INTO sandboxes (id, data) VALUES (?1, CAST(?2 AS TEXT))";
+        for data in [
+            vec![0xff],
+            b"{".to_vec(),
+            serde_json::to_vec(&foreign).unwrap(),
+        ] {
+            db.execute(insert, (&foreign.id, &data)).unwrap();
+            foreign.id = sandbox().id;
+        }
+        db.execute(insert, (vec![0xff], "{}")).unwrap();
+        drop(db);
+        let rows = store.load().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, good.id);
     }
 
     #[test]
