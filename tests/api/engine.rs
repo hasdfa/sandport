@@ -10,11 +10,17 @@ use axum::{
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
+    fs,
+    os::unix::fs::DirBuilderExt,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tempfile::TempDir;
 use tokio::{net::UnixListener, sync::Notify, time::sleep};
+
+fn oversized(image: &str) -> bool {
+    image.ends_with("bad1")
+}
 
 #[derive(Default)]
 struct Engine {
@@ -73,7 +79,11 @@ async fn answer(State(engine): State<Arc<Engine>>, req: Request) -> Response {
     let body = to_bytes(body, 1 << 20).await.unwrap();
     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
     match (parts.method, segments.as_slice()) {
-        (Method::GET, ["images", _, "json"]) => Json(json!({})).into_response(),
+        // A Dockerfile can grow its labels past any fixed reply limit.
+        (Method::GET, ["images", name, "json"]) => {
+            let size = if oversized(name) { 9 << 20 } else { 0 };
+            Json(json!({"Config":{"Labels":{"big":"x".repeat(size)}}})).into_response()
+        }
         (Method::POST, ["networks", "create"]) => {
             let name = body["Name"].as_str().unwrap().to_owned();
             Json(engine.insert("networks", &name, body)).into_response()
@@ -81,7 +91,10 @@ async fn answer(State(engine): State<Arc<Engine>>, req: Request) -> Response {
         (Method::POST, ["containers", "create"]) => {
             let name = parts.uri.query().unwrap().strip_prefix("name=").unwrap();
             let name = name.to_owned();
-            let labels = body["Labels"].clone();
+            let mut labels = body["Labels"].clone();
+            if oversized(body["Image"].as_str().unwrap()) {
+                labels["big"] = "x".repeat(9 << 20).into();
+            }
             let container = json!({"Config":{"Labels":labels},
                 "State":{"Status":"created","StartedAt":"never"},
                 "NetworkSettings":{"Networks":{&name:{"IPAddress":"127.0.0.1"}}}});
@@ -191,4 +204,30 @@ async fn a_create_that_finishes_after_a_crash_is_removed() {
         })
         .await;
     drop(server);
+}
+
+#[tokio::test]
+async fn unusable_templates_leave_no_container_or_reservation() {
+    let dir = TempDir::new().unwrap();
+    let engine = Engine::serve(&dir);
+    let templates = dir.path().join("data/templates");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&templates)
+        .unwrap();
+    for (name, entrypoint) in [("bad1", ""), ("bad2", "  ")] {
+        let id = format!("tpl_{name:0>32}");
+        let row = json!({"id":id,"name":name,"state":"ready","entrypoint":entrypoint,
+            "created_at":"2026-01-01T00:00:00Z"});
+        fs::write(templates.join(format!("{id}.json")), row.to_string()).unwrap();
+    }
+    let server = start(&dir).await;
+    for name in ["bad1", "bad2"] {
+        let body = json!({"template":name}).to_string();
+        server.api("POST", "", &body, 503).await;
+    }
+    assert_eq!(engine.names("containers"), Vec::<String>::new());
+    assert_eq!(engine.names("networks"), Vec::<String>::new());
+    assert_eq!(server.api("GET", "", "", 200).await, json!([]));
 }

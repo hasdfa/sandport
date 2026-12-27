@@ -171,6 +171,19 @@ pub(super) async fn create(
     } else {
         ""
     };
+    // Inspecting a container repeats its image's config. Past the reply limit it could never be removed.
+    if image != c.image {
+        let name = percent_encoding::utf8_percent_encode(image, percent_encoding::NON_ALPHANUMERIC);
+        http::request_limited("GET", &format!("/images/{name}/json"), None, 256 << 10)
+            .await
+            .map_err(|_| {
+                err(
+                    503,
+                    "image_unavailable",
+                    "Cannot inspect the template image, or its configuration exceeds 256 KiB",
+                )
+            })?;
+    }
     let network = network::create(b, internet).await?;
     let vars: Vec<_> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let profile = b.container_profile(c, entry);
