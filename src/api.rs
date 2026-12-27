@@ -1,4 +1,4 @@
-use crate::{App, IDLE, Result, buffered, equal, err, header, preview, query, unsupported};
+use crate::{App, IDLE, Result, buffered, equal, err, header, preview, unsupported};
 use axum::{
     Json,
     body::Body,
@@ -57,18 +57,9 @@ impl App {
             {
                 let denied = || err(403, "invalid_preview_token", "Preview access denied");
                 let port = p.parse::<u16>().map_err(|_| denied())?;
-                let q = query(&req);
-                let token = q.get("t").map(String::as_str).unwrap_or_else(|| {
-                    let t = header(&req, "x-pt-token");
-                    if t.is_empty() {
-                        header(&req, "x-pt-preview-token")
-                    } else {
-                        t
-                    }
-                });
                 let ip = {
                     let (_lease, mut b) = self.checkout(sid).await.map_err(|_| denied())?;
-                    if !preview::valid_preview(c, &b, port, token) {
+                    if !preview::authorized(c, &b, port, &req) {
                         return Err(denied());
                     }
                     let resume = b.resume;

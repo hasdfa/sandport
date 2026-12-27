@@ -1,4 +1,4 @@
-use crate::{Config, Result, Sandbox, equal, err, id};
+use crate::{Config, Result, Sandbox, equal, err, header as field, id};
 use axum::{
     body::Body,
     extract::Request,
@@ -79,8 +79,12 @@ fn verify<'a>(config: &Config, b: &Sandbox, token: &'a str) -> Option<(u16, i64,
     equal(token, &expected).then_some((port, expiry, nonce))
 }
 
-pub fn valid_preview(config: &Config, b: &Sandbox, port: u16, token: &str) -> bool {
-    verify(config, b, token).is_some_and(|(signed, _, _)| signed == port)
+pub fn authorized(config: &Config, b: &Sandbox, port: u16, req: &Request) -> bool {
+    let valid = |token: &str| verify(config, b, token).is_some_and(|(signed, _, _)| signed == port);
+    let query = req.uri().query().unwrap_or_default();
+    form_urlencoded::parse(query.as_bytes()).any(|(key, value)| key == "t" && valid(&value))
+        || valid(field(req, "x-pt-token"))
+        || valid(field(req, "x-pt-preview-token"))
 }
 
 pub fn revoke(config: &Config, b: &mut Sandbox, token: &str) -> Result<()> {
@@ -106,17 +110,24 @@ static CLIENT: LazyLock<Client<HttpConnector, Body>> = LazyLock::new(|| {
         .build(connector)
 });
 
+// Guest apps use `t` too, so only values with the shape of a token are ours.
+fn is_token(value: &str) -> bool {
+    value
+        .rsplit_once('.')
+        .is_some_and(|(payload, mac)| mac.len() == 64 && payload.split('.').count() == 3)
+}
+
 fn target(uri: &Uri, ip: &str, port: u16) -> Option<Uri> {
     let address = SocketAddr::new(ip.parse().ok()?, port);
     let rest = uri.path().splitn(5, '/').nth(4).unwrap_or_default();
     let mut dest = format!("http://{address}/{rest}");
-    let query = form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes());
-    let filtered = form_urlencoded::Serializer::new(String::new())
-        .extend_pairs(query.filter(|(key, _)| key != "t"))
-        .finish();
-    if !filtered.is_empty() {
+    let query = uri.query().unwrap_or_default().split('&').filter(|pair| {
+        !form_urlencoded::parse(pair.as_bytes()).any(|(key, value)| key == "t" && is_token(&value))
+    });
+    let query = query.collect::<Vec<_>>().join("&");
+    if !query.is_empty() {
         dest.push('?');
-        dest.push_str(&filtered);
+        dest.push_str(&query);
     }
     dest.parse().ok()
 }
@@ -257,14 +268,15 @@ mod tests {
 
     #[test]
     fn remove_all_tokens_and_preserve_guest_path() {
-        let uri = "/preview/sbx_demo/8000/a%2Fb?t=secret&z=3&%74=other"
+        let token = sign("key", "sbx_demo", "marker", 8000, 2_000_000_000, "nonce");
+        let uri = format!("/preview/sbx_demo/8000/a%2Fb?t={token}&z=3&%74={token}")
             .parse()
             .unwrap();
         assert_eq!(
             target(&uri, "127.0.0.1", 8000).unwrap(),
             "http://127.0.0.1:8000/a%2Fb?z=3"
         );
-        let root = "/preview/sbx_demo/8000?t=token".parse().unwrap();
+        let root = format!("/preview/sbx_demo/8000?t={token}").parse().unwrap();
         assert_eq!(target(&root, "::1", 8000).unwrap(), "http://[::1]:8000/");
     }
 
@@ -289,5 +301,44 @@ mod tests {
         headers.append("authorization", "Bearer api-key".parse().unwrap());
         strip_credentials(&mut headers, "api-key");
         assert!(!headers.contains_key("authorization"));
+    }
+
+    #[test]
+    fn guest_query_reaches_the_guest_unchanged() {
+        // Vite adds `t` to hot updates and matches bare `url` and `raw` flags.
+        let uri = "/preview/sbx_demo/8000/logo.svg?import&url&t=1766880000000&q=a%20b"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            target(&uri, "127.0.0.1", 8000).unwrap(),
+            "http://127.0.0.1:8000/logo.svg?import&url&t=1766880000000&q=a%20b"
+        );
+    }
+
+    #[test]
+    fn guest_query_does_not_hide_a_header_token() {
+        let config = Config::test(tempfile::tempdir().unwrap().path().to_owned());
+        let mut b = Sandbox::default();
+        let exposed = expose(
+            &config,
+            &mut b,
+            &Exposure {
+                port: 8000,
+                ..Default::default()
+            },
+        );
+        let token = exposed["token"].as_str().unwrap();
+        let allowed = |query: &str, header: &str| {
+            let req = Request::get(format!("/preview/sbx/8000/?{query}"))
+                .header("x-pt-preview-token", header)
+                .body(Body::empty())
+                .unwrap();
+            authorized(&config, &b, 8000, &req)
+        };
+        assert!(allowed("", token));
+        assert!(allowed("t=1766880000000", token));
+        assert!(allowed(&format!("t={token}&t=1766880000000"), ""));
+        assert!(!allowed("t=1766880000000", ""));
+        assert!(!allowed("", ""));
     }
 }
