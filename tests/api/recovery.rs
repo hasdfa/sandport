@@ -52,7 +52,9 @@ case "$1" in
             echo "$1" >> "$id.dropped"
             exit 1
         fi ;;
-    rm) echo "$last" >> removed ;;
+    rm)
+        echo "$last" >> removed
+        if [ -d data/sandport.sqlite3-journal ]; then /bin/rmdir data/sandport.sqlite3-journal; fi ;;
     network) if [ "$2" = rm ]; then echo "$last" >> network-removed; fi ;;
     image|create) : ;;
     *) exit 2 ;;
@@ -439,4 +441,20 @@ async fn dropped_backend_replies_are_reconciled_and_failed_retries_are_bounded()
         server.api("GET", &format!("/{id}"), "", 200).await["state"],
         "stopped"
     );
+}
+
+#[tokio::test]
+async fn deletion_frees_a_full_disk_that_rejects_new_records() {
+    let dir = TempDir::new().unwrap();
+    let server = start(&dir).await;
+    let sandbox = server.api("POST", "", "{}", 201).await;
+    let path = format!("/{}", sandbox["id"].as_str().unwrap());
+    // SQLite cannot open its journal, as on a full disk. Removing the container makes room.
+    fs::create_dir(dir.path().join("data/sandport.sqlite3-journal")).unwrap();
+    server.api("PATCH", &path, "{}", 500).await;
+    server.api("DELETE", &path, "", 200).await;
+    assert!(dir.path().join("removed").is_file());
+    drop(server);
+    let reopened = start(&dir).await;
+    assert_eq!(reopened.api("GET", "", "", 200).await, json!([]));
 }
