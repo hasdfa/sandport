@@ -33,6 +33,9 @@ use std::{
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
+// How long the engine may still finish a create whose reply was lost.
+const LATE_CREATE_MS: i64 = 120_000;
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Create {
@@ -128,6 +131,9 @@ pub struct Sandbox {
     metrics: Arc<metrics::Metrics>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) standby: bool,
+    // When the engine was asked to create this container, until it answers.
+    #[serde(default)]
+    pub(crate) creating: i64,
     #[serde(skip)]
     pub(crate) token: CancellationToken,
     #[serde(skip)]
@@ -205,7 +211,7 @@ pub async fn load(c: &Config, volumes: &Volumes, require_egress_filter: bool) ->
         .map(|mut b| async move {
             let cleanup = b.standby || matches!(b.state.as_str(), "deleting" | "provisioning");
             if cleanup {
-                if b.cleanup_record(c).await.is_ok() {
+                if matches!(b.cleanup_record(c).await, Ok(true)) {
                     return Ok(None);
                 }
                 b.state = "deleting".into();
@@ -345,8 +351,13 @@ impl Sandbox {
         }
         Ok(())
     }
-    async fn cleanup_record(&self, c: &Config) -> Result<()> {
-        self.cleanup().await?;
+    // Returns false while a container could still appear. Only its ID stays reserved.
+    async fn cleanup_record(&mut self, c: &Config) -> Result<bool> {
+        let found = self.cleanup().await.inspect_err(|_| {
+            if self.creating != 0 {
+                self.creating = now();
+            }
+        })?;
         if self.live_mounts {
             mounts::cleanup(c, self)?;
         }
@@ -354,7 +365,15 @@ impl Sandbox {
         tokio::task::spawn_blocking(move || crate::local::remove_tree(&path))
             .await
             .map_err(std::io::Error::other)??;
-        c.store.delete(&self.id).await
+        if self.creating != 0 && !found && now() - self.creating < LATE_CREATE_MS {
+            self.key.clear();
+            self.name.clear();
+            self.mounts.clear();
+            (self.cpu, self.ram) = (0, 0);
+            return Ok(false);
+        }
+        c.store.delete(&self.id).await?;
+        Ok(true)
     }
 }
 
@@ -412,7 +431,12 @@ impl App {
         }
         self.boxes.lock().await.insert(b.id.clone(), b.clone());
         b.token.cancel();
-        b.cleanup_record(&self.config).await?;
+        let cleaned = b.cleanup_record(&self.config).await;
+        if b.creating != 0 && !matches!(cleaned, Ok(true)) {
+            self.publish(b).await?;
+            return cleaned.map(drop);
+        }
+        cleaned?;
         self.boxes.lock().await.remove(&b.id);
         if self.config.warm_pool > 0 {
             self.pool_changed.notify_one();
@@ -739,6 +763,9 @@ impl App {
         let _lease = b.gate.clone().lock_owned().await;
         if c.limits.disk_quota_gb > 0 {
             crate::backend::check_quota_driver().await?;
+        }
+        if warm.is_none() && !local {
+            b.creating = now();
         }
         // Persist intent before creating any external resources.
         self.publish(&b).await?;

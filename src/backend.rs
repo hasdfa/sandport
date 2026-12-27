@@ -115,6 +115,14 @@ fn unavailable() -> crate::ApiError {
     err(503, "unavailable", "Container operation failed")
 }
 
+fn create_failed() -> crate::ApiError {
+    err(
+        503,
+        "container_create_failed",
+        "Docker rejected sandbox creation",
+    )
+}
+
 fn missing_object(stderr: &[u8], name: &str) -> bool {
     let reason = String::from_utf8_lossy(stderr);
     reason.contains("No such container")
@@ -218,7 +226,13 @@ impl Sandbox {
             args.push("--internal");
         }
         args.push(&name);
-        docker(&args).await?;
+        if !invoke(&args, &[]).await?.status.success() {
+            return Err(err(
+                503,
+                "network_create_failed",
+                "Docker could not create the sandbox network",
+            ));
+        }
         Ok(name)
     }
 
@@ -431,10 +445,31 @@ impl Sandbox {
             }
             return Ok(());
         }
-        if http::direct() {
-            runtime::create(self, c, image, entry, env, mounts, internet).await?;
-            return self.start_container().await;
+        let created = if !entry.is_empty() && entry.trim().is_empty() {
+            Err(create_failed())
+        } else if http::direct() {
+            runtime::create(self, c, image, entry, env, mounts, internet).await
+        } else {
+            self.create_container(c, image, entry, env, mounts, internet)
+                .await
+        };
+        // Only a missing reply leaves the outcome open. Every refusal has its own code.
+        if !matches!(&created, Err(e) if e.code == "unavailable") {
+            self.creating = 0;
         }
+        created?;
+        self.start_container().await
+    }
+
+    async fn create_container(
+        &self,
+        c: &Config,
+        image: &str,
+        entry: &str,
+        env: &BTreeMap<String, String>,
+        mounts: &[String],
+        internet: bool,
+    ) -> Result<()> {
         let resolver = if internet && container_runtime(&self.backend).is_some() {
             Some(write_resolver(c, &self.resolver_file(c), "").await?)
         } else {
@@ -567,15 +602,17 @@ impl Sandbox {
                     ));
                 }
             }
-            return Err(unavailable());
+            return Err(create_failed());
         }
-        self.start_container().await
+        Ok(())
     }
 
-    pub async fn cleanup(&self) -> Result<()> {
+    // Reports whether a container was there to remove.
+    pub async fn cleanup(&self) -> Result<bool> {
         if http::direct() {
             return runtime::cleanup(self).await;
         }
+        let mut found = false;
         if self.backend != "local" {
             let name = self.container();
             for (kind, label) in [("container", ".Config.Labels"), ("network", ".Labels")] {
@@ -600,6 +637,7 @@ impl Sandbox {
                     return Err(unavailable());
                 }
                 let object = owned_object(&out.stdout, &self.id)?;
+                found |= kind == "container";
                 let args = if kind == "container" {
                     ["rm", "-fv", object]
                 } else {
@@ -611,7 +649,7 @@ impl Sandbox {
                 }
             }
         }
-        Ok(())
+        Ok(found)
     }
 }
 

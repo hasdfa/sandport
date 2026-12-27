@@ -161,6 +161,7 @@ impl App {
         }
         // The durable row remains provisioning until a claim, so startup discards any leftovers.
         let _lease = b.gate.clone().lock_owned().await;
+        b.creating = now();
         self.publish(&b).await?;
         drop(admission);
         let prepare = async {

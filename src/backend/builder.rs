@@ -106,7 +106,7 @@ pub(crate) async fn cleanup(c: &Config, template: &str) -> Result<()> {
         }
         sleep(Duration::from_secs(1)).await;
     }
-    b.cleanup().await
+    b.cleanup().await.map(drop)
 }
 
 // A previous server can leave a builder behind after its template already failed.

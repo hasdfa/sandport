@@ -1,4 +1,4 @@
-use super::{http, network, unavailable};
+use super::{create_failed, http, network, unavailable};
 use crate::{Config, Result, Sandbox, err};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -97,11 +97,13 @@ pub(super) async fn transition(b: &Sandbox, action: &str) -> Result<()> {
     }
 }
 
-pub(super) async fn cleanup(b: &Sandbox) -> Result<()> {
+pub(super) async fn cleanup(b: &Sandbox) -> Result<bool> {
+    let mut found = false;
     for kind in ["containers", "networks"] {
         let Some(data) = lookup(b, kind).await? else {
             continue;
         };
+        found |= kind == "containers";
         let id = object_id(&data)?;
         let suffix = if kind == "containers" {
             "?force=true&v=true"
@@ -113,7 +115,7 @@ pub(super) async fn cleanup(b: &Sandbox) -> Result<()> {
             return Err(unavailable());
         }
     }
-    Ok(())
+    Ok(found)
 }
 
 // The existing volume planner emits the same --mount pairs for every container backend.
@@ -215,11 +217,7 @@ pub(super) async fn create(
                 "Docker requires a preloaded sandbox image",
             )
         } else {
-            err(
-                503,
-                "container_create_failed",
-                "Docker rejected sandbox creation",
-            )
+            create_failed()
         });
     }
     b.set_generation(format!("{}@", object_id(&data)?));
