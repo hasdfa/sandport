@@ -214,6 +214,8 @@ ONBUILD RUN touch /triggered
     let mut s = s;
     let stopped = start_build(&s, "stopped", "FROM alpine:3.22\nRUN sleep 500\n", 200).await;
     running_builder().await;
+    // Give BuildKit time to print its first steps.
+    sleep(Duration::from_secs(15)).await;
     text(
         Command::new("kill")
             .arg(s.child.id().to_string())
@@ -224,7 +226,9 @@ ONBUILD RUN touch /triggered
     assert_no_builders();
     drop(s);
     let s = Server::start_with(&dir, backend, online).await;
-    failed(&s, &stopped).await;
+    let log = failed(&s, &stopped).await;
+    assert!(log.contains("server stopped during build"), "{log}");
+    assert!(log.contains("load build definition"), "{log}");
     for tpl in [&next, &base] {
         let path = format!("/{}", tpl["id"].as_str().unwrap());
         template(&s, "DELETE", &path, &Value::Null, 200).await;

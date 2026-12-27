@@ -72,7 +72,7 @@ For each build, Sandport:
 4. Discards the tags, labels, history and `ONBUILD` instructions in the image and gives it a new Sandport tag. A build cannot replace another template.
 5. Deletes the guest and everything in it. Stopping Sandport ends running builds, and their templates become `failed`. Removing a busy Kata guest takes about 10 seconds, so stopping or restarting can take that much longer.
 
-If a build fails, `GET /v1/templates/{id}` returns the last 64 KiB of its output in `build_logs`. Sandport stores that log with the template until you delete it. A `RUN` step can print secrets, and the text comes from the Dockerfile's author, so escape it before you show it on a web page.
+In v1.4.0 and later, `GET /v1/templates/{id}` returns the last 64 KiB of a failed build's output in `build_logs`. Earlier versions return only a short reason. Sandport stores that log with the template until you delete it. A `RUN` step can print secrets, and the text comes from the Dockerfile's author, so escape it before you show it on a web page.
 
 **Pros**
 - Users can bring their own Dockerfiles without a second machine.

@@ -70,25 +70,24 @@ async fn read_log(mut input: impl AsyncRead + Unpin, log: &mut Vec<u8>) -> io::R
 }
 
 // The end of the log as plain text. A build controls every byte of it.
-pub(crate) fn log_text(mut log: &[u8]) -> String {
-    static ESCAPE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap());
-    let mut text = String::new();
-    if log.len() > LOG_LIMIT {
-        log = &log[log.len() - LOG_LIMIT..];
-        let line = log.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
-        log = &log[line..];
-        text.push_str("[earlier output omitted]\n");
+pub(crate) fn log_text(log: &[u8]) -> String {
+    // Terminal escapes, then Unicode characters that reorder or break lines.
+    static UNSAFE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|[\u{2028}-\u{202e}\u{2066}-\u{2069}]").unwrap()
+    });
+    let tail = &log[log.len().saturating_sub(LOG_LIMIT)..];
+    let text = String::from_utf8_lossy(tail);
+    let text = UNSAFE.replace_all(&text, "");
+    let mut text = text.replace("\r\n", "\n").replace('\r', "\n");
+    text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+    // Each invalid byte became three.
+    let start = text.ceil_char_boundary(text.len().saturating_sub(LOG_LIMIT));
+    let text = text[start..].trim_end();
+    if start > 0 || log.len() > LOG_LIMIT {
+        format!("[earlier output omitted]\n{text}")
+    } else {
+        text.to_owned()
     }
-    let clean = String::from_utf8_lossy(log);
-    let clean = ESCAPE.replace_all(&clean, "");
-    let clean = clean.replace("\r\n", "\n").replace('\r', "\n");
-    text.extend(
-        clean
-            .chars()
-            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t')),
-    );
-    text.trim_end().to_owned()
 }
 
 fn container(c: &Config, template: &str) -> Sandbox {
@@ -278,7 +277,7 @@ mod tests {
         assert!(log.is_empty());
 
         let mut input = LOG_START.to_vec();
-        input.extend(b"\x1b[31mred\x1b[0m\x07 50%\r100%\r\nbad \xff byte\n");
+        input.extend(b"\x1b[31mred\x1b[0m\x07 50%\r100%\r\nbad \xff byte\xe2\x80\xae\n");
         read_log(&input[..], &mut log).await.unwrap();
         assert_eq!(log_text(&log), "red 50%\n100%\nbad \u{fffd} byte");
 
@@ -290,8 +289,11 @@ mod tests {
         read_log(&input[..], &mut log).await.unwrap();
         assert!(log.len() <= 2 * LOG_LIMIT);
         let text = log_text(&log);
-        assert!(text.starts_with("[earlier output omitted]\nline "));
+        assert!(text.starts_with("[earlier output omitted]\n"));
         assert!(text.ends_with("\nline 99999"));
         assert!(text.len() <= LOG_LIMIT + 25);
+        assert!(log_text(&[0xff; LOG_LIMIT]).len() <= LOG_LIMIT + 25);
+        let long = [&[b'x'; LOG_LIMIT][..], b"\ntail\n"].concat();
+        assert!(log_text(&long).len() > LOG_LIMIT - 10);
     }
 }

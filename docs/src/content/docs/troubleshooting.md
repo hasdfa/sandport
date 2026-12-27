@@ -23,7 +23,7 @@ For API requests, check that the client and server use the same service key. For
 
 ## A Kata or gVisor template build fails
 
-Get the template by ID. `build_logs` starts with a reason, followed by the end of the build output if the build got that far. The template list leaves logs out.
+Get the template by ID. `build_logs` starts with a reason. In v1.4.0 and later, the end of the build output follows if the build got that far. The template list leaves logs out.
 
 | Reason | What to check |
 | --- | --- |
