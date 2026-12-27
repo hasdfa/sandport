@@ -616,3 +616,36 @@ async fn deletion_frees_a_full_disk_that_rejects_new_records() {
     let reopened = start(&dir).await;
     assert_eq!(reopened.api("GET", "", "", 200).await, json!([]));
 }
+
+#[tokio::test]
+async fn deletion_removes_read_only_guest_directories() {
+    let dir = TempDir::new().unwrap();
+    let server = start(&dir).await;
+    let sandbox = server.api("POST", "", "{}", 201).await;
+    let id = sandbox["id"].as_str().unwrap();
+    let workspace = dir.path().join(format!("data/boxes/{id}/workspace"));
+    let outside = dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let cache = workspace.join("go/pkg/mod");
+    let locked = workspace.join("locked");
+    for path in [&cache, &locked] {
+        fs::create_dir_all(path.join("nested")).unwrap();
+        fs::write(path.join("nested/file"), b"data").unwrap();
+    }
+    std::os::unix::fs::symlink(&outside, cache.join("link")).unwrap();
+    for (path, mode) in [
+        (cache.join("nested"), 0o555),
+        (cache, 0o555),
+        (locked, 0),
+        (outside.clone(), 0o555),
+    ] {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    server.api("DELETE", &format!("/{id}"), "", 200).await;
+    assert_eq!(server.api("GET", "", "", 200).await, json!([]));
+    assert!(!workspace.parent().unwrap().exists());
+    assert_eq!(
+        outside.metadata().unwrap().permissions().mode() & 0o777,
+        0o555
+    );
+}
