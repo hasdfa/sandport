@@ -189,6 +189,8 @@ pub(super) async fn create(
     let profile = b.container_profile(c, entry);
     let mut payload = json!({
         "Image":image, "Labels":{"sandport.id":b.id}, "Env":vars,
+        // The engine runs image health checks outside the sandbox's CPU limit.
+        "Healthcheck":{"Test":["NONE"]},
         "HostConfig":{
             "Init":true, "NetworkMode":network, "CapDrop":["ALL"], "CapAdd":profile.capabilities,
             "NanoCpus":u64::from(b.cpu)*1_000_000_000,"Memory":u64::from(b.ram)<<20,

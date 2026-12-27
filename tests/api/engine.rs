@@ -25,6 +25,7 @@ fn oversized(image: &str) -> bool {
 #[derive(Default)]
 struct Engine {
     objects: Mutex<HashMap<(String, String), Value>>,
+    requests: Mutex<Vec<Value>>,
     // Names whose create stays unanswered until `release`.
     held: Mutex<HashSet<String>>,
     hold_next: Mutex<bool>,
@@ -89,6 +90,7 @@ async fn answer(State(engine): State<Arc<Engine>>, req: Request) -> Response {
             Json(engine.insert("networks", &name, body)).into_response()
         }
         (Method::POST, ["containers", "create"]) => {
+            engine.requests.lock().unwrap().push(body.clone());
             let name = parts.uri.query().unwrap().strip_prefix("name=").unwrap();
             let name = name.to_owned();
             let mut labels = body["Labels"].clone();
@@ -230,4 +232,14 @@ async fn unusable_templates_leave_no_container_or_reservation() {
     assert_eq!(engine.names("containers"), Vec::<String>::new());
     assert_eq!(engine.names("networks"), Vec::<String>::new());
     assert_eq!(server.api("GET", "", "", 200).await, json!([]));
+}
+
+#[tokio::test]
+async fn image_health_checks_are_disabled() {
+    let dir = TempDir::new().unwrap();
+    let engine = Engine::serve(&dir);
+    let server = start(&dir).await;
+    server.with_sandbox(async |_| {}).await;
+    let requests = engine.requests.lock().unwrap();
+    assert_eq!(requests[0]["Healthcheck"], json!({"Test":["NONE"]}));
 }

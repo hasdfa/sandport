@@ -501,6 +501,7 @@ async fn cli_backends_apply_the_image_template_profile() {
             .unwrap();
         assert!(create.contains("--security-opt no-new-privileges"));
         assert!(!create.contains("unconfined"));
+        assert!(create.contains("--no-healthcheck"));
         let args: Vec<_> = create.split_whitespace().collect();
         let caps = |flag| {
             args.windows(2)
