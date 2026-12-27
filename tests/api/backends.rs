@@ -1,4 +1,4 @@
-use super::{Server, command};
+use super::{Server, command, operator::template};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
@@ -52,12 +52,26 @@ case "$1" in
             kata) echo '{}' ;;
             docker-remote) /bin/cat daemon ;;
         esac ;;
-    image|network|ps) : ;;
+    image)
+        if [ "$2" = rm ] && [ -e slow_image ]; then
+            : > removing
+            while [ -e slow_image ]; do /bin/sleep 0.1; done
+        fi
+        if [ -e no_image ] && [ "$2" = rm ]; then echo "No such image: $last" >&2; exit 1; fi
+        if [ -e image_in_use ]; then
+            test "$2" != rm
+            echo 0123456789ab
+        fi ;;
+    network) : ;;
+    ps) if [ -e leftover ]; then /bin/cat leftover; fi ;;
     rm)
+        test ! -e stuck
+        if [ "$MODE" = gvisor ]; then /bin/rm -f leftover; fi
         if [ "$MODE" = kata ] && [ "$last" = 0000000000000000000000000000000000000000000000000000000000000002 ]; then
             /bin/rm probe
         fi ;;
     create)
+        test ! -e late
         if [ "$MODE" = kata ] && [ "$last" = --kernel-release ]; then
             test "$2" = --name && test "$4" = --label
             case " $* " in *' --cap-drop=ALL --security-opt=no-new-privileges '*) : ;; *) exit 1 ;; esac
@@ -74,6 +88,7 @@ case "$1" in
             echo created > state
         fi ;;
     inspect)
+        if [ -e late ]; then echo "No such object: $last" >&2; exit 1; fi
         case "$5" in
             *sandport.probe*)
                 if [ ! -e probe ]; then echo "No such container: $last" >&2; exit 1; fi
@@ -232,6 +247,43 @@ async fn volume_inventory_is_authenticated_and_backend_specific() {
             );
         }
     }
+}
+
+async fn server_with_template(dir: &TempDir, state: &str) -> (Server, String) {
+    fixture(dir, "gvisor");
+    let hex = Uuid::new_v4().simple().to_string();
+    let row = json!({"id":format!("tpl_{hex}"),"name":"saved","state":state,
+        "created_at":"2026-01-01T00:00:00Z"});
+    let data = dir.path().join("data");
+    fs::create_dir_all(data.join("templates")).unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        data.join(format!("templates/tpl_{hex}.json")),
+        row.to_string(),
+    )
+    .unwrap();
+    let server = Server::start_with(dir, "gvisor", |cmd| {
+        configure(cmd, dir, "gvisor");
+        cmd.arg("--builds");
+    })
+    .await;
+    (server, hex)
+}
+
+#[tokio::test]
+async fn a_template_without_its_image_can_be_deleted() {
+    let dir = TempDir::new().unwrap();
+    let (server, hex) = server_with_template(&dir, "ready").await;
+    let path = format!("/tpl_{hex}");
+    let in_use = dir.path().join("image_in_use");
+    fs::write(&in_use, "").unwrap();
+    template(&server, "DELETE", &path, &Value::Null, 502).await;
+    template(&server, "GET", &path, &Value::Null, 200).await;
+    fs::remove_file(in_use).unwrap();
+    // An earlier delete removed the image, then timed out or lost its client.
+    fs::write(dir.path().join("no_image"), "").unwrap();
+    template(&server, "DELETE", &path, &Value::Null, 200).await;
+    template(&server, "GET", &path, &Value::Null, 404).await;
 }
 
 #[tokio::test]

@@ -372,9 +372,16 @@ impl Templates {
                         )
                             .into_response());
                     }
-                    docker(&["image", "rm", "--no-prune", &row.image])
+                    // An earlier delete can remove the image and then time out or lose its client.
+                    let removed = docker(&["image", "rm", "--no-prune", &row.image])
                         .await
-                        .map_err(|_| err(502, "docker_error", "Cannot remove template image"))?;
+                        .is_ok()
+                        || docker(&["image", "ls", "-q", &row.image])
+                            .await
+                            .is_ok_and(|ids| ids.is_empty());
+                    if !removed {
+                        return Err(err(502, "docker_error", "Cannot remove template image"));
+                    }
                 } else if row.state != "failed" {
                     return Err(err(409, "build_in_progress", "Template is busy"));
                 }
