@@ -112,18 +112,29 @@ impl Pool {
                 (mask != 0).then_some((dst, mask & !7))
             })
             .collect::<Vec<_>>();
-        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.count;
+        let subnet = |i| self.base + (i % self.count) * 8;
+        let free = |&i: &u32| {
+            let subnet = subnet(i);
+            self.probe_subnet.get() != Some(&Ipv4Addr::from_bits(subnet))
+                && reserved
+                    .iter()
+                    .all(|(dst, mask)| subnet & mask != dst & mask)
+        };
+        // Rotate past the first usable subnet even when many leading slots are occupied.
+        let mut start = None;
+        let _ = self
+            .next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                start = (next..next + self.count).find(free);
+                start.map(|i| (i + 1) % self.count)
+            });
+        let Some(start) = start else {
+            return Vec::new();
+        };
         (start..start + self.count)
-            .filter_map(|i| {
-                let subnet = self.base + (i % self.count) * 8;
-                let base = Ipv4Addr::from_bits(subnet);
-                (self.probe_subnet.get() != Some(&base)
-                    && reserved
-                        .iter()
-                        .all(|(dst, mask)| subnet & mask != dst & mask))
-                .then_some(base)
-            })
+            .filter(free)
             .take(8)
+            .map(|i| Ipv4Addr::from_bits(subnet(i)))
             .collect()
     }
 }
@@ -502,6 +513,31 @@ mod tests {
             pool.candidates(&route("10.2.0.0", "255.255.0.0"))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn overlapping_allocations_can_reach_free_subnets_after_eight_conflicts() {
+        let pool = Pool::new("10.2.3.0/24".parse().unwrap());
+        let mut routes = vec!["header".to_owned()];
+        routes.extend((0..128).step_by(8).map(|offset| {
+            let subnet = Ipv4Addr::new(10, 2, 3, offset);
+            format!(
+                "{} {:08X} 0 0 0 0 0 {:08X}",
+                bridge(subnet),
+                subnet.to_bits().to_be(),
+                Ipv4Addr::new(255, 255, 255, 248).to_bits().to_be()
+            )
+        }));
+        let routes = routes.join("\n");
+        let mut allocated = std::collections::BTreeSet::new();
+        for _ in 0..9 {
+            // Each request captured the same route snapshot before the earlier bridges appeared.
+            assert!(
+                pool.candidates(&routes)
+                    .into_iter()
+                    .any(|base| allocated.insert(base))
+            );
+        }
     }
 
     #[test]
