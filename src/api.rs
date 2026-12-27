@@ -57,6 +57,15 @@ impl App {
             {
                 let denied = || err(403, "invalid_preview_token", "Preview access denied");
                 let port = p.parse::<u16>().map_err(|_| denied())?;
+                let streams = {
+                    let (_lease, b) = self.checkout(sid).await.map_err(|_| denied())?;
+                    if !preview::authorized(c, &b, port, &req) {
+                        return Err(denied());
+                    }
+                    b.previews.clone()
+                };
+                // Wait without the lease, then check the token and address again.
+                let slot = streams.slot().await?;
                 let ip = {
                     let (_lease, mut b) = self.checkout(sid).await.map_err(|_| denied())?;
                     if !preview::authorized(c, &b, port, &req) {
@@ -68,7 +77,7 @@ impl App {
                     self.access(&mut b, resume).await?;
                     b.ip.clone()
                 };
-                return preview::forward(c, &ip, port, req).await;
+                return preview::forward(c, &ip, port, req, slot).await;
             }
             if method == "PUT"
                 && matches!(parts.as_slice(), ["upload", _])

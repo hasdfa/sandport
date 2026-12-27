@@ -7,7 +7,10 @@ use axum::{
 };
 use chrono::Utc;
 use hmac::{Hmac, Mac};
-use hyper::upgrade::Upgraded;
+use hyper::{
+    body::{Bytes, Frame, Incoming, SizeHint},
+    upgrade::Upgraded,
+};
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo, TokioTimer},
@@ -15,14 +18,46 @@ use hyper_util::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use std::{net::SocketAddr, pin::pin, sync::LazyLock, time::Duration};
+use std::{
+    net::SocketAddr,
+    pin::{Pin, pin},
+    sync::{Arc, LazyLock},
+    task::{Context, Poll},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncWriteExt, copy, split},
+    sync::{OwnedSemaphorePermit, Semaphore},
     time::timeout,
 };
 use url::form_urlencoded;
 
+const MAX_STREAMS: usize = 128;
+const SLOT_WAIT: Duration = Duration::from_secs(5);
 const LINGER: Duration = Duration::from_secs(5);
+
+/// Open requests and WebSockets of one sandbox, so it cannot use up the server's sockets.
+#[derive(Clone)]
+pub struct Streams(Arc<Semaphore>);
+
+impl Default for Streams {
+    fn default() -> Self {
+        Self(Arc::new(Semaphore::new(MAX_STREAMS)))
+    }
+}
+
+impl Streams {
+    pub async fn slot(&self) -> Result<OwnedSemaphorePermit> {
+        match timeout(SLOT_WAIT, self.0.clone().acquire_owned()).await {
+            Ok(Ok(slot)) => Ok(slot),
+            _ => Err(err(
+                429,
+                "preview_busy",
+                "Too many open preview connections for this sandbox",
+            )),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -223,6 +258,30 @@ fn join_cookies(headers: &mut HeaderMap) {
     }
 }
 
+/// Keeps the sandbox's slot until the response body ends or the client leaves.
+struct Held {
+    body: Incoming,
+    _slot: Option<OwnedSemaphorePermit>,
+}
+
+impl hyper::body::Body for Held {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<hyper::Result<Frame<Bytes>>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
 async fn relay(guest: Upgraded, client: Upgraded) {
     let (mut guest_read, mut guest_write) = split(TokioIo::new(guest));
     let (mut client_read, mut client_write) = split(TokioIo::new(client));
@@ -241,7 +300,13 @@ async fn relay(guest: Upgraded, client: Upgraded) {
     }
 }
 
-pub async fn forward(config: &Config, ip: &str, port: u16, mut req: Request) -> Result<Response> {
+pub async fn forward(
+    config: &Config,
+    ip: &str,
+    port: u16,
+    mut req: Request,
+    slot: OwnedSemaphorePermit,
+) -> Result<Response> {
     let unavailable = || err(502, "unavailable", "Preview upstream unreachable");
     if req.method() == Method::CONNECT {
         return Err(err(501, "unsupported", "Raw TCP previews are unavailable"));
@@ -259,7 +324,7 @@ pub async fn forward(config: &Config, ip: &str, port: u16, mut req: Request) -> 
         .map_err(|_| unavailable())?
         .map_err(|_| unavailable())?;
     let switching = response.status() == StatusCode::SWITCHING_PROTOCOLS;
-    if switching {
+    let slot = if switching {
         let downstream = downstream
             .filter(|_| websocket(response.headers()))
             .ok_or_else(unavailable)?;
@@ -268,8 +333,12 @@ pub async fn forward(config: &Config, ip: &str, port: u16, mut req: Request) -> 
             if let Ok((guest, client)) = tokio::try_join!(upstream, downstream) {
                 relay(guest, client).await;
             }
+            drop(slot);
         });
-    }
+        None
+    } else {
+        Some(slot)
+    };
     let headers = response.headers_mut();
     strip_hop_headers(headers, switching);
     headers.insert(
@@ -277,7 +346,7 @@ pub async fn forward(config: &Config, ip: &str, port: u16, mut req: Request) -> 
         HeaderValue::from_static("no-referrer"),
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(response.map(Body::new))
+    Ok(response.map(|body| Body::new(Held { body, _slot: slot })))
 }
 
 #[cfg(test)]
@@ -387,9 +456,13 @@ mod tests {
 
     async fn proxy(guest: SocketAddr) -> SocketAddr {
         let config = Config::test(tempfile::tempdir().unwrap().path().to_owned());
+        let streams = Streams::default();
         let app = Router::new().fallback(move |req| {
-            let config = config.clone();
-            async move { forward(&config, "127.0.0.1", guest.port(), req).await }
+            let (config, streams) = (config.clone(), streams.clone());
+            async move {
+                let slot = streams.slot().await?;
+                forward(&config, "127.0.0.1", guest.port(), req, slot).await
+            }
         });
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -476,5 +549,36 @@ mod tests {
         let request = guest.await.unwrap();
         assert!(request.starts_with("GET /page HTTP/1.1\r\n"), "{request}");
         assert!(request.contains("\r\ncookie: a=1; b=2\r\n"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn one_sandbox_cannot_hold_unlimited_streams() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = proxy(listener.local_addr().unwrap()).await;
+        let mut clients = Vec::new();
+        for _ in 0..=MAX_STREAMS {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            let request = b"GET /preview/sbx/1/ HTTP/1.1\r\nhost: x\r\n\r\n";
+            client.write_all(request).await.unwrap();
+            clients.push(client);
+        }
+        let mut held = Vec::new();
+        while let Ok(guest) = timeout(Duration::from_secs(1), listener.accept()).await {
+            let (mut stream, _) = guest.unwrap();
+            head(&mut stream).await;
+            let reply = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+            stream.write_all(reply).await.unwrap();
+            held.push(stream);
+        }
+        assert_eq!(held.len(), MAX_STREAMS);
+        // A closed client frees its slot for the next one.
+        clients.remove(0);
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let request = b"GET /preview/sbx/1/ HTTP/1.1\r\nhost: x\r\n\r\n";
+        client.write_all(request).await.unwrap();
+        timeout(SLOT_WAIT, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

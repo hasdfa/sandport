@@ -146,6 +146,8 @@ pub struct Sandbox {
     #[serde(skip)]
     helpers: guest::Helpers,
     #[serde(skip)]
+    pub(crate) previews: preview::Streams,
+    #[serde(skip)]
     gate: Arc<Mutex<()>>,
 }
 type Boxes = HashMap<String, Sandbox>;
