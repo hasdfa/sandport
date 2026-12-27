@@ -322,6 +322,33 @@ async fn a_builder_created_after_a_lost_reply_is_removed() {
 }
 
 #[tokio::test]
+async fn deleting_a_template_does_not_block_other_requests() {
+    let dir = TempDir::new().unwrap();
+    let (server, hex) = server_with_template(&dir, "ready").await;
+    let path = format!("/tpl_{hex}");
+    let slow = dir.path().join("slow_image");
+    fs::write(&slow, "").unwrap();
+    let delete = template(&server, "DELETE", &path, &Value::Null, 200);
+    let others = async {
+        wait_until("removal started", async || {
+            dir.path().join("removing").exists()
+        })
+        .await;
+        let from_template = json!({"template":format!("tpl_{hex}")}).to_string();
+        let result = timeout(Duration::from_secs(5), async {
+            server.api("POST", "", "{}", 201).await;
+            server.api("POST", "", &from_template, 404).await;
+            template(&server, "DELETE", &path, &Value::Null, 409).await;
+        })
+        .await;
+        fs::remove_file(&slow).unwrap();
+        result.expect("other requests waited for the delete");
+    };
+    tokio::join!(delete, others);
+    template(&server, "GET", &path, &Value::Null, 404).await;
+}
+
+#[tokio::test]
 async fn a_template_without_its_image_can_be_deleted() {
     let dir = TempDir::new().unwrap();
     let (server, hex) = server_with_template(&dir, "ready").await;

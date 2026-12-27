@@ -110,11 +110,16 @@ impl App {
                     "disk_gb":c.limits.disk_quota_gb,"volume_bytes":c.volume_quota}})).into_response())
             }
             ("DELETE", ["v1", "templates", key]) => {
-                let _guard = self.admission.lock().await;
-                if self.boxes.lock().await.values().any(|b| b.template == *key) {
-                    return Err(err(409, "template_in_use", "Template in use"));
-                }
-                self.templates.handle(req).await
+                let removal = {
+                    let _guard = self.admission.lock().await;
+                    if self.boxes.lock().await.values().any(|b| b.template == *key) {
+                        return Err(err(409, "template_in_use", "Template in use"));
+                    }
+                    self.templates.start_delete(key).await?
+                };
+                removal
+                    .await
+                    .map_err(|_| err(500, "lifecycle_failed", "Template delete interrupted"))?
             }
             ("POST", ["v1", "templates", "from-build"]) if c.builds => {
                 let req = buffered(req).await?;

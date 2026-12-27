@@ -32,6 +32,7 @@ use std::{
 use tokio::{
     io::AsyncWriteExt,
     sync::{Mutex, Semaphore, watch},
+    task::JoinHandle,
     time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -353,61 +354,66 @@ impl Templates {
                 }
                 Ok(Json(json!({"template_id": key, "region": "local", "state":"ready", "status":"ready"})).into_response())
             }
-            (Method::DELETE, ["", "v1", "templates", key]) => {
-                let mut rows = self.rows.lock().await;
-                let row = rows.get(*key).ok_or_else(missing)?;
-                if rows
-                    .values()
-                    .any(|other| other.state == "building" && other.source_template_id == row.id)
-                {
-                    return Err(err(
-                        409,
-                        "template_in_use",
-                        "A patch is using this template",
-                    ));
-                }
-                if row.id == self.config.template {
-                    return Err(err(
-                        409,
-                        "template_in_use",
-                        "The configured template belongs to the operator",
-                    ));
-                }
-                if row.state == "ready" {
-                    let filter = format!("ancestor={}", row.image);
-                    let uses = docker(&["ps", "-aq", "--filter", &filter])
-                        .await
-                        .map_err(|_| err(502, "docker_error", "Cannot check template usage"))?
-                        .split_whitespace()
-                        .count();
-                    if uses > 0 {
-                        return Ok((
-                            StatusCode::CONFLICT,
-                            Json(json!({
-                                "code":"template_in_use", "error":"Template in use", "in_use": uses
-                            })),
-                        )
-                            .into_response());
-                    }
-                } else if row.state != "failed" {
-                    return Err(err(409, "build_in_progress", "Template is busy"));
-                }
-                // An interrupted build can leave an image, and an interrupted delete can leave none.
-                let removed = docker(&["image", "rm", "--no-prune", &row.image])
-                    .await
-                    .is_ok()
-                    || docker(&["image", "ls", "-q", &row.image])
-                        .await
-                        .is_ok_and(|ids| ids.is_empty());
-                if !removed {
-                    return Err(err(502, "docker_error", "Cannot remove template image"));
-                }
-                fs::remove_file(self.dir.join(format!("{key}.json")))?;
-                rows.remove(*key);
-                Ok(Json(json!({"id": key, "ok": true})).into_response())
-            }
             _ => Err(unsupported()),
         }
+    }
+
+    // The row stays unusable while Docker works, so callers need no lock until it finishes.
+    pub async fn start_delete(&self, key: &str) -> Result<JoinHandle<Result<Response>>> {
+        if self.config.backend == "local" {
+            return Err(unsupported());
+        }
+        let mut records = self.rows.lock().await;
+        let row = records
+            .get(key)
+            .cloned()
+            .ok_or_else(|| err(404, "template_not_found", "Template not found"))?;
+        if records
+            .values()
+            .any(|other| other.state == "building" && other.source_template_id == row.id)
+        {
+            return Err(err(
+                409,
+                "template_in_use",
+                "A patch is using this template",
+            ));
+        }
+        if row.id == self.config.template {
+            return Err(err(
+                409,
+                "template_in_use",
+                "The configured template belongs to the operator",
+            ));
+        }
+        if !matches!(row.state.as_str(), "ready" | "failed") {
+            return Err(err(409, "build_in_progress", "Template is busy"));
+        }
+        let deleting = Template {
+            state: "deleting".into(),
+            ..row.clone()
+        };
+        records.insert(row.id.clone(), deleting);
+        let rows = self.rows.clone();
+        let path = self.dir.join(format!("{key}.json"));
+        Ok(tokio::spawn(async move {
+            let result = remove(&row, &path).await;
+            let mut rows = rows.lock().await;
+            if matches!(result, Ok(0)) {
+                rows.remove(&row.id);
+            } else {
+                rows.insert(row.id.clone(), row.clone());
+            }
+            Ok(match result? {
+                0 => Json(json!({"id": row.id, "ok": true})).into_response(),
+                uses => (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "code":"template_in_use", "error":"Template in use", "in_use": uses
+                    })),
+                )
+                    .into_response(),
+            })
+        }))
     }
 
     async fn presign(&self, req: Request) -> Result<Response> {
@@ -669,7 +675,11 @@ impl Templates {
         let config = self.config.clone();
         let shutdown = self.shutdown.clone();
         let mut records = rows.lock().await;
-        if !row.source_template_id.is_empty() && !records.contains_key(&row.source_template_id) {
+        if !row.source_template_id.is_empty()
+            && records
+                .get(&row.source_template_id)
+                .is_none_or(|source| source.state != "ready")
+        {
             return Err(err(409, "template_not_found", "Source template removed"));
         }
         save_json(&path, &row)?;
@@ -705,6 +715,33 @@ impl Templates {
         });
         Ok(response)
     }
+}
+
+// Returns the number of containers that still use the image. Nothing is removed unless it is zero.
+async fn remove(row: &Template, path: &Path) -> Result<usize> {
+    if row.state == "ready" {
+        let filter = format!("ancestor={}", row.image);
+        let uses = docker(&["ps", "-aq", "--filter", &filter])
+            .await
+            .map_err(|_| err(502, "docker_error", "Cannot check template usage"))?
+            .split_whitespace()
+            .count();
+        if uses > 0 {
+            return Ok(uses);
+        }
+    }
+    // An interrupted build can leave an image, and an interrupted delete can leave none.
+    let removed = docker(&["image", "rm", "--no-prune", &row.image])
+        .await
+        .is_ok()
+        || docker(&["image", "ls", "-q", &row.image])
+            .await
+            .is_ok_and(|ids| ids.is_empty());
+    if !removed {
+        return Err(err(502, "docker_error", "Cannot remove template image"));
+    }
+    fs::remove_file(path)?;
+    Ok(0)
 }
 
 async fn receive(req: Request, dir: &Path) -> Result<File> {
