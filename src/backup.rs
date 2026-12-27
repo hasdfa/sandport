@@ -171,9 +171,15 @@ fn metadata(file: &File, header: &Header, changed_owner: &mut bool) -> io::Resul
         *changed_owner |= uid != actual.uid() || gid != actual.gid();
     }
     file.set_permissions(Permissions::from_mode(header.mode()? & 0o777))?;
-    let time = UNIX_EPOCH
-        .checked_add(Duration::from_secs(header.mtime()?))
-        .ok_or_else(invalid)?;
+    // The header stores times before 1970 as negative numbers.
+    let seconds = header.mtime()?.cast_signed();
+    let offset = Duration::from_secs(seconds.unsigned_abs());
+    let time = if seconds < 0 {
+        UNIX_EPOCH.checked_sub(offset)
+    } else {
+        UNIX_EPOCH.checked_add(offset)
+    }
+    .ok_or_else(invalid)?;
     file.set_modified(time)?;
     file.sync_all()
 }
@@ -327,6 +333,28 @@ mod tests {
         assert!(!dest.join("live").exists() && !dest.join("unrelated").exists());
         let reopened = Sqlite::open(&dest, "local").unwrap();
         assert_eq!(reopened.load().unwrap()[0].id, b.id);
+    }
+
+    #[test]
+    fn files_dated_before_1970_can_be_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dest) = (dir.path().join("src"), dir.path().join("dest"));
+        fs::create_dir_all(src.join("volumes/old")).unwrap();
+        fs::create_dir(&dest).unwrap();
+        fs::write(src.join("volumes/old/file"), b"data").unwrap();
+        let time = UNIX_EPOCH - Duration::from_secs(86_400);
+        for path in ["volumes/old/file", "volumes/old"] {
+            let file = File::open(src.join(path)).unwrap();
+            file.set_modified(time).unwrap();
+        }
+        let archive = dir.path().join("snapshot.tar");
+        create(&src, &archive).unwrap();
+        verify(&archive).unwrap();
+        restore(&dest, &archive).unwrap();
+        for path in ["volumes/old/file", "volumes/old"] {
+            let meta = dest.join(path).metadata().unwrap();
+            assert_eq!(meta.modified().unwrap(), time);
+        }
     }
 
     #[test]
