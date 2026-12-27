@@ -100,6 +100,7 @@ impl App {
                 self.templates.handle(req).await
             }
             ("POST", ["v1", "templates", "from-build"]) if c.builds => {
+                let req = buffered(req).await?;
                 let slot = self.reserve_build().await?;
                 self.templates.start_build(req, slot).await
             }
@@ -144,4 +145,26 @@ impl App {
             _ => Err(unsupported()),
         }
     }
+}
+
+#[tokio::test]
+async fn unfinished_build_requests_reserve_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::Config::test(dir.path().to_owned());
+    config.backend = "gvisor".into();
+    config.builder = Some(crate::config::Builder {
+        image: "builder".into(),
+        cpu: 2,
+        ram: 8192,
+    });
+    let app = App::test(config).await;
+    let body = futures_util::stream::pending::<std::io::Result<axum::body::Bytes>>();
+    let req = Request::post("/v1/templates/from-build")
+        .header("authorization", format!("Bearer {}", app.config.key))
+        .body(axum::body::Body::from_stream(body))
+        .unwrap();
+    let mut pending = std::pin::pin!(route(State(app.clone()), req));
+    let wait = std::time::Duration::from_millis(200);
+    assert!(tokio::time::timeout(wait, &mut pending).await.is_err());
+    assert_eq!(app.reserved(&*app.boxes.lock().await), (0, 0));
 }
