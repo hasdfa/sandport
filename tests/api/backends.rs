@@ -367,6 +367,29 @@ async fn a_build_that_never_started_needs_no_cleanup() {
 }
 
 #[tokio::test]
+async fn a_refused_delete_leaves_the_template_usable() {
+    let dir = TempDir::new().unwrap();
+    let (server, hex) = server_with_template(&dir, "ready").await;
+    let path = format!("/tpl_{hex}");
+    let slow = dir.path().join("slow_check");
+    fs::write(&slow, "").unwrap();
+    fs::write(dir.path().join("used"), "").unwrap();
+    let delete = template(&server, "DELETE", &path, &Value::Null, 409);
+    let create = async {
+        wait_until("usage check started", async || {
+            dir.path().join("checking").exists()
+        })
+        .await;
+        let from_template = json!({"template":format!("tpl_{hex}")}).to_string();
+        let reply = server.create("during-the-check", &from_template).await;
+        fs::remove_file(&slow).unwrap();
+        assert_eq!(reply.0, 201, "{}", reply.1);
+    };
+    let (refusal, ()) = tokio::join!(delete, create);
+    assert_eq!(refusal["in_use"], 1);
+}
+
+#[tokio::test]
 async fn deleting_a_template_does_not_block_other_requests() {
     let dir = TempDir::new().unwrap();
     let (server, hex) = server_with_template(&dir, "ready").await;

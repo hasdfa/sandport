@@ -110,6 +110,9 @@ impl App {
                     "disk_gb":c.limits.disk_quota_gb,"volume_bytes":c.volume_quota}})).into_response())
             }
             ("DELETE", ["v1", "templates", key]) => {
+                if let Some(refusal) = self.templates.refuse_used(key).await? {
+                    return Ok(refusal);
+                }
                 let removal = {
                     let _guard = self.admission.lock().await;
                     if self.boxes.lock().await.values().any(|b| b.template == *key) {

@@ -358,6 +358,30 @@ impl Templates {
         }
     }
 
+    // Runs before the row is marked, so a refusal never hides the template. Docker itself refuses
+    // to remove an image that another container starts to use after this.
+    pub async fn refuse_used(&self, key: &str) -> Result<Option<Response>> {
+        let row = self.rows.lock().await.get(key).cloned();
+        let Some(row) = row.filter(|r| r.state == "ready" && r.id != self.config.template) else {
+            return Ok(None);
+        };
+        let filter = format!("ancestor={}", row.image);
+        let uses = docker(&["ps", "-aq", "--filter", &filter])
+            .await
+            .map_err(|_| err(502, "docker_error", "Cannot check template usage"))?
+            .split_whitespace()
+            .count();
+        Ok((uses > 0).then(|| {
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "code":"template_in_use", "error":"Template in use", "in_use": uses
+                })),
+            )
+                .into_response()
+        }))
+    }
+
     // The row stays unusable while Docker works, so callers need no lock until it finishes.
     pub async fn start_delete(&self, key: &str) -> Result<JoinHandle<Result<Response>>> {
         if self.config.backend == "local" {
@@ -398,21 +422,12 @@ impl Templates {
         Ok(tokio::spawn(async move {
             let result = remove(&row, &path).await;
             let mut rows = rows.lock().await;
-            if matches!(result, Ok(0)) {
+            if result.is_ok() {
                 rows.remove(&row.id);
             } else {
                 rows.insert(row.id.clone(), row.clone());
             }
-            Ok(match result? {
-                0 => Json(json!({"id": row.id, "ok": true})).into_response(),
-                uses => (
-                    StatusCode::CONFLICT,
-                    Json(json!({
-                        "code":"template_in_use", "error":"Template in use", "in_use": uses
-                    })),
-                )
-                    .into_response(),
-            })
+            result.map(|()| Json(json!({"id": row.id, "ok": true})).into_response())
         }))
     }
 
@@ -717,19 +732,7 @@ impl Templates {
     }
 }
 
-// Returns the number of containers that still use the image. Nothing is removed unless it is zero.
-async fn remove(row: &Template, path: &Path) -> Result<usize> {
-    if row.state == "ready" {
-        let filter = format!("ancestor={}", row.image);
-        let uses = docker(&["ps", "-aq", "--filter", &filter])
-            .await
-            .map_err(|_| err(502, "docker_error", "Cannot check template usage"))?
-            .split_whitespace()
-            .count();
-        if uses > 0 {
-            return Ok(uses);
-        }
-    }
+async fn remove(row: &Template, path: &Path) -> Result<()> {
     // An interrupted build can leave an image, and an interrupted delete can leave none.
     let removed = docker(&["image", "rm", "--no-prune", &row.image])
         .await
@@ -741,7 +744,7 @@ async fn remove(row: &Template, path: &Path) -> Result<usize> {
         return Err(err(502, "docker_error", "Cannot remove template image"));
     }
     fs::remove_file(path)?;
-    Ok(0)
+    Ok(())
 }
 
 async fn receive(req: Request, dir: &Path) -> Result<File> {
