@@ -184,7 +184,7 @@ pub(super) async fn create(
                 )
             })?;
     }
-    let network = network::create(b, internet).await?;
+    let network = network::create(b, internet, None).await?;
     let vars: Vec<_> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let profile = b.container_profile(c, entry);
     let mut payload = json!({

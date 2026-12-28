@@ -228,13 +228,17 @@ impl Sandbox {
         }
     }
 
-    async fn create_network(&self, internet: bool) -> Result<String> {
+    async fn create_network(&self, internet: bool, owner: Option<&str>) -> Result<String> {
         if network::dedicated() {
-            return network::create(self, internet).await;
+            return network::create(self, internet, owner).await;
         }
         let name = self.container();
         let label = format!("sandport.id={}", self.id);
         let mut args = vec!["network", "create", "--label", &label];
+        let owner = owner.map(|owner| format!("sandport.build={owner}"));
+        if let Some(owner) = &owner {
+            args.extend(["--label", owner]);
+        }
         if !internet {
             args.push("--internal");
         }
@@ -500,7 +504,7 @@ impl Sandbox {
         let network = if podman {
             if internet { "pasta" } else { "none" }.to_owned()
         } else {
-            self.create_network(internet).await?
+            self.create_network(internet, None).await?
         };
         let cpu = self.cpu.to_string();
         let ram = format!("{}m", self.ram);

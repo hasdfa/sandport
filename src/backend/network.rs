@@ -150,11 +150,14 @@ fn exhausted(message: &str) -> bool {
         || text.contains("pool overlaps with other one on this address space")
 }
 
-pub(super) async fn create(b: &Sandbox, internet: bool) -> Result<String> {
+pub(super) async fn create(b: &Sandbox, internet: bool, owner: Option<&str>) -> Result<String> {
     let mut payload = json!({
         "Name": b.container(), "Driver":"bridge", "Internal": !internet,
         "Labels": {"sandport.id": &b.id}
     });
+    if let Some(owner) = owner {
+        payload["Labels"]["sandport.build"] = owner.into();
+    }
     let candidates = if let Some(pool) = POOL.get() {
         let routes = tokio::fs::read_to_string("/proc/net/route")
             .await
@@ -257,7 +260,7 @@ pub(crate) async fn probe(c: &Config, subnet: DockerSubnet) -> io::Result<()> {
 }
 
 async fn run_probe(c: &Config, b: &Sandbox, target: SocketAddrV4) -> Result<Ipv4Addr> {
-    let network = create(b, true).await?;
+    let network = create(b, true, None).await?;
     let details = http::get(&format!("/networks/{network}")).await?;
     let gateway = details["IPAM"]["Config"][0]["Gateway"]
         .as_str()

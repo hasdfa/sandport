@@ -337,6 +337,24 @@ async fn a_builder_created_after_a_lost_reply_is_removed() {
 }
 
 #[tokio::test]
+async fn a_build_network_created_late_is_removed_at_the_next_start() {
+    let dir = TempDir::new().unwrap();
+    let network = dir.path().join("leftover_network");
+    fs::write(&network, "build-0123456789abcdef0123456789abcdef\n").unwrap();
+    let (server, _) = server_with_template(&dir, "failed").await;
+    assert!(!network.exists());
+    let build = start_build(&server, "labels", "FROM scratch\n", 200).await;
+    failed(&server, &build).await;
+    let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+    let owner = |prefix: &str| {
+        let line = calls.lines().find(|line| line.starts_with(prefix)).unwrap();
+        let (_, label) = line.split_once("sandport.build=").unwrap();
+        label.split_whitespace().next().unwrap().to_owned()
+    };
+    assert_eq!(owner("network create "), owner("network ls "));
+}
+
+#[tokio::test]
 async fn a_build_that_never_started_needs_no_cleanup() {
     let dir = TempDir::new().unwrap();
     let (server, _) = server_with_template(&dir, "ready").await;
