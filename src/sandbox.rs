@@ -367,7 +367,7 @@ impl App {
     async fn remove(&self, b: &mut Sandbox) -> Result<()> {
         b.state = "deleting".into();
         // A full disk must not block the deletion that frees it. If the server then dies midway,
-        // the old record is reconciled as a lost container.
+        // the sandbox returns with its old record and the client has to delete it again.
         if self.config.store.save(b).await.is_err() {
             eprintln!("{}", json!({"event":"delete_not_recorded","id":b.id}));
         }
