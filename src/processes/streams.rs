@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{Result, err};
 use axum::{
+    body::Bytes,
     extract::ws::{Message, WebSocket},
     response::{
         IntoResponse, Response, Sse,
@@ -22,6 +23,7 @@ use tokio::{
 const CHUNK: usize = 64 << 10;
 // A full socket buffer frees space in steps of several MiB, which take a slow client many seconds.
 const SLOW_CLIENT: Duration = Duration::from_secs(30);
+const PING: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 30_000 });
 
 struct Cursor {
     stdout: u64,
@@ -188,13 +190,19 @@ impl Process {
                 if dropped != 0 {
                     break;
                 }
-                if bytes.is_empty() {
-                    if !running || rx.changed().await.is_err() {
-                        break;
+                let message = if !bytes.is_empty() {
+                    Message::Binary(bytes.into())
+                } else if !running {
+                    break;
+                } else {
+                    match timeout(PING, rx.changed()).await {
+                        Ok(Ok(())) => continue,
+                        Ok(Err(_)) => break,
+                        // Without traffic a vanished client would keep its shell forever.
+                        Err(_) => Message::Ping(Bytes::new()),
                     }
-                    continue;
-                }
-                let send = writer.send(Message::Binary(bytes.into()));
+                };
+                let send = writer.send(message);
                 if !matches!(timeout(SLOW_CLIENT, send).await, Ok(Ok(()))) {
                     break;
                 }
@@ -287,5 +295,12 @@ mod terminal_tests {
             }
         }
         assert_eq!(received, 1000 * 8192);
+    }
+
+    #[tokio::test]
+    async fn an_idle_terminal_pings_its_client() {
+        let mut socket = connect(attach("exec sleep 60")).await;
+        let frame = timeout(Duration::from_secs(5), socket.next()).await;
+        assert!(matches!(frame, Ok(Some(Ok(Frame::Ping(_))))), "{frame:?}");
     }
 }
