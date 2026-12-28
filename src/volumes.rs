@@ -590,13 +590,17 @@ impl Volumes {
                         )
                     })?;
             }
-            // Remove the name before asynchronous garbage collection can be interrupted.
-            let trash = Scratch::new(&self.dir)?;
-            fs::rename(volume.parent(), trash.path().join("deleted"))?;
-            File::open(&self.dir)?.sync_all()?;
-            tokio::task::spawn_blocking(move || trash.close())
-                .await
-                .map_err(|_| storage_error())??;
+            let dir = self.dir.clone();
+            tokio::task::spawn_blocking(move || {
+                let _guard = lock;
+                // Remove the name first. Collecting the files can be interrupted.
+                let trash = Scratch::new(&dir)?;
+                fs::rename(volume.parent(), trash.path().join("deleted"))?;
+                File::open(&dir)?.sync_all()?;
+                trash.close()
+            })
+            .await
+            .map_err(|_| storage_error())??;
             return Ok(StatusCode::NO_CONTENT.into_response());
         }
         let store = self.clone();
