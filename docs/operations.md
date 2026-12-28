@@ -48,6 +48,8 @@ No-new-privileges is on by default for both template types, so an executable can
 | --- | --- |
 | `sudo` or another setuid or setgid tool | Do privileged setup during the trusted image build, or run the required setup directly as the image's root user if the available capabilities suffice. |
 | `ping` that opens raw sockets | Use an HTTP or TCP check for application reachability. Ping behavior depends on the tool and the kernel's support for unprivileged ping sockets. |
+| `HEALTHCHECK` | Sandport disables it in new sandboxes, because the engine does the work of starting each check outside the sandbox's CPU limit. Run the check with `exec`, or from your own service. |
+| Very large image metadata, such as long labels | On `--backend docker`, creating a sandbox from an image other than the configured `--image` returns `503 image_unavailable` if the image's inspect data exceeds 256 KiB. Shorten the metadata and rebuild. |
 | `chroot` at runtime | Prepare the required filesystem during the image build, or configure the application to use a directory directly if it supports one. |
 
 For an image that must use setuid, an operator can start Sandport with `--allow-setuid`. This omits no-new-privileges for **all new non-default template containers** on that server. A setuid, setgid or file-capability executable can then grant privileges permitted by the runtime, increasing the impact of running untrusted code or a vulnerable helper. The capability list remains in force. The flag is off by default and unavailable through the API. It has no effect if the Docker daemon itself sets `no-new-privileges` by default.

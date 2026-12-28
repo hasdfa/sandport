@@ -66,7 +66,7 @@ On Docker, send `{"port":8000,"ttl_seconds":300}` to `POST /v1/sandboxes/{id}/ex
 
 - Use `POST /v1/sandboxes/{id}/expose/revoke` to revoke a token.
 - Use `DELETE /v1/sandboxes/{id}/expose/{port}` to close the port.
-- Each sandbox can have 256 preview requests and WebSockets open at once. Another request waits up to 30 seconds, then gets `429 preview_busy`.
+- Each sandbox can have 256 preview requests and WebSockets open at once. Another request waits up to 30 seconds, then gets `429 preview_busy`. With gVisor or Kata, open preview connections close about three minutes after a pause.
 
 Public exposure and raw TCP are disabled.
 
