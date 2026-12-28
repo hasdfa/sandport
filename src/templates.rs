@@ -40,6 +40,8 @@ const MAX_UPLOAD: u64 = 1 << 30;
 const MAX_EXPANDED: u64 = 4 << 30;
 const DEADLINE: Duration = Duration::from_secs(600);
 const WORK_PREFIX: &str = ".build-";
+const MAX_PRESIGNED: usize = 256;
+const MAX_STARTED: usize = 4;
 const MAX_AGE: Duration = Duration::from_secs(900);
 static NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("^[a-z0-9][a-z0-9._-]{0,127}$").unwrap());
@@ -396,7 +398,7 @@ impl Templates {
             ));
         }
         let mut uploads = self.uploads.lock().await;
-        if uploads.len() >= 4 {
+        if uploads.len() >= MAX_PRESIGNED {
             return Err(err(429, "rate_limited", "Too many pending uploads"));
         }
         let (key, signature) = (id(), id());
@@ -435,9 +437,14 @@ impl Templates {
         };
         let mut cancelled = {
             let mut uploads = self.uploads.lock().await;
+            // Starting an upload consumes its signature. Its file counts until a build takes it.
+            let started = uploads.values().filter(|u| u.signature.is_empty()).count();
             let upload = uploads.get_mut(key).ok_or_else(invalid)?;
             if upload.signature.is_empty() || !equal(&upload.signature, signature) {
                 return Err(invalid());
+            }
+            if started >= MAX_STARTED {
+                return Err(err(429, "rate_limited", "Too many pending uploads"));
             }
             upload.signature.clear();
             upload.cancel.subscribe()
@@ -959,6 +966,47 @@ mod tests {
         for invalid in ["/absolute", "sub/../../escape"] {
             assert!(validate(archive(Some(invalid)), "Dockerfile", MAX_EXPANDED).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn idle_presigns_do_not_block_uploads() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config::test(root.path().to_owned());
+        let store = Templates::new(&config).await.unwrap();
+        let presign = async || {
+            let req = Request::post("/v1/templates/from-build/presign")
+                .body(Body::empty())
+                .unwrap();
+            let res = store.handle(req).await?;
+            let bytes = to_bytes(res.into_body(), 4096).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            Ok::<_, crate::ApiError>(body["upload_url"].as_str().unwrap().to_owned())
+        };
+        let put = async |url: &str| {
+            let body = Body::from(vec![0x1f, 0x8b]);
+            store.handle(Request::put(url).body(body).unwrap()).await
+        };
+        let mut urls = Vec::new();
+        for _ in 0..5 {
+            urls.push(presign().await.unwrap());
+        }
+        for url in &urls[..4] {
+            assert!(put(url).await.is_ok());
+        }
+        assert_eq!(put(&urls[4]).await.unwrap_err().status, 429);
+        store
+            .uploads
+            .lock()
+            .await
+            .retain(|key, _| !urls[0].contains(key));
+        assert!(
+            put(&urls[4]).await.is_ok(),
+            "a refused upload can be retried"
+        );
+        while store.uploads.lock().await.len() < MAX_PRESIGNED {
+            presign().await.unwrap();
+        }
+        assert_eq!(presign().await.unwrap_err().status, 429);
     }
 
     #[tokio::test]

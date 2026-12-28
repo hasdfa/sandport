@@ -141,4 +141,4 @@ Repeat the final GET until `state` is `ready` or `failed`. Use the new ID when c
 
 - Request a separate single-use URL for each of 1–4 files. Upload each file as raw gzip, without a tar wrapper or bearer header. Keep signed URLs private. Uploads expire 15 minutes after signing.
 - Use distinct absolute destinations with path components made of ASCII letters, digits, dots, underscores, plus signs and hyphens. Empty components, `.`, `..` and the `/.sandport` prefix are reserved. JSON modes are decimal. Use 420 for 0644 (default) or 493 for 0755.
-- Allow up to 1 GiB compressed per upload and 4 GiB expanded across the patch. Builds have a 10-minute deadline. The server admits four pending uploads and two concurrent builds. Local namespaces and remote Docker do not support builds.
+- Allow up to 1 GiB compressed per upload and 4 GiB expanded across the patch. Builds have a 10-minute deadline. The server admits 256 pending upload URLs, four uploads that have started and not yet been used by a build, and two concurrent builds. A `PUT` refused with 429 leaves its URL valid, so retry it later. Local namespaces and remote Docker do not support builds.
