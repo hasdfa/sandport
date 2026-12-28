@@ -109,9 +109,32 @@ Health reports the selected backend. Kata checks that the configured image can b
 | Startup refuses data | Check ownership, mode, competing writers, original backend, database and daemon. Keep `--live-mounts` enabled while any sandbox requires it. Preserve identity files. |
 | 409 capacity | Check `sandport doctor`. The default limit is 64 sandboxes. Stopped and archived entries count toward admission limits, including `--max-cpu` and `--max-memory-mb`. |
 | 503 during creation | Check namespaces or the selected runtime, cached image, bind paths and bridge capacity. `--disk-quota-gb` requires Docker overlay2 on XFS with project quotas. Without it, disk requests are metadata. [Runtime startup and DNS errors](https://hasdfa.github.io/sandport/troubleshooting/#gvisor-or-kata-will-not-start) |
+| Log line `skipped an invalid stored sandbox record` | A database row is corrupt. [Recover the sandbox](#recover-a-skipped-sandbox) |
 | 502 preview or failed command | Use `sandport inspect "$SID"`, `sandport metrics "$SID"` and, for containers, `sandport logs "$SID" --tail 100`. Check the guest listens on its container interface. Missing counters appear as null. |
 
 Internal bridges can reach host services unless filtered. Podman uses pasta for egress. With Docker or Podman, enable `--builds` only for trusted inputs: Dockerfiles run on the host kernel with the builder's own network. In v1.3.0 and later, Kata and gVisor [build untrusted Dockerfiles in a disposable guest](https://hasdfa.github.io/sandport/isolation/#build-untrusted-dockerfiles). Monitor disk space independently. [Volume quotas](volumes.md) cover API writes and exclude guest writes, staging and history.
+
+### Recover a skipped sandbox
+
+Sandport starts without a sandbox whose database row is corrupt, logs its ID and keeps the row. The API no longer lists that sandbox. Its container keeps running without idle or expiry limits, and Sandport no longer reserves its CPU, memory or volumes. **Another sandbox can then mount a private volume that this one still writes to.** Local mode has no container, only the workspace.
+
+1. Set `SID` to the logged ID and stop the container on the host that runs it. Use `podman` for the Podman backend.
+
+   ```bash
+   docker stop "sandport-$SID"
+   ```
+
+2. Check the disk for errors. The same fault can affect other data.
+3. To get the sandbox back, stop Sandport and [restore a backup](#back-up-and-restore-offline) made before the corruption. This returns all metadata, workspaces and volumes to the time of the backup.
+4. To give the sandbox up, first copy the files you need from the container and from `boxes/$SID` in the data directory. Then remove the container and its network. **This deletes the writable layer and anonymous volumes.** Podman has no network to remove.
+
+   ```bash
+   docker rm -v "sandport-$SID" && docker network rm "sandport-$SID"
+   ```
+
+   Sandport logs the line at every start until you stop it and delete the row with this `id` from the `sandboxes` table in `sandport.sqlite3`, or from `public.sandport_sandboxes` in PostgreSQL.
+
+If the logged ID is `unknown`, compare the `sandport-sbx_` containers on the host with `sandport list`.
 
 ## Tune local Docker
 

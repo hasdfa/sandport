@@ -444,6 +444,32 @@ async fn dropped_backend_replies_are_reconciled_and_failed_retries_are_bounded()
 }
 
 #[tokio::test]
+async fn startup_names_the_sandbox_whose_record_is_corrupt() {
+    let dir = TempDir::new().unwrap();
+    let server = start(&dir).await;
+    let broken = server.api("POST", "", "{}", 201).await;
+    let kept = server.api("POST", "", "{}", 201).await;
+    drop(server);
+    let db = rusqlite::Connection::open(dir.path().join("data/sandport.sqlite3")).unwrap();
+    let id = broken["id"].as_str().unwrap();
+    db.execute("UPDATE sandboxes SET data = '{' WHERE id = ?1", [id])
+        .unwrap();
+    drop(db);
+    let log = dir.path().join("log");
+    let server = Server::start_with(&dir, "docker", |cmd| {
+        cmd.env("SANDPORT_DOCKER_CLI", "1")
+            .env("PATH", dir.path())
+            .stderr(fs::File::create(&log).unwrap());
+    })
+    .await;
+    let list = server.api("GET", "", "", 200).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], kept["id"]);
+    let log = fs::read_to_string(log).unwrap();
+    assert!(log.contains(&format!("retained. Sandbox ID: {id}\n")));
+}
+
+#[tokio::test]
 async fn deletion_frees_a_full_disk_that_rejects_new_records() {
     let dir = TempDir::new().unwrap();
     let server = start(&dir).await;

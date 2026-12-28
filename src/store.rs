@@ -24,6 +24,13 @@ fn valid_id(id: &str) -> bool {
         .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
+fn skipped(id: &str) {
+    let id = if valid_id(id) { id } else { "unknown" };
+    eprintln!(
+        "Sandport skipped an invalid stored sandbox record. Database row retained. Sandbox ID: {id}"
+    );
+}
+
 fn check_backend(actual: &str, expected: &str) -> io::Result<()> {
     if actual != expected {
         return Err(Error::new(
@@ -156,15 +163,12 @@ impl Sqlite {
         let mut boxes = Vec::new();
         while let Some(row) = rows.next().map_err(Error::other)? {
             // Corruption can also change the type or encoding of a value.
-            let fields = row.get(0).and_then(|id: String| Ok((id, row.get(1)?)));
-            let record = fields.ok().and_then(|(id, data): (String, String)| {
-                let b = serde_json::from_str::<Sandbox>(&data).ok()?;
-                (valid_id(&id) && b.id == id && b.backend == self.backend).then_some(b)
-            });
-            let Some(b) = record else {
-                eprintln!(
-                    "Sandport skipped an invalid stored sandbox record. Database row retained"
-                );
+            let id: String = row.get(0).unwrap_or_default();
+            let data: String = row.get(1).unwrap_or_default();
+            let b = serde_json::from_str::<Sandbox>(&data).ok();
+            let Some(b) = b.filter(|b| valid_id(&id) && b.id == id && b.backend == self.backend)
+            else {
+                skipped(&id);
                 continue;
             };
             boxes.push(b);

@@ -1,4 +1,4 @@
-use super::{Sandbox, check_backend, valid_id};
+use super::{Sandbox, check_backend, skipped, valid_id};
 use futures_util::{TryStreamExt, pin_mut};
 use std::{
     io::{self, Error},
@@ -239,9 +239,7 @@ impl Postgres {
             let Some(b) =
                 sandbox.filter(|b| valid_id(id) && b.id == id && b.backend == self.backend)
             else {
-                eprintln!(
-                    "Sandport skipped an invalid stored sandbox record. Database row retained"
-                );
+                skipped(id);
                 continue;
             };
             boxes.push(b);
