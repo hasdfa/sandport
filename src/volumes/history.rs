@@ -236,7 +236,7 @@ impl Volume {
         } else {
             Some(self.snapshot(&head)?)
         };
-        let temp = tempfile::tempdir_in(self.parent())?;
+        let temp = Scratch::new(self.parent())?;
         let (totals, versions) =
             copy_tree(&self.root, &temp.path().join("files"), base, self.quota)?;
         save_json(&temp.path().join("versions.json"), &versions)?;
@@ -259,11 +259,11 @@ impl Volume {
         let dest = self.parent().join(&id);
         fs::rename(temp.path(), &dest)?;
         if let Err(e) = save_json(&self.parent().join("history.json"), &history) {
-            let _ = fs::remove_dir_all(dest);
+            let _ = remove_tree(&dest);
             return Err(e);
         }
         if let Some(retired) = retired.and_then(|v| v["id"].as_str().map(str::to_owned)) {
-            let _ = fs::remove_dir_all(self.parent().join(retired));
+            let _ = remove_tree(&self.parent().join(retired));
         }
         Ok(commit)
     }
@@ -276,7 +276,7 @@ impl Volume {
         }
         let request: Restore = serde_json::from_value(body)?;
         let (from, _) = self.snapshot(&self.commit_info(&request.to)?)?;
-        let temp = tempfile::tempdir_in(self.parent())?;
+        let temp = Scratch::new(self.parent())?;
         let staged = temp.path().join("files");
         let (totals, _) = copy_tree(&from, &staged, None, self.quota)?;
         fs::set_permissions(&staged, Permissions::from_mode(0o777))?;

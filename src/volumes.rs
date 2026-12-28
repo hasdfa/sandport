@@ -3,7 +3,8 @@ mod upload;
 mod writes;
 
 use crate::{
-    ApiError, Config, Result, body_error, docker, err, id, query, read_json, save_json, unsupported,
+    ApiError, Config, Result, body_error, docker, err, id, local::remove_tree, query, read_json,
+    save_json, unsupported,
 };
 use axum::{
     Json,
@@ -67,6 +68,24 @@ pub struct Volumes {
     locks: Arc<std::sync::Mutex<HashMap<String, Weak<Mutex<()>>>>>,
     transfers: Arc<Semaphore>,
     quota: u64,
+}
+
+// tempfile deletes recursively, and a guest's nesting depth would overflow the stack.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(parent: &Path) -> io::Result<Self> {
+        Ok(Self(tempfile::tempdir_in(parent)?.keep()))
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = remove_tree(&self.0);
+    }
 }
 
 struct Volume {
@@ -481,9 +500,9 @@ impl Volumes {
                     })?;
             }
             // Remove the name before asynchronous garbage collection can be interrupted.
-            let trash = tempfile::tempdir_in(&self.dir)?;
+            let trash = Scratch::new(&self.dir)?;
             fs::rename(volume.parent(), trash.path().join("deleted"))?;
-            tokio::task::spawn_blocking(move || trash.close())
+            tokio::task::spawn_blocking(move || remove_tree(trash.path()))
                 .await
                 .map_err(|_| storage_error())??;
             return Ok(StatusCode::NO_CONTENT.into_response());

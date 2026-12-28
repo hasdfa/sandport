@@ -762,3 +762,63 @@ async fn work_on_one_volume_never_blocks_another_name() {
         assert!(free.await.is_ok(), "{name} waits for tenant-0");
     }
 }
+
+// Relative calls let a guest nest folders far beyond PATH_MAX.
+fn nest(root: &Path, name: &str, depth: usize) -> File {
+    let mut dir = File::open(root).unwrap();
+    for _ in 0..depth {
+        mkdirat(&dir, name, Mode::from_raw_mode(0o755)).unwrap();
+        dir = child_dir(&dir, name.as_ref()).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn deleting_deeply_nested_folders_does_not_crash_the_server() {
+    // A small stack overflows at a depth that is cheap to create. Servers use 2 MiB per thread.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .thread_stack_size(256 << 10)
+        .build()
+        .unwrap();
+    let (temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    fs::create_dir(v.root.join("top")).unwrap();
+    nest(&v.root.join("top"), "d", 1600);
+    let remove = request("DELETE", "/files?path=/top&recursive=true", "");
+    runtime.block_on(call(&store, remove, 200));
+    nest(&v.root, "d", 1600);
+    runtime.block_on(call(&store, request("DELETE", "", ""), 204));
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn read_only_folders_do_not_leak_history_or_deleted_volumes() {
+    let (temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    // Go writes its module cache with read-only folders.
+    let module = v.root.join("pkg/mod");
+    fs::create_dir_all(&module).unwrap();
+    fs::write(module.join("go.mod"), "module x").unwrap();
+    fs::set_permissions(&module, Permissions::from_mode(0o555)).unwrap();
+    for _ in 0..34 {
+        call(
+            &store,
+            request("PUT", "/files/content?path=/other&overwrite=true", "x"),
+            201,
+        )
+        .await;
+    }
+    let commits = fs::read_dir(v.parent())
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("cmt_")
+        })
+        .count();
+    assert_eq!(commits, 32);
+    call(&store, request("DELETE", "", ""), 204).await;
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}

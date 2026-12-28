@@ -123,7 +123,7 @@ enum Undo {
 
 pub(super) struct Transaction<'a> {
     volume: &'a Volume,
-    staging: tempfile::TempDir,
+    staging: Scratch,
     undo: Vec<Undo>,
 }
 
@@ -131,7 +131,7 @@ impl<'a> Transaction<'a> {
     pub(super) fn new(volume: &'a Volume) -> Result<Self> {
         Ok(Self {
             volume,
-            staging: tempfile::tempdir_in(volume.parent())?,
+            staging: Scratch::new(volume.parent())?,
             undo: vec![],
         })
     }
