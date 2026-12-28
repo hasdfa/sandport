@@ -519,7 +519,7 @@ impl Sandbox {
             &network,
             "--pull=never",
             "--init",
-            // The engine runs image health checks outside the sandbox's CPU limit.
+            // The engine starts each health check from the host, outside the sandbox's CPU limit.
             "--no-healthcheck",
             "--cpus",
             &cpu,
