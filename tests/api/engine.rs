@@ -7,17 +7,20 @@ use axum::{
     http::{Method, StatusCode},
     response::{IntoResponse, Response},
 };
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fs,
     os::unix::fs::DirBuilderExt,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tempfile::TempDir;
 use tokio::{
-    net::UnixListener,
+    net::{UnixListener, UnixStream},
     sync::Notify,
     time::{sleep, timeout},
 };
@@ -307,4 +310,88 @@ async fn image_health_checks_are_disabled() {
     server.with_sandbox(async |_| {}).await;
     let requests = engine.requests.lock().unwrap();
     assert_eq!(requests[0]["Healthcheck"], json!({"Test":["NONE"]}));
+}
+
+// Passes requests to a real engine, but keeps one container create back until it is released.
+struct Late {
+    engine: PathBuf,
+    asked: Notify,
+    release: Notify,
+    created: Mutex<Option<StatusCode>>,
+}
+
+impl Late {
+    async fn send(&self, req: Request) -> Response {
+        let stream = UnixStream::connect(&self.engine).await.unwrap();
+        let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+        tokio::spawn(connection);
+        sender.send_request(req).await.unwrap().map(Body::new)
+    }
+
+    async fn status(&self, path: &str) -> StatusCode {
+        let req = Request::get(path).header("host", "docker");
+        self.send(req.body(Body::empty()).unwrap()).await.status()
+    }
+}
+
+async fn relay(State(late): State<Arc<Late>>, req: Request) -> Response {
+    if !req.uri().path().ends_with("/containers/create") {
+        return late.send(req).await;
+    }
+    let (parts, body) = req.into_parts();
+    let body = to_bytes(body, 1 << 20).await.unwrap();
+    // The engine finishes a create even if its client is gone.
+    let task = tokio::spawn(async move {
+        late.asked.notify_one();
+        late.release.notified().await;
+        let reply = late.send(Request::from_parts(parts, body.into())).await;
+        *late.created.lock().unwrap() = Some(reply.status());
+        reply
+    });
+    task.await.unwrap()
+}
+
+async fn verify_late_create(dir: &TempDir, engine: PathBuf) {
+    let late = Arc::new(Late {
+        engine,
+        asked: Notify::new(),
+        release: Notify::new(),
+        created: Mutex::new(None),
+    });
+    let socket = UnixListener::bind(dir.path().join("engine.sock")).unwrap();
+    let app = Router::new().fallback(relay).with_state(late.clone());
+    tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let server = start(dir).await;
+    let request = server.request("POST", "").body(Body::from("{}")).unwrap();
+    let (reply, ()) = tokio::join!(server.client.request(request), late.asked.notified());
+    assert_eq!(reply.unwrap().status(), 503);
+    let rows = server.api("GET", "", "", 200).await;
+    assert_eq!(rows[0]["state"], "deleting", "{rows}");
+    let name = format!("sandport-{}", rows[0]["id"].as_str().unwrap());
+    let objects = [
+        format!("/containers/{name}/json"),
+        format!("/networks/{name}"),
+    ];
+    assert_eq!(late.status(&objects[0]).await, StatusCode::NOT_FOUND);
+    late.release.notify_one();
+    timeout(Duration::from_secs(40), async {
+        while server.api("GET", "", "", 200).await != json!([]) {
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the late container was not found and removed");
+    // Without this, the engine refused the create and there was nothing to remove.
+    let created = *late.created.lock().unwrap();
+    assert!(created.is_some_and(|s| s.is_success()), "{created:?}");
+    for path in &objects {
+        assert_eq!(late.status(path).await, StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a static binary, Docker and alpine:3.22"]
+async fn docker_finishes_a_create_late_and_sandport_removes_it() {
+    let dir = TempDir::new().unwrap();
+    verify_late_create(&dir, "/var/run/docker.sock".into()).await;
 }

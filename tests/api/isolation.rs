@@ -190,6 +190,24 @@ ONBUILD RUN touch /triggered
         println!("{backend} build kernel: {kernel}");
     }).await;
 
+    // /lib is a link to usr/lib here. The check on layer paths must accept what BuildKit exports.
+    let linked = format!(
+        "FROM debian:12-slim\nRUN test -L /lib && mkdir /lib/made && echo made > /lib/made/file\nCOPY {}/note /lib/note\n",
+        "d".repeat(120)
+    );
+    let linked = start_build(&s, "linked", &linked, 200).await;
+    ready(&s, &linked).await;
+    sandbox(
+        &s,
+        json!({"template":"linked","cpu":1,"ram_mb":256}),
+        async |id, _| {
+            let cmd = json!("cat /usr/lib/made/file /usr/lib/note");
+            let output = successful(&s, &format!("/{id}"), cmd).await;
+            assert_eq!(output, "made\ncontext note");
+        },
+    )
+    .await;
+
     let broken = "FROM alpine:3.22\nRUN echo to-stdout; echo to-stderr >&2; exit 7\n";
     let broken = start_build(&s, "broken", broken, 200).await;
     let log = failed(&s, &broken).await;
@@ -229,7 +247,7 @@ ONBUILD RUN touch /triggered
     let log = failed(&s, &stopped).await;
     assert!(log.contains("server stopped during build"), "{log}");
     assert!(log.contains("load build definition"), "{log}");
-    for tpl in [&next, &base] {
+    for tpl in [&next, &base, &linked] {
         let path = format!("/{}", tpl["id"].as_str().unwrap());
         template(&s, "DELETE", &path, &Value::Null, 200).await;
     }

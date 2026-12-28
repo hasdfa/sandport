@@ -164,7 +164,8 @@ pub(super) async fn upload(s: &Server, content: Vec<u8>) -> Value {
 
 pub(super) async fn ready(s: &Server, tpl: &Value) {
     let path = format!("/{}", tpl["id"].as_str().unwrap());
-    for _ in 0..240 {
+    // An isolated build downloads its base image each time.
+    for _ in 0..720 {
         let row = template(s, "GET", &path, &Value::Null, 200).await;
         if row["state"] == "ready" {
             return;

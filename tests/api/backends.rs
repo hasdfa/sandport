@@ -1397,3 +1397,47 @@ async fn a_lost_create_keeps_neither_its_volume_nor_its_key() {
     assert_eq!(status, 201, "{row}");
     assert_eq!(row["name"], "mine");
 }
+
+// Sandport tells a refusal from a lost daemon by the engine's own words, so check them on a real one.
+async fn verify_refusal(backend: &str, configure: impl FnOnce(&mut Command)) {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start_with(&dir, backend, |cmd| {
+        configure(cmd);
+        cmd.args(["--image", "localhost/sandport-missing:none"]);
+    })
+    .await;
+    let reply = server.api("POST", "", "{}", 503).await;
+    assert_eq!(reply["code"], "container_create_failed", "{reply}");
+    assert_eq!(server.api("GET", "", "", 200).await, json!([]));
+}
+
+#[tokio::test]
+#[ignore = "requires a static binary and Docker"]
+async fn docker_refusals_leave_no_record() {
+    verify_refusal("docker", |cmd| {
+        cmd.env("SANDPORT_DOCKER_CLI", "1");
+    })
+    .await;
+    let name = format!("sandport-test-{}", Uuid::new_v4().simple());
+    let network = |action| {
+        let args = ["network", action, &name];
+        Command::new("docker").args(args).output().unwrap()
+    };
+    assert!(network("create").status.success());
+    let repeated = network("create");
+    assert!(network("rm").status.success());
+    let error = String::from_utf8_lossy(&repeated.stderr);
+    assert!(!repeated.status.success());
+    assert!(
+        error
+            .lines()
+            .any(|line| line.starts_with("Error response from daemon: ")),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a static binary and rootless Podman with delegated cgroups"]
+async fn optional_runtime_podman_refusals_leave_no_record() {
+    verify_refusal("podman", podman_environment).await;
+}
