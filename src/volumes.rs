@@ -833,6 +833,8 @@ fn listing(
         })
         .unwrap_or_default();
     let mut entries = Vec::new();
+    // Names a guest deletes meanwhile still count toward the page, which bounds the names we keep.
+    let (mut used, mut last) = (0, String::new());
     let mut stack = vec![(
         dir,
         path.trim_end_matches('/').to_owned(),
@@ -851,7 +853,7 @@ fn listing(
                     .map_err(|_| err(400, "invalid_path", "Invalid UTF-8 filename"))?;
                 if name.as_str() >= start {
                     names.insert(name);
-                    if names.len() > limit + 2 - entries.len() {
+                    if names.len() > limit + 2 - used {
                         names.pop_last();
                     }
                 }
@@ -862,16 +864,25 @@ fn listing(
             if path.len() > 4096 {
                 return Err(err(400, "invalid_path", "Volume path is too long"));
             }
-            let meta = fs::symlink_metadata(descriptor(&parent).join(&name)).map_err(file_error)?;
             if name != start {
-                if entries.len() == limit {
-                    let next = entries.last().and_then(|v: &Value| v.get("path"));
-                    return Ok(json!({"entries": entries, "next_cursor":next}));
+                if used == limit {
+                    return Ok(json!({"entries": entries, "next_cursor":last}));
                 }
+                used += 1;
+                last.clone_from(&path);
+            }
+            let meta = match fs::symlink_metadata(descriptor(&parent).join(&name)) {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                meta => meta.map_err(file_error)?,
+            };
+            if name != start {
                 entries.push(entry(&path, &meta));
             }
             if recursive && meta.is_dir() {
-                let child = child_dir(&parent, name.as_ref()).map_err(file_error)?;
+                let child = match child_dir(&parent, name.as_ref()) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    child => child.map_err(file_error)?,
+                };
                 if !names.is_empty() {
                     stack.push((parent, prefix, after, names));
                 }

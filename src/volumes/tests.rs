@@ -1012,3 +1012,41 @@ async fn conditional_write_never_discards_a_concurrent_guest_edit() {
         assert_eq!(fs::read_to_string(&note).unwrap(), "guest", "{status}");
     }
 }
+
+#[test]
+fn usage_and_listing_tolerate_files_a_guest_deletes_meanwhile() {
+    let (_temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                for i in 0..50 {
+                    let dir = v.root.join(format!("d{i}"));
+                    fs::create_dir(&dir).unwrap();
+                    fs::write(dir.join("f"), "x").unwrap();
+                }
+                for i in 0..50 {
+                    fs::remove_dir_all(v.root.join(format!("d{i}"))).unwrap();
+                }
+            }
+        });
+        let results: Vec<_> = (0..300)
+            .map(|_| {
+                let root = File::open(&v.root).unwrap();
+                (
+                    v.info("demo", true).map(drop),
+                    listing(root, "/", &HashMap::new(), true).map(drop),
+                )
+            })
+            .collect();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let failed = |r: &Result<()>| r.is_err();
+        assert_eq!(results.iter().filter(|r| failed(&r.0)).count(), 0, "usage");
+        assert_eq!(
+            results.iter().filter(|r| failed(&r.1)).count(),
+            0,
+            "listing"
+        );
+    });
+}

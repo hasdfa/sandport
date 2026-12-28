@@ -65,7 +65,11 @@ fn walk(
     let mut usage = Usage::default();
     let mut pending = vec![String::new()];
     while let Some(path) = pending.pop() {
-        let dir = directory(root, &path, false).map_err(file_error)?;
+        let dir = match directory(root, &path, false) {
+            // The guest deleted this folder after we listed its parent.
+            Err(e) if e.kind() == ErrorKind::NotFound && !path.is_empty() => continue,
+            dir => dir.map_err(file_error)?,
+        };
         for item in fs::read_dir(descriptor(&dir)).map_err(file_error)? {
             if usage.entries == ENTRY_LIMIT {
                 usage.stopped = true;
@@ -84,7 +88,10 @@ fn walk(
             if sub.len() >= 4096 {
                 return Err(invalid_path());
             }
-            let meta = fs::symlink_metadata(descriptor(&dir).join(&name)).map_err(file_error)?;
+            let meta = match fs::symlink_metadata(descriptor(&dir).join(&name)) {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                meta => meta.map_err(file_error)?,
+            };
             usage.add(&meta);
             visit(&dir, &name, &sub, &meta)?;
             if meta.is_dir() {
