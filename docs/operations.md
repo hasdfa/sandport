@@ -93,6 +93,12 @@ sandport serve --backend docker --data /var/lib/sandport
 
 For private network access set `--listen` and an absolute HTTPS `--origin` without a path. Terminate TLS at a trusted proxy or use `--tls-cert` and `--tls-key`. Protect service logs, preview tokens and signed upload URLs. Keep previews on an origin without privileged browser cookies.
 
+Put a proxy that limits connections in front of any listener that others can reach. Sandport does not cap connections. It closes a connection after 120 seconds without a request and fails an API request whose body stops arriving for 120 seconds.
+
+- Limit concurrent connections per client and in total, including open previews, which can stay open for hours.
+- Set the proxy's idle timeout for unused upstream connections below 120 seconds. Otherwise it can reuse a connection that Sandport is closing, and that request fails. This is separate from the response timeout, which must cover commands of up to 300 seconds.
+- Rate-limit `POST /v1/templates/from-build/presign` for each user in your own service. The API has no tenant identity, so its limits of 256 pending upload URLs and four started uploads are shared by everyone.
+
 In an operator shell with the same key, set `SANDPORT_URL` to the service origin. The CLI accepts HTTPS and loopback HTTP. Check the backend, database, reservations and sandbox states.
 
 ```bash
