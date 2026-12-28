@@ -19,6 +19,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout},
+    sync::OwnedSemaphorePermit,
 };
 use tokio_util::{io::ReaderStream, sync::CancellationToken};
 
@@ -81,7 +82,8 @@ pub(super) fn serve(op: &Operation) -> io::Result<()> {
 }
 
 pub(super) async fn stream(
-    child: Child,
+    // Held until the stream ends.
+    child: (Child, OwnedSemaphorePermit),
     mut stdin: ChildStdin,
     stdout: ChildStdout,
     token: CancellationToken,

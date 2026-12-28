@@ -43,7 +43,7 @@ This example creates a disposable sandbox, starts a command in its workspace and
 ```
 
 :::note[Process history]
-Each sandbox keeps 16 process records in memory and 256 KiB per output stream. Process handles expire on restart.
+Each sandbox keeps 16 process records in memory and 256 KiB per output stream. Process handles expire on restart. Each sandbox runs up to 32 commands, file operations and file watches at once. Further requests wait up to 30 seconds and then return `429 rate_limited`.
 :::
 
 See the [developer API examples](/sandport/developer-tools/) to send stdin, resize a terminal, watch a directory, edit multiple files or build an incremental template.

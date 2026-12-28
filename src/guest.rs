@@ -23,16 +23,43 @@ use std::{
     io,
     path::{Component, Path},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::timeout,
 };
 use tokio_util::sync::CancellationToken;
 
 const FILE_LIMIT: usize = 16 << 20;
 const WIRE_LIMIT: usize = 24 << 20;
+const MAX_HELPERS: usize = 32;
+
+// Each operation can hold a CLI process and whole files on the host, outside the sandbox's limits.
+#[derive(Clone)]
+pub(crate) struct Helpers(Arc<Semaphore>);
+
+impl Default for Helpers {
+    fn default() -> Self {
+        Self(Arc::new(Semaphore::new(MAX_HELPERS)))
+    }
+}
+
+impl Helpers {
+    pub(crate) async fn admit(&self) -> Result<OwnedSemaphorePermit> {
+        match timeout(Duration::from_secs(30), self.0.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            _ => Err(err(
+                429,
+                "rate_limited",
+                "Too many concurrent guest operations",
+            )),
+        }
+    }
+}
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
@@ -274,6 +301,7 @@ pub async fn run(
     token: CancellationToken,
     mut op: Operation,
     session: Option<(Sessions, String)>,
+    permit: OwnedSemaphorePermit,
 ) -> Result<Response> {
     if token.is_cancelled() {
         return Err(err(409, "sandbox_not_running", "Operation canceled"));
@@ -309,7 +337,7 @@ pub async fn run(
     let mut stdin = child.stdin.take().ok_or_else(failed)?;
     let stdout = child.stdout.take().ok_or_else(failed)?;
     if op.op == "watch" {
-        return watch::stream(child, stdin, stdout, token, input, op.timeout_ms).await;
+        return watch::stream((child, permit), stdin, stdout, token, input, op.timeout_ms).await;
     }
     let mut output = Vec::new();
     let write = async move { stdin.write_all(&input).await };
@@ -401,7 +429,13 @@ mod tests {
         let token = CancellationToken::new();
         let mut cmd = Command::new("/bin/sleep");
         cmd.arg("15");
-        let task = tokio::spawn(run(cmd, token.clone(), Operation::default(), None));
+        let task = tokio::spawn(run(
+            cmd,
+            token.clone(),
+            Operation::default(),
+            None,
+            Helpers::default().admit().await.unwrap(),
+        ));
         tokio::time::sleep(Duration::from_millis(50)).await;
         token.cancel();
         let result = tokio::time::timeout(Duration::from_secs(2), task)

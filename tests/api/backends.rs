@@ -146,6 +146,7 @@ case "$1" in
         test "$4" = /.sandport
         test "$5" = --guest
         /bin/cat > input
+        while [ -e hold ]; do /bin/sleep 0.2; done
         if [ -e reply ]; then /bin/cat reply; exit 0; fi
         echo '{"Status":200,"Body":{"result":{"stdout":"ok"}},"Total":0}' ;;
     *) exit 1 ;;
@@ -1276,4 +1277,28 @@ async fn a_hostile_guest_reply_does_not_multiply_in_server_memory() {
     assert_eq!(res.body(), body.as_bytes());
     let used = peak() - before;
     assert!(used < 32, "a 1.4 MB reply took {used} MiB");
+}
+
+#[tokio::test]
+async fn one_sandbox_cannot_fill_the_host_with_helper_processes() {
+    let (dir, server, path) = sandbox().await;
+    let exec = format!("{path}/exec");
+    let hold = dir.path().join("hold");
+    fs::write(&hold, "").unwrap();
+    let requests = (0..40).map(|_| server.api("POST", &exec, r#"{"cmd":"true"}"#, 200));
+    let count = async {
+        let (mut helpers, mut before) = (0, None);
+        // Wait until no further helper starts.
+        while before != Some(helpers) {
+            before = (helpers > 0).then_some(helpers);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+            helpers = calls.lines().filter(|s| s.starts_with("exec ")).count();
+        }
+        fs::remove_file(hold).unwrap();
+        helpers
+    };
+    // The remaining requests wait for a free helper and then succeed.
+    let (_, helpers) = tokio::join!(futures_util::future::join_all(requests), count);
+    assert_eq!(helpers, 32);
 }

@@ -74,6 +74,9 @@ fn valid_name(name: &str) -> bool {
         LazyLock::new(|| Regex::new(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$").unwrap());
     name.is_empty() || NAME.is_match(name)
 }
+fn missing() -> crate::ApiError {
+    err(404, "sandbox_not_found", "No such sandbox")
+}
 fn ttl(seconds: u32) -> bool {
     (60..=86400).contains(&seconds)
 }
@@ -140,6 +143,8 @@ pub struct Sandbox {
     pub(crate) processes: crate::processes::Processes,
     #[serde(skip)]
     pub(crate) guest: guest::Sessions,
+    #[serde(skip)]
+    helpers: guest::Helpers,
     #[serde(skip)]
     gate: Arc<Mutex<()>>,
 }
@@ -384,7 +389,6 @@ impl Sandbox {
 impl App {
     // Operations on one sandbox wait for its owner. List and unrelated requests use the last published value.
     pub(crate) async fn checkout(&self, sid: &str) -> Result<(OwnedMutexGuard<()>, Sandbox)> {
-        let missing = || err(404, "sandbox_not_found", "No such sandbox");
         let gate = self
             .boxes
             .lock()
@@ -871,6 +875,9 @@ impl App {
         }
         if matches!(rest.first(), Some(&"exec") | Some(&"files")) {
             let resume = rest == ["exec"] && query(&req).get("resume").is_some_and(|s| s == "true");
+            let helpers = self.boxes.lock().await.get(sid).map(|b| b.helpers.clone());
+            // Admit before reading the body, which can be a 16 MiB file.
+            let permit = helpers.ok_or_else(missing)?.admit().await?;
             let mut op = guest::operation(req, &rest.join("/")).await?;
             let (cmd, token, session) = {
                 let (_lease, mut b) = self.checkout(sid).await?;
@@ -883,7 +890,7 @@ impl App {
                 };
                 (b.command(c)?, b.token.clone(), session)
             };
-            return guest::run(cmd, token, op, session).await;
+            return guest::run(cmd, token, op, session, permit).await;
         }
         if let ["volumes", target] = rest
             && matches!(c.backend.as_str(), "docker" | "gvisor" | "kata" | "podman")
