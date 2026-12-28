@@ -177,7 +177,10 @@ impl Process {
                     Message::Close(_) => break,
                 };
                 // The reply arrives behind queued output, which a slow client can hold up.
-                if self.deliver(action, SLOW_CLIENT).await.is_err() {
+                // After an exit only the remaining output matters.
+                if self.deliver(action, SLOW_CLIENT).await.is_err()
+                    && self.record.borrow().running()
+                {
                     break;
                 }
             }
@@ -220,7 +223,14 @@ impl Process {
             }
         };
         tokio::select! { _ = send => (), _ = receive => () }
-        let _ = timeout(Duration::from_secs(1), writer.send(Message::Close(None))).await;
+        self.stop.cancel();
+        // Closing with unread input resets the connection, and the client loses its last output.
+        let close = async {
+            if writer.send(Message::Close(None)).await.is_ok() {
+                while let Some(Ok(_)) = reader.next().await {}
+            }
+        };
+        let _ = timeout(SLOW_CLIENT, close).await;
     }
 }
 
@@ -304,6 +314,30 @@ mod terminal_tests {
             }
         }
         assert_eq!(received, 1000 * 8192);
+    }
+
+    #[tokio::test]
+    async fn late_input_does_not_cut_off_the_last_output() {
+        let data = STANDARD.encode([b'x'; 8192]);
+        let script = format!(
+            r#"yes '{{"Data":{{"stderr":false,"bytes":"{data}"}}}}' | head -n 12
+            echo '{{"Exit":{{"code":0,"signal":null,"timed_out":false}}}}'"#
+        );
+        let mut socket = connect(attach(&script)).await;
+        // The process has exited, and most of its output still waits for this client.
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            socket.send(Frame::Text("late".into())).await.unwrap();
+        }
+        let (mut received, mut closed) = (0, false);
+        while let Some(Ok(frame)) = socket.next().await {
+            match frame {
+                Frame::Binary(bytes) => received += bytes.len(),
+                Frame::Close(_) => closed = true,
+                _ => {}
+            }
+        }
+        assert_eq!((received, closed), (12 * 8192, true));
     }
 
     #[tokio::test]

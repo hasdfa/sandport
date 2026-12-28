@@ -278,16 +278,17 @@ impl Helper {
                 }
             }
         };
-        drop(self.input);
-        drop(self.output);
-        drop(commands);
-        drop(pending);
+        // Record the exit before refusing input, so that a refusal can be told from a failure.
         proc.record.send_modify(|r| {
             r.exited_at = Utc::now().timestamp();
             r.exit_code = code;
             r.signal = signal;
             r.timed_out = timed_out;
         });
+        drop(self.input);
+        drop(self.output);
+        drop(commands);
+        drop(pending);
         let _ = timeout(Duration::from_secs(3), self.child.wait()).await;
     }
 }
