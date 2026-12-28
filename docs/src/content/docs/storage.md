@@ -45,6 +45,14 @@ Use `--max-sandboxes`, `--max-cpu` and `--max-memory-mb` for reservations. The a
 | `--disk-quota-gb` | Requires Docker overlay2 with XFS project quotas. Unsupported drivers return 503. With this flag unset, disk sizes are metadata only. |
 | `--volume-quota` | Limits live bytes per volume for API writes. Direct guest writes and revision storage require separate filesystem quotas. |
 
+`--disk-quota-gb` limits only a sandbox's writable layer. It does not cover:
+
+- data in anonymous volumes, which Docker creates for each `VOLUME` in the image
+- the `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` files that Docker keeps on the host for each container
+- the writable `/etc/resolv.conf` that Sandport keeps in its data directory for each online gVisor or Kata sandbox
+
+A sandbox can fill the host's disk through any of them. Kata does not support the flag at all. Put Docker's storage and the Sandport data directory under filesystem quotas, and monitor free space.
+
 ## Reserve Docker capacity
 
 Both settings need a local Docker Engine. The warm pool works only with `--backend docker`. The custom bridge subnet also works with gVisor and Kata.

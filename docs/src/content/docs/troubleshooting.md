@@ -46,6 +46,8 @@ Check that the guest process is listening on its container interface at the expo
 
 For Docker, gVisor or Kata, check the local daemon, the preloaded image, available Docker bridge subnets and the Sandport executable path. The [custom subnet pool](/sandport/storage/#reserve-docker-capacity) works with all three. In local mode, verify that the user can create unprivileged namespaces and the host has a merged `/usr`.
 
+If the engine stalls or drops the connection during a create, it can still finish the container later. Sandport keeps a `deleting` entry for about two minutes after the engine responds again, so it can remove a late container. The entry counts toward `--max-sandboxes`, and creation can return `409 capacity` until it clears. It holds no name, volume, CPU or memory, so you can retry the create right away if a slot is free.
+
 ## gVisor or Kata will not start
 
 | Message | What to check |
