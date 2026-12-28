@@ -154,7 +154,7 @@ impl Volume {
         Ok(info)
     }
 
-    fn history(&self) -> Result<Vec<Value>> {
+    pub(super) fn history(&self) -> Result<Vec<Value>> {
         match fs::read(self.parent().join("history.json")) {
             Ok(bytes) => {
                 let commits: Vec<Value> =

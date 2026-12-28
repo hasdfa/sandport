@@ -822,3 +822,48 @@ async fn read_only_folders_do_not_leak_history_or_deleted_volumes() {
     call(&store, request("DELETE", "", ""), 204).await;
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
 }
+
+#[tokio::test]
+async fn restart_reclaims_work_interrupted_by_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::test(dir.path().to_path_buf());
+    let store = Volumes::new(&config).unwrap();
+    let v = store.create("demo", false).unwrap();
+    call(
+        &store,
+        request("PUT", "/files/content?path=/note", "keep"),
+        201,
+    )
+    .await;
+    let kept = fs::read_dir(v.parent()).unwrap().count();
+    let root = dir.path().join("volumes");
+    let orphan = v.parent().join(format!("cmt_{}", id()));
+    for lost in [
+        root.join(".tmpTrash"),
+        v.parent().join(".tmpStage"),
+        orphan.clone(),
+    ] {
+        fs::create_dir_all(lost.join("files/deep")).unwrap();
+        fs::write(lost.join("files/deep/data"), "leaked").unwrap();
+    }
+    fs::write(root.join(".tmpUpload"), "leaked").unwrap();
+    fs::create_dir(v.root.join(".tmpGuest")).unwrap();
+    let store = Volumes::new(&config).unwrap();
+    for _ in 0..100 {
+        if fs::read_dir(v.parent()).unwrap().count() == kept
+            && fs::read_dir(&root).unwrap().count() == 1
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(fs::read_dir(v.parent()).unwrap().count(), kept);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    assert!(v.root.join(".tmpGuest").exists());
+    let note = call(
+        &store,
+        request("GET", "/files/content?path=/note&at=head", ""),
+        200,
+    );
+    assert_eq!(note.await, "keep");
+}

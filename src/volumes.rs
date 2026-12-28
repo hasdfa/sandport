@@ -185,12 +185,55 @@ impl Volumes {
             .recursive(true)
             .mode(0o700)
             .create(&dir)?;
-        Ok(Self {
+        let volumes = Self {
             dir,
             locks: Arc::default(),
             transfers: Arc::new(Semaphore::new(16)),
             quota: c.volume_quota,
-        })
+        };
+        let lost = volumes.leftovers()?;
+        std::thread::spawn(move || {
+            for path in lost {
+                let removed = if path.is_dir() {
+                    remove_tree(&path)
+                } else {
+                    fs::remove_file(&path)
+                };
+                if removed.is_err() {
+                    eprintln!("Unable to remove interrupted volume work");
+                }
+            }
+        });
+        Ok(volumes)
+    }
+
+    // Only a crash leaves staging and unpublished snapshots behind. Collect them before serving.
+    fn leftovers(&self) -> Result<Vec<PathBuf>> {
+        let mut lost = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if name.starts_with(".tmp") {
+                lost.push(path);
+                continue;
+            }
+            let Ok(Some(volume)) = self.lookup(&name) else {
+                continue;
+            };
+            let (Ok(history), Ok(children)) = (volume.history(), fs::read_dir(&path)) else {
+                continue;
+            };
+            for child in children.flatten() {
+                let name = child.file_name().to_string_lossy().into_owned();
+                let unpublished = name.starts_with("cmt_")
+                    && !history.is_empty()
+                    && history.iter().all(|c| c["id"] != name);
+                if unpublished || name.starts_with(".tmp") {
+                    lost.push(child.path());
+                }
+            }
+        }
+        Ok(lost)
     }
 
     async fn lock(&self, name: &str) -> tokio::sync::OwnedMutexGuard<()> {
