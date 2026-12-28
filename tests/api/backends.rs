@@ -3,6 +3,7 @@ use super::{
     isolation::{failed, start_build},
     operator::{template, upload},
 };
+use axum::http::Request;
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
@@ -1374,4 +1375,25 @@ async fn small_requests_reserve_only_the_size_they_announce() {
     server
         .api("POST", &format!("{path}/exec"), r#"{"cmd":"true"}"#, 200)
         .await;
+}
+
+#[tokio::test]
+async fn a_lost_create_keeps_neither_its_volume_nor_its_key() {
+    let dir = TempDir::new().unwrap();
+    fixture(&dir, "gvisor");
+    let server = Server::start_with(&dir, "gvisor", |cmd| configure(cmd, &dir, "gvisor")).await;
+    let volume = Request::put(server.base.replace("/sandboxes", "/volumes/demo"))
+        .header("authorization", format!("Bearer {}", server.key));
+    assert_eq!(server.send(volume, "{}").await.status(), 201);
+    let lost = dir.path().join("create-error");
+    fs::write(&lost, "error during connect: EOF\n").unwrap();
+    let absent = dir.path().join("absent");
+    fs::write(&absent, "").unwrap();
+    let body = r#"{"name":"mine","volumes":{"/data":{"volume":"demo"}}}"#;
+    assert_eq!(server.create("same-request", body).await.0, 503);
+    fs::remove_file(lost).unwrap();
+    fs::remove_file(absent).unwrap();
+    let (status, row) = server.create("same-request", body).await;
+    assert_eq!(status, 201, "{row}");
+    assert_eq!(row["name"], "mine");
 }

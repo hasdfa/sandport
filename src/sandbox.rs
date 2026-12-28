@@ -437,18 +437,22 @@ impl App {
         self.publish(b).await
     }
 
-    async fn remove(&self, b: &mut Sandbox) -> Result<()> {
-        b.state = "deleting".into();
-        // A full disk must not block the deletion that frees it. If the server then dies midway,
-        // the sandbox returns with its old record and the client has to delete it again.
+    // A full disk must not block the deletion that frees it. If the server then dies midway, the
+    // sandbox returns with its old record and the client has to delete it again.
+    async fn publish_deletion(&self, b: &Sandbox) {
         if self.config.store.save(b).await.is_err() {
             eprintln!("{}", json!({"event":"delete_not_recorded","id":b.id}));
         }
         self.boxes.lock().await.insert(b.id.clone(), b.clone());
+    }
+
+    async fn remove(&self, b: &mut Sandbox) -> Result<()> {
+        b.state = "deleting".into();
+        self.publish_deletion(b).await;
         b.token.cancel();
         let cleaned = b.cleanup_record(&self.config).await;
         if b.creating != 0 && !matches!(cleaned, Ok(true)) {
-            self.publish(b).await?;
+            self.publish_deletion(b).await;
             return cleaned.map(drop);
         }
         cleaned?;
@@ -784,12 +788,12 @@ impl App {
         }
         // Persist intent before creating any external resources.
         self.publish(&b).await?;
+        // That row covers a crash. From here, `boot` records a create whose outcome is unknown.
+        b.creating = 0;
         if warm.is_some() {
             self.pool_changed.notify_one();
         }
         drop(admission);
-        // That row covers a crash. From here, `boot` records a create whose outcome is unknown.
-        b.creating = 0;
         let image = t.map_or(c.image.as_str(), |t| t.image.as_str());
         let entry = t.map_or("", |t| t.entrypoint.as_str());
         let result = async {
@@ -1086,4 +1090,26 @@ fn transient_inspection_failure_preserves_running_commands() {
     assert!(active.is_cancelled());
     b.observed(true);
     assert!(!b.token.is_cancelled());
+}
+
+#[tokio::test]
+async fn a_full_disk_does_not_keep_the_claims_of_a_lost_create() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::test(Config::test(dir.path().to_owned())).await;
+    // The store belongs to Docker, so it rejects this row as a full disk would. Local sandboxes
+    // have no container, so nothing here reaches an engine.
+    let mut b = Sandbox {
+        id: "sbx_lost".into(),
+        backend: "local".into(),
+        name: "mine".into(),
+        cpu: 2,
+        mounts: vec![json!({"volume_name":"demo"})],
+        creating: now(),
+        ..Default::default()
+    };
+    app.remove(&mut b).await.unwrap();
+    let boxes = app.boxes.lock().await;
+    assert!(unique(&boxes, "mine", "").is_ok());
+    assert!(app.volume_free(&boxes, "demo", false).is_ok());
+    assert_eq!(app.reserved(&boxes), (0, 0));
 }
