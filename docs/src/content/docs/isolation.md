@@ -124,6 +124,8 @@ docker pull moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2ca
 
 Sandport refuses to start if the runtime or the filter fails its check. It never falls back to a weaker backend.
 
+One kind of container uses Docker's `runc` even with gVisor and Kata: the [helper that deletes files of root guests](/sandport/volumes/#guests-that-run-as-another-user). It runs only Sandport's own code, never a guest's, and sees only the folder it deletes.
+
 ## What to handle yourself
 
 - **Tenant access.** Sandport has one service key, and it controls every sandbox and volume. Keep the API on a private network behind your own service. Authenticate users there, check which sandbox and volume each one may use, and never send the key to a client or a sandbox.

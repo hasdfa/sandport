@@ -309,6 +309,34 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
     remove_within(path, PATIENCE)
 }
 
+// The one folder that a cleanup helper sees, and its exit code while files are left in it.
+pub const TRASH: &str = "/trash";
+pub const UNFINISHED: i32 = 75;
+
+/// Delete what a folder holds, but not the folder, which can be a mount point.
+pub fn empty(dir: &Path) -> io::Result<()> {
+    let (mut busy, mut failed) = (false, None);
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let removed = if entry.file_type()?.is_dir() {
+            remove_tree(&entry.path())
+        } else {
+            fs::remove_file(entry.path())
+        };
+        // One bad entry must not keep the others.
+        match removed {
+            Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => busy = true,
+            Err(e) => failed = Some(e),
+            Ok(()) => {}
+        }
+    }
+    match failed {
+        Some(e) => Err(e),
+        None if busy => Err(ErrorKind::DirectoryNotEmpty.into()),
+        None => Ok(()),
+    }
+}
+
 fn remove_within(path: &Path, patience: Duration) -> io::Result<()> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(ErrorKind::InvalidInput.into());
@@ -362,6 +390,29 @@ fn removing_a_guest_tree_never_follows_links() {
     symlink(&outside, &tree).unwrap();
     assert!(remove_tree(&tree).is_err());
     assert!(outside.join("file").exists());
+}
+
+#[test]
+fn emptying_a_folder_keeps_it_and_everything_outside() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("file"), b"keep").unwrap();
+    let trash = dir.path().join("trash");
+    let deep = trash.join("0").join(["d"; DEPTH * 3].join("/"));
+    fs::create_dir_all(&deep).unwrap();
+    for name in [&b"new\nline"[..], b"-rf", b"\xff", b" "] {
+        fs::write(deep.join(OsStr::from_bytes(name)), b"").unwrap();
+        fs::create_dir(trash.join(OsStr::from_bytes(name))).unwrap();
+    }
+    fs::write(trash.join("1"), b"").unwrap();
+    symlink(&outside, trash.join("2")).unwrap();
+    symlink(&outside, deep.join("link")).unwrap();
+    fs::hard_link(outside.join("file"), trash.join("3")).unwrap();
+    fs::set_permissions(&deep, Permissions::from_mode(0o0)).unwrap();
+    empty(&trash).unwrap();
+    assert_eq!(fs::read_dir(&trash).unwrap().count(), 0);
+    assert_eq!(fs::read(outside.join("file")).unwrap(), b"keep");
 }
 
 // Run a removal while several threads keep changing the tree through a held descriptor, as a guest

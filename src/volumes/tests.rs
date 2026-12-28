@@ -1468,6 +1468,63 @@ async fn startup_cleanup_and_deletion_can_overlap() {
     panic!("deleted volumes are still on disk");
 }
 
+// The owner of a folder can always delete from it. A locked parent gives the same error as a
+// folder of another user.
+fn locked() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".tmpTrash");
+    fs::create_dir_all(path.join("deleted")).unwrap();
+    fs::set_permissions(dir.path(), Permissions::from_mode(0o500)).unwrap();
+    let error = remove_tree(&path).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    (dir, path)
+}
+
+#[tokio::test]
+async fn a_folder_of_another_user_is_kept_until_a_helper_empties_it() {
+    let (dir, path) = locked();
+    let calls = std::cell::Cell::new(0);
+    let replies = [Err("no image".to_owned()), Ok(false), Ok(true), Ok(true)];
+    collect(path.clone(), async |target: &Path| {
+        assert_eq!(target, path);
+        assert!(path.exists());
+        let call = calls.replace(calls.get() + 1);
+        // The third reply is wrong, because the folder still cannot be removed.
+        if call == 3 {
+            fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        }
+        replies[call].clone()
+    })
+    .await;
+    assert_eq!(calls.get(), 4);
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn only_a_permission_error_needs_a_helper() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".tmpTrash");
+    let unused = async |_: &Path| panic!("started a helper");
+    collect(path.clone(), unused).await;
+    fs::create_dir_all(path.join("deleted")).unwrap();
+    collect(path.clone(), unused).await;
+    assert!(!path.exists());
+    fs::write(&path, "upload").unwrap();
+    collect(path.clone(), unused).await;
+    assert!(!path.exists());
+}
+
+#[test]
+fn without_a_helper_a_permission_error_is_reported() {
+    let (dir, path) = locked();
+    for result in [discard(&path), remove_folder(&path)] {
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    }
+    fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+    remove_folder(&path).unwrap();
+    assert!(!path.exists());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_name_never_gets_two_locks() {
     use std::sync::atomic::{AtomicBool, Ordering};

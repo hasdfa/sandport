@@ -6,6 +6,7 @@ use super::{
 use axum::http::Request;
 use futures_util::FutureExt;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs,
@@ -76,6 +77,7 @@ case "$1" in
         fi ;;
     ps)
         case "$*" in
+            *label=sandport.cleanup=*) if [ -e helper ]; then /bin/cat helper; fi ;;
             *ancestor=*)
                 if [ -e used ]; then
                     : > checking
@@ -86,6 +88,7 @@ case "$1" in
         esac ;;
     rm)
         test ! -e stuck
+        if [ -e helper ] && [ "$last" = "$(/bin/cat helper)" ]; then /bin/rm helper; exit 0; fi
         if [ "$MODE" = gvisor ]; then /bin/rm -f leftover; fi
         if [ "$MODE" = kata ] && [ "$last" = 0000000000000000000000000000000000000000000000000000000000000002 ]; then
             /bin/rm probe
@@ -103,6 +106,9 @@ case "$1" in
             printf '%s\n%s\n' "$3" "${5#sandport.probe=}" > probe
             test ! -e lost_probe_reply || exit 1
             printf '%064d\n' 2
+        elif [ "$last" = --empty-trash ]; then
+            printf '%064d\n' 3 > helper
+            /bin/cat helper
         else
             /bin/cat > env
             if [ "$(/usr/bin/wc -L < env)" -gt 65535 ]; then
@@ -142,6 +148,9 @@ case "$1" in
         if [ "$2" = -a ]; then
             test ! -e broken_probe
             echo kata-guest-kernel
+        elif [ "$2" = --attach ]; then
+            # Stands in for the rights of root.
+            /bin/chmod 700 data/volumes
         else
             echo running > state
         fi ;;
@@ -904,7 +913,7 @@ pub(super) async fn verify_root_work(server: &Server, id: &str) {
     assert_eq!(result["result"]["exit_code"], 0, "{result}");
 }
 
-fn test_engine(backend: &str, dir: &TempDir) -> Command {
+pub(super) fn test_engine(backend: &str, dir: &TempDir) -> Command {
     let mut cmd = Command::new(backend);
     cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -1179,7 +1188,7 @@ async fn optional_runtime_podman() {
     verify_workspace(&server).await;
 }
 
-fn podman_environment(cmd: &mut Command) {
+pub(super) fn podman_environment(cmd: &mut Command) {
     for key in [
         "HOME",
         "XDG_RUNTIME_DIR",
@@ -1215,6 +1224,76 @@ async fn optional_runtime_podman_template_security() {
             },
         )
         .await;
+    }
+}
+
+#[tokio::test]
+async fn startup_retries_leftovers_of_another_user_in_a_confined_helper() {
+    for backend in ["podman", "gvisor"] {
+        let dir = TempDir::new().unwrap();
+        fixture(&dir, backend);
+        let start = async || {
+            fs::write(dir.path().join("calls"), "").unwrap();
+            Server::start_with(&dir, backend, |cmd| configure(cmd, &dir, backend)).await
+        };
+        let calls = || fs::read_to_string(dir.path().join("calls")).unwrap();
+        drop(start().await);
+        let volumes = dir.path().join("data/volumes");
+        let lost = volumes.join(".tmpLost");
+        fs::create_dir_all(lost.join("deleted")).unwrap();
+        // Only the owner's missing rights can stand in for another owner here.
+        fs::set_permissions(&volumes, fs::Permissions::from_mode(0o500)).unwrap();
+        let refusal = dir.path().join("create-error");
+        fs::write(&refusal, "No such image: alpine:3.22").unwrap();
+        let old = "a".repeat(64);
+        fs::write(dir.path().join("helper"), &old).unwrap();
+        let server = start().await;
+        wait_until("helper refused", async || calls().contains("create ")).await;
+        assert!(lost.exists());
+        drop(server);
+
+        let log = calls();
+        let marker = hex::encode(Sha256::digest(
+            fs::canonicalize(dir.path().join("data"))
+                .unwrap()
+                .as_os_str()
+                .as_encoded_bytes(),
+        ));
+        let search = format!(
+            "ps -aq --no-trunc --filter label=sandport.cleanup={marker} --filter name=sandport-cleanup-"
+        );
+        let mut searches = log.lines().filter(|s| s.contains("label=sandport.cleanup"));
+        assert!(searches.all(|s| s.starts_with(&search)), "{log}");
+        let removed = log.find(&format!("rm -fv {old}")).expect("old helper kept");
+        assert!(removed < log.find("create ").unwrap(), "{log}");
+        assert!(!log.contains("start "), "{log}");
+
+        fs::remove_file(refusal).unwrap();
+        let _server = start().await;
+        wait_until("leftover removed", async || !lost.exists()).await;
+        let log = calls();
+        let create = log.lines().find(|s| s.starts_with("create ")).unwrap();
+        let data = fs::canonicalize(dir.path().join("data")).unwrap();
+        let runtime = if backend == "podman" {
+            ""
+        } else {
+            "--runtime=runc "
+        };
+        assert_eq!(
+            create,
+            format!(
+                "create --name sandport-cleanup-tmpLost --label sandport.cleanup={marker} \
+                 --pull=never --user=0:0 --userns=host --cap-drop=ALL --cap-add=DAC_OVERRIDE \
+                 --cap-add=FOWNER --security-opt=no-new-privileges --network=none --read-only \
+                 --log-driver=none --no-healthcheck --cpus=1 --memory=128m --pids-limit=64 \
+                 --workdir=/ --mount type=bind,src={},target=/.sandport,readonly \
+                 --mount type=bind,src={}/volumes/.tmpLost,target=/trash \
+                 --entrypoint=/.sandport {runtime}alpine:3.22 --empty-trash",
+                env!("CARGO_BIN_EXE_sandport"),
+                data.display(),
+            )
+        );
+        assert!(!dir.path().join("helper").exists(), "{log}");
     }
 }
 

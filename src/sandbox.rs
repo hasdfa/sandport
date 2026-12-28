@@ -386,7 +386,7 @@ impl Sandbox {
             mounts::cleanup(c, self)?;
         }
         let path = self.path(c);
-        tokio::task::spawn_blocking(move || crate::local::remove_tree(&path))
+        tokio::task::spawn_blocking(move || crate::volumes::remove_folder(&path))
             .await
             .map_err(std::io::Error::other)??;
         if self.creating != 0 && !found && now() - self.creating < LATE_CREATE_MS {

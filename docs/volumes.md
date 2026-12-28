@@ -156,7 +156,7 @@ Each sandbox can mount up to 32 targets. Docker needs support for `volume-subpat
 
 ### 5. Restore only the disposable drive and clean up
 
-Restoring replaces the whole live tree. In this example the batch files disappear and the original note returns. An attached volume returns 409 on restore or deletion, even when its sandbox is stopped. While a restore or deletion runs, creating a sandbox with that volume or mounting it returns `409 volume_busy`. Deleting a volume removes its local history and staged uploads. If a leftover process still writes to it, Sandport frees the name after about ten seconds and removes the rest in the background.
+Restoring replaces the whole live tree. In this example the batch files disappear and the original note returns. An attached volume returns 409 on restore or deletion, even when its sandbox is stopped. While a restore or deletion runs, creating a sandbox with that volume or mounting it returns `409 volume_busy`. Deleting a volume removes its local history and staged uploads. The name is free when the request returns 204. If a leftover process still writes to the volume, or [guests ran as another user](#guests-that-run-as-another-user), Sandport removes the rest in the background.
 
 ```bash
 volume_api "$drive/commits?limit=5" | jq '.commits[] | {id,created_at,kind}'
@@ -197,21 +197,20 @@ sid=
 
 ### Guests that run as another user
 
-Files in a volume keep the numeric owner of the guest process that wrote them. With Docker, gVisor or Kata, a guest running as root creates root-owned folders. If Sandport runs as an ordinary user, as in the quick start, it cannot empty those folders:
+Files in a volume keep the numeric owner of the guest process that wrote them. With Docker, gVisor or Kata, a guest running as root creates root-owned folders. With rootless Podman, a guest with a UID other than 0 creates folders that belong to one of your subordinate UIDs. If Sandport runs as an ordinary user, as in the quick start, it cannot empty those folders itself.
 
-- `DELETE /v1/volumes/{name}` returns 500. The name is free again, but the data stays on disk in a `.tmp*` folder.
-- A restore succeeds and leaves the previous files in a `.tmp*` folder.
-- API edits inside those folders return 403. Files that Sandport cannot read stop every API commit on that volume.
+After a volume deletion or a restore, Sandport then finishes in the background:
 
-Choose one of these setups before you create volumes:
+- `DELETE /v1/volumes/{name}` returns 204 once the name is free. The files can stay on disk for a while in a `.tmp*` folder. The same applies to a restore, and to the workspace of a deleted Podman sandbox.
+- A short-lived helper container empties that one folder. It runs only the Sandport executable, as root with the capabilities `DAC_OVERRIDE` and `FOWNER`. It has no network and a read-only root file system.
+- At most two folders are cleaned at once. A helper stops after five minutes, and a larger folder continues in its next turn.
+- The helper uses the image from `--image`, `alpine:3.22` by default, but starts nothing from it. Sandport never pulls it. Keep this image loaded even if all your sandboxes use other templates.
+
+If the helper cannot run, Sandport logs `cleanup_failed` with the folder and the reason, and keeps the files. It tries again after two minutes, then less often, up to about once an hour. A restart tries at once. This includes folders left by v1.5.0 and earlier, which had no helper: they returned 500 for the deletion and kept the files.
+
+Reading and editing such files through the API still has limits. Edits inside those folders return 403, and files that Sandport cannot read stop every API commit on that volume. To avoid this, choose one of these setups before you create volumes:
 
 - Run Sandport as root, with a data directory owned by root.
 - Run guests as the user that runs Sandport. Set `USER` in the sandbox image to that numeric UID.
-
-To reclaim the space afterwards, stop Sandport and delete the leftovers as root. The command matches only Sandport's own staging folders, never files inside a volume. Check the list it prints before you run it again with `-exec rm -rf -- {} +` in place of `-print`.
-
-```bash
-sudo find /var/lib/sandport/volumes -mindepth 1 -maxdepth 2 -name '.tmp*' -prune -print
-```
 
 See the [route checklist](compatibility.csv) for the API subset.

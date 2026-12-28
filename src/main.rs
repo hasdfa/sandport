@@ -266,6 +266,13 @@ fn main() -> io::Result<()> {
                 println!("{}", rustix::system::uname().release().to_string_lossy());
                 return Ok(());
             }
+            if flag == "--empty-trash" {
+                let result = local::empty(Path::new(local::TRASH));
+                if matches!(&result, Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty) {
+                    std::process::exit(local::UNFINISHED);
+                }
+                return result;
+            }
             if flag == "--idle" {
                 loop {
                     std::thread::park();
@@ -346,6 +353,7 @@ async fn serve(args: Args, key: String, database: String) -> io::Result<()> {
     let templates = Templates::new(&config)
         .await
         .map_err(|e| io::Error::other(e.message))?;
+    backend::cleaner::configure(&config);
     let volumes = Volumes::new(&config).map_err(|e| io::Error::other(e.message))?;
     let boxes = sandbox::load(&config, &volumes, args.require_egress_filter)
         .await

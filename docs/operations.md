@@ -88,7 +88,7 @@ To restore the archive, stop the replacement through the API and set `NEW_SID` t
 
 ## Start and monitor
 
-Run as the owner of a private persistent directory with mode `0700`. If guests run as root and use named volumes, [run Sandport as root too](volumes.md#guests-that-run-as-another-user), or it cannot delete their files. Put the verified binary on the service's PATH. Inject a stable random `SANDPORT_KEY` of at least 24 characters through the service environment. Leave `SANDPORT_DATABASE_URL` unset for SQLite. This example uses the default loopback listener.
+Run as the owner of a private persistent directory with mode `0700`. If guests run as root and use named volumes, keep the `--image` image loaded, because Sandport [deletes their files with it](volumes.md#guests-that-run-as-another-user). To edit those files through the API, run Sandport as root too. Put the verified binary on the service's PATH. Inject a stable random `SANDPORT_KEY` of at least 24 characters through the service environment. Leave `SANDPORT_DATABASE_URL` unset for SQLite. This example uses the default loopback listener.
 
 ```bash
 docker image inspect alpine:3.22 --format '{{.Id}}' &&
@@ -123,6 +123,7 @@ Health reports the selected backend. Kata checks that the configured image can b
 | 503 during creation | Check namespaces or the selected runtime, cached image, bind paths and bridge capacity. `--disk-quota-gb` requires Docker overlay2 on XFS with project quotas. Without it, disk requests are metadata. [Runtime startup and DNS errors](https://hasdfa.github.io/sandport/troubleshooting/#gvisor-or-kata-will-not-start) |
 | Log line `skipped an invalid stored sandbox record` | A database row is corrupt. [Recover the sandbox](#recover-a-skipped-sandbox) |
 | Log event `delete_not_recorded` | The database rejected a write during a deletion, for example on a full disk. The deletion continues. If Sandport stops before it finishes, the sandbox returns with its old record. Container backends report `lost` once the container is gone. **Local mode reports the old state even if part of the workspace is already deleted.** Free disk space and delete the sandbox again. |
+| Log event `cleanup_failed` | Sandport could not start the helper that deletes files of root guests. The event names the folder and the reason, often a missing `--image` image. The files stay until a later attempt succeeds. [How it works](volumes.md#guests-that-run-as-another-user) |
 | 502 preview or failed command | Use `sandport inspect "$SID"`, `sandport metrics "$SID"` and, for containers, `sandport logs "$SID" --tail 100`. Check the guest listens on its container interface. Missing counters appear as null. |
 
 Internal bridges can reach host services unless filtered. Podman uses pasta for egress. With Docker or Podman, enable `--builds` only for trusted inputs: Dockerfiles run on the host kernel with the builder's own network. In v1.3.0 and later, Kata and gVisor [build untrusted Dockerfiles in a disposable guest](https://hasdfa.github.io/sandport/isolation/#build-untrusted-dockerfiles). Monitor disk space independently. [Volume quotas](volumes.md) cover API writes and exclude guest writes, staging and history.
@@ -197,7 +198,7 @@ Check these changes first.
 - **Guest commands and file transfers have limits.** One sandbox can run 32 at once and use 192 MiB of server memory for them. All sandboxes share `--guest-memory-mb`, 1024 by default. Clients must handle `429` with `Retry-After`, and `502 reply_refused`.
 - **Stalled requests end.** A request body that stops for 120 seconds gets `408`. A volume upload can take 30 minutes in total.
 - **Volumes need spare disk space and time.** The first successful commit on each volume reads the whole volume and can store changed files again.
-- **Run Sandport as root if guests write to volumes as root.** Otherwise it [cannot delete their folders](volumes.md#guests-that-run-as-another-user).
+- **Run v1.5.0 as root if guests write to volumes as root.** Otherwise it cannot delete their folders. Later versions [delete them with a helper container](volumes.md#guests-that-run-as-another-user), including folders that v1.5.0 left behind.
 - **Image health checks no longer run** in new sandboxes.
 
 If you upgrade from v1.3.0 or earlier, note that the log of a failed Kata or gVisor build now appears in `build_logs`. It can contain anything the Dockerfile prints, including secrets, so check who can read it.
