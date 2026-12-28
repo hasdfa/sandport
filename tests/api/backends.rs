@@ -37,6 +37,12 @@ esac
 echo "$*" >> calls
 for last do :; done
 id=${last#sandport-}
+if [ -e "$1-error" ] && [ "$2" != rm ]; then
+    /bin/cat "$1-error" >&2
+    if [ -e killed ]; then kill -9 $$; fi
+    exit 1
+fi
+if [ "$1" = inspect ] && [ -e absent ]; then echo "No such container: $last" >&2; exit 1; fi
 case "$1" in
     info)
         if [ -e info ]; then /bin/cat info; exit 0; fi
@@ -245,6 +251,78 @@ async fn isolated_backends_refuse_a_mismatched_runtime_before_start() {
         );
         assert!(calls.contains("rm -fv ") && calls.contains("network rm "));
     }
+}
+
+#[tokio::test]
+async fn only_an_engine_answer_settles_a_failed_create() {
+    const LOST: &str = "error during connect: Post \"http://%2Fvar%2Frun%2Fdocker.sock/v1.48/containers/create\": EOF";
+    const REFUSED: &str = "Error response from daemon: No such image: alpine:3.22";
+    for (backend, step, message, killed, code) in [
+        ("gvisor", "create", LOST, false, "unavailable"),
+        ("gvisor", "network", LOST, false, "unavailable"),
+        ("gvisor", "create", "", true, "unavailable"),
+        (
+            "gvisor",
+            "create",
+            REFUSED,
+            false,
+            "container_create_failed",
+        ),
+        ("gvisor", "network", REFUSED, false, "network_create_failed"),
+        ("podman", "create", "unexpected EOF", false, "unavailable"),
+        (
+            "podman",
+            "create",
+            "Error: alpine:3.22: image not known",
+            false,
+            "container_create_failed",
+        ),
+    ] {
+        if backend == "podman" && rustix::process::geteuid().is_root() {
+            continue;
+        }
+        let dir = TempDir::new().unwrap();
+        fixture(&dir, backend);
+        let server = Server::start_with(&dir, backend, |cmd| configure(cmd, &dir, backend)).await;
+        fs::write(dir.path().join("absent"), "").unwrap();
+        fs::write(dir.path().join(format!("{step}-error")), message).unwrap();
+        if killed {
+            fs::write(dir.path().join("killed"), "").unwrap();
+        }
+        let reply = server.api("POST", "", "{}", 503).await;
+        assert_eq!(reply["code"], code, "{backend} {step}: {message}");
+        let kept = server.api("GET", "", "", 200).await;
+        let kept = kept.as_array().unwrap().len();
+        assert_eq!(kept, usize::from(code == "unavailable"), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn a_create_that_finishes_after_the_cli_lost_the_daemon_is_removed() {
+    let dir = TempDir::new().unwrap();
+    fixture(&dir, "gvisor");
+    let server = Server::start_with(&dir, "gvisor", |cmd| configure(cmd, &dir, "gvisor")).await;
+    let absent = dir.path().join("absent");
+    fs::write(&absent, "").unwrap();
+    fs::write(
+        dir.path().join("create-error"),
+        "error during connect: EOF\n",
+    )
+    .unwrap();
+    server.api("POST", "", "{}", 503).await;
+    // The daemon finishes the create, so the container and its network now exist.
+    fs::remove_file(absent).unwrap();
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+            if calls.contains("rm -fv ") && calls.contains("network rm ") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("late container leaked");
 }
 
 #[tokio::test]

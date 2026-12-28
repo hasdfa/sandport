@@ -90,7 +90,7 @@ async fn rejects_reservations_before_trying_to_allocate_any_docker_resources() {
 set -eu
 case "$1" in
     info) if [ -e xfs ]; then echo 'overlay2 [["Backing Filesystem","xfs"]]'; else echo 'overlayfs [["driver-type","io.containerd.snapshotter.v1"]]'; fi ;;
-    create) echo "$@" > create-args; echo "storage-opt size rejected by driver" >&2; exit 1 ;;
+    create) echo "$@" > create-args; echo "Error response from daemon: storage-opt size rejected by driver" >&2; exit 1 ;;
     inspect) echo "No such object" >&2; exit 1 ;;
     network) : ;;
     *) exit 1 ;;

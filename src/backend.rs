@@ -132,6 +132,19 @@ fn missing_object(stderr: &[u8], name: &str) -> bool {
         || (engine() == "podman" && reason.contains("no such container") && reason.contains(name))
 }
 
+// The CLI also fails when it loses the daemon, which can still finish the request.
+fn refused(output: &Output) -> bool {
+    let answer = if engine() == "podman" {
+        "Error: "
+    } else {
+        "Error response from daemon: "
+    };
+    output.status.code().is_some_and(|code| code != 0)
+        && String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .any(|line| line.starts_with(answer))
+}
+
 async fn invoke(args: &[&str], stdin: &[u8]) -> Result<Output> {
     let run = async {
         let mut child = engine_command()
@@ -226,12 +239,16 @@ impl Sandbox {
             args.push("--internal");
         }
         args.push(&name);
-        if !invoke(&args, &[]).await?.status.success() {
+        let output = invoke(&args, &[]).await?;
+        if refused(&output) {
             return Err(err(
                 503,
                 "network_create_failed",
                 "Docker could not create the sandbox network",
             ));
+        }
+        if !output.status.success() {
+            return Err(unavailable());
         }
         Ok(name)
     }
@@ -590,7 +607,7 @@ impl Sandbox {
             vars.push('\n');
         }
         let output = invoke(&args, vars.as_bytes()).await?;
-        if !output.status.success() {
+        if refused(&output) {
             if c.limits.disk_quota_gb > 0 {
                 let reason = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
                 if ["storage-opt", "storage option", "quota", "size option"]
@@ -605,6 +622,9 @@ impl Sandbox {
                 }
             }
             return Err(create_failed());
+        }
+        if !output.status.success() {
+            return Err(unavailable());
         }
         Ok(())
     }
