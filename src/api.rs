@@ -189,8 +189,10 @@ async fn unfinished_build_requests_reserve_nothing() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, config::Builder};
+    use crate::{Config, config::Builder, tune};
+    use axum::Router;
     use std::io;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn app(dir: &std::path::Path) -> Arc<App> {
         let mut config = Config::test(dir.to_owned());
@@ -236,5 +238,30 @@ mod tests {
         );
         let res = app.dispatch(request(&app, "PUT", path, "ok".into())).await;
         assert_eq!(res.unwrap().status(), 201);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_connections_are_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = axum_server::Handle::<std::net::SocketAddr>::new();
+        let mut server = axum_server::bind(([127, 0, 0, 1], 0).into()).handle(handle.clone());
+        tune(&mut server);
+        let router = Router::new()
+            .fallback(route)
+            .with_state(app(dir.path()).await);
+        let serving = tokio::spawn(server.serve(router.into_make_service()));
+        let addr = handle.listening().await.unwrap();
+        for unfinished in ["", "GET /healthz HTTP/1.1\r\nhost:"] {
+            let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+            conn.write_all(b"GET /healthz HTTP/1.1\r\nhost: x\r\n\r\n")
+                .await
+                .unwrap();
+            let mut reply = [0; 1024];
+            assert!(conn.read(&mut reply).await.unwrap() > 0);
+            conn.write_all(unfinished.as_bytes()).await.unwrap();
+            let rest = timeout(IDLE * 2, conn.read_to_end(&mut Vec::new())).await;
+            assert!(rest.is_ok(), "connection stayed open after {unfinished:?}");
+        }
+        serving.abort();
     }
 }

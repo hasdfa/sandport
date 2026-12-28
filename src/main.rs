@@ -26,6 +26,7 @@ use axum_server::tls_rustls::{RustlsConfig, bind_rustls};
 use backend::docker;
 use clap::Parser;
 use config::{Args, Config};
+use hyper_util::rt::TokioTimer;
 use sandbox::Sandbox;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
@@ -166,6 +167,17 @@ fn save_json(path: &Path, data: &impl Serialize) -> Result<()> {
     file.persist(path).map_err(|e| e.error)?;
     std::fs::File::open(path.parent().unwrap())?.sync_all()?;
     Ok(())
+}
+
+// Hyper ignores its idle limits without a timer, so silent peers would hold descriptors forever.
+fn tune<A: axum_server::Address, T>(server: &mut axum_server::Server<A, T>) {
+    let http = server.http_builder();
+    http.http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(IDLE);
+    http.http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(IDLE);
 }
 
 fn main() -> io::Result<()> {
@@ -344,15 +356,13 @@ async fn serve(args: Args, key: String, database: String) -> io::Result<()> {
     let serving = async {
         if let (Some(cert), Some(key)) = (args.tls_cert, args.tls_key) {
             let tls = RustlsConfig::from_pem_file(cert, key).await?;
-            bind_rustls(args.listen, tls)
-                .handle(handle)
-                .serve(router.into_make_service())
-                .await
+            let mut server = bind_rustls(args.listen, tls).handle(handle);
+            tune(&mut server);
+            server.serve(router.into_make_service()).await
         } else {
-            axum_server::bind(args.listen)
-                .handle(handle)
-                .serve(router.into_make_service())
-                .await
+            let mut server = axum_server::bind(args.listen).handle(handle);
+            tune(&mut server);
+            server.serve(router.into_make_service()).await
         }
     };
     let result = tokio::select! {
