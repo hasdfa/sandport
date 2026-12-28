@@ -272,6 +272,7 @@ impl App {
         };
         let p = self.launch(&b, launch).await?;
         if let Some(ws) = socket {
+            p.sent.send_replace(0);
             let guard = p.stop.clone().drop_guard();
             return Ok(ws
                 .max_message_size(MAX_INPUT)

@@ -20,6 +20,8 @@ use tokio::{
 };
 
 const CHUNK: usize = 64 << 10;
+// A full socket buffer frees space in steps of several MiB, which take a slow client many seconds.
+const SLOW_CLIENT: Duration = Duration::from_secs(30);
 
 struct Cursor {
     stdout: u64,
@@ -143,10 +145,14 @@ impl Process {
 
     pub(super) async fn terminal(&self, socket: WebSocket) {
         let (mut writer, mut reader) = socket.split();
+        let input = |bytes: &[u8]| Control::Stdin {
+            data: STANDARD.encode(bytes),
+            close: false,
+        };
         let receive = async {
             while let Some(Ok(msg)) = reader.next().await {
                 let action = match msg {
-                    Message::Binary(bytes) => self.stdin(&bytes, false).await,
+                    Message::Binary(bytes) => input(&bytes),
                     Message::Text(text) => {
                         if let Ok(v) = serde_json::from_str::<Value>(&text)
                             && v["type"] == "resize"
@@ -157,15 +163,16 @@ impl Process {
                             if size.valid().is_err() {
                                 break;
                             }
-                            self.control(Control::Resize(size)).await
+                            Control::Resize(size)
                         } else {
-                            self.stdin(text.as_bytes(), false).await
+                            input(text.as_bytes())
                         }
                     }
                     Message::Ping(_) | Message::Pong(_) => continue,
                     Message::Close(_) => break,
                 };
-                if action.is_err() {
+                // The reply arrives behind queued output, which a slow client can hold up.
+                if self.deliver(action, SLOW_CLIENT).await.is_err() {
                     break;
                 }
             }
@@ -188,9 +195,10 @@ impl Process {
                     continue;
                 }
                 let send = writer.send(Message::Binary(bytes.into()));
-                if !matches!(timeout(Duration::from_secs(5), send).await, Ok(Ok(()))) {
+                if !matches!(timeout(SLOW_CLIENT, send).await, Ok(Ok(()))) {
                     break;
                 }
+                self.sent.send_replace(offset);
                 tokio::task::yield_now().await;
             }
         };
@@ -231,4 +239,53 @@ async fn stream_replays_offsets_then_observes_live_exit() {
     assert_eq!(v["exit_code"], 7);
     assert_eq!(v["stdout_offset"], 6);
     assert_eq!(v["stderr_offset"], 1);
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+    use crate::processes::tests::attach;
+    use axum::{Router, extract::WebSocketUpgrade, routing::get};
+    use std::sync::Arc;
+    use tokio::net::{TcpListener, TcpSocket, TcpStream};
+    use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message as Frame};
+
+    async fn connect(proc: Arc<Process>) -> WebSocketStream<TcpStream> {
+        proc.sent.send_replace(0);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/",
+            get(move |ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(move |socket| async move { proc.terminal(socket).await })
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let stream = socket.connect(address).await.unwrap();
+        client_async(format!("ws://{address}/"), stream)
+            .await
+            .unwrap()
+            .0
+    }
+
+    #[tokio::test]
+    async fn output_faster_than_the_client_reaches_it_complete() {
+        // 1000 events of 8 KiB, far more than the retained log and the socket buffers.
+        let data = STANDARD.encode([b'x'; 8192]);
+        let script = format!(
+            r#"yes '{{"Data":{{"stderr":false,"bytes":"{data}"}}}}' | head -n 1000
+            echo '{{"Exit":{{"code":0,"signal":null,"timed_out":false}}}}'"#
+        );
+        let mut socket = connect(attach(&script)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut received = 0;
+        while let Some(Ok(frame)) = socket.next().await {
+            if let Frame::Binary(bytes) = frame {
+                received += bytes.len();
+            }
+        }
+        assert_eq!(received, 1000 * 8192);
+    }
 }

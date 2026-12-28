@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 const MAX_RECORDS: usize = 16;
 const LOG_BYTES: usize = 256 << 10;
 const MAX_INPUT: usize = 64 << 10;
+const TERMINAL_BACKLOG: u64 = 128 << 10;
 static SHUTDOWN: LazyLock<CancellationToken> = LazyLock::new(CancellationToken::new);
 
 pub fn shutdown() {
@@ -145,6 +146,8 @@ struct Process {
     pty: bool,
     started_at: i64,
     record: watch::Sender<Record>,
+    // Stdout bytes the terminal socket has taken, or u64::MAX without one.
+    sent: watch::Sender<u64>,
     commands: mpsc::Sender<(Control, oneshot::Sender<Ack>)>,
     stop: CancellationToken,
 }
@@ -162,6 +165,10 @@ impl Process {
     }
 
     async fn control(&self, action: Control) -> Result<()> {
+        self.deliver(action, Duration::from_secs(5)).await
+    }
+
+    async fn deliver(&self, action: Control, limit: Duration) -> Result<()> {
         let activity = matches!(&action, Control::Stdin { data, .. } if !data.is_empty());
         let (tx, rx) = oneshot::channel();
         let unavailable = || {
@@ -174,7 +181,7 @@ impl Process {
         self.commands
             .try_send((action, tx))
             .map_err(|_| unavailable())?;
-        match timeout(Duration::from_secs(5), rx).await {
+        match timeout(limit, rx).await {
             Ok(Ok(Ack::Ok)) => (),
             Ok(Ok(Ack::UnsupportedEof)) => {
                 return Err(err(
@@ -234,9 +241,13 @@ impl Helper {
         mut commands: mpsc::Receiver<(Control, oneshot::Sender<Ack>)>,
     ) {
         let mut pending = None;
+        let mut sent = proc.sent.subscribe();
         let (code, signal, timed_out) = loop {
             // Buffered events spend no budget, so a flood of them could hold this thread.
             tokio::task::consume_budget().await;
+            // A terminal waits for its client, so output cannot outrun the retained log.
+            let end = proc.record.borrow().stdout.end;
+            let behind = end.saturating_sub(*sent.borrow_and_update()) > TERMINAL_BACKLOG;
             tokio::select! {
                 _ = proc.stop.cancelled() => break (137, Some(9), false),
                 _ = SHUTDOWN.cancelled() => break (137, Some(9), false),
@@ -250,7 +261,8 @@ impl Helper {
                     }
                     pending = Some(ack);
                 }
-                event = self.read() => match event {
+                _ = sent.changed(), if behind => {}
+                event = self.read(), if !behind => match event {
                     Ok(Event::Data { stderr, bytes }) => {
                         let Ok(bytes) = STANDARD.decode(bytes) else { break (125, None, false); };
                         proc.record.send_modify(|r| {
@@ -345,6 +357,7 @@ impl App {
             started_at: Utc::now().timestamp(),
             commands,
             record: watch::Sender::default(),
+            sent: watch::Sender::new(u64::MAX),
             stop: b.token.child_token(),
         });
         {
@@ -380,7 +393,7 @@ mod tests {
     use super::*;
 
     // A shell script stands in for the guest helper.
-    fn attach(script: &str) -> Arc<Process> {
+    pub(super) fn attach(script: &str) -> Arc<Process> {
         let mut child = tokio::process::Command::new("/bin/sh")
             .args(["-c", script])
             .kill_on_drop(true)
@@ -403,6 +416,7 @@ mod tests {
             pty: true,
             started_at: 1,
             record: Default::default(),
+            sent: watch::Sender::new(u64::MAX),
             commands,
             stop: CancellationToken::new(),
         });
