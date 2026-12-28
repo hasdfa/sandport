@@ -192,7 +192,7 @@ ONBUILD RUN touch /triggered
 
     // /lib is a link to usr/lib here. The check on layer paths must accept what BuildKit exports.
     let linked = format!(
-        "FROM debian:12-slim\nRUN test -L /lib && mkdir /lib/made && echo made > /lib/made/file\nCOPY {}/note /lib/note\n",
+        "FROM debian:12-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c\nRUN test -L /lib && mkdir /lib/made && echo made > /lib/made/file\nCOPY {}/note /lib/note\n",
         "d".repeat(120)
     );
     let linked = start_build(&s, "linked", &linked, 200).await;
