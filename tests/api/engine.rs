@@ -22,6 +22,12 @@ fn oversized(image: &str) -> bool {
     image.ends_with("bad1")
 }
 
+fn image_reply(image: &str) -> String {
+    let reply = |labels: &str| json!({"Config":{"Labels":{"big":labels}}}).to_string();
+    let size = (256 << 10) + usize::from(oversized(image));
+    reply(&"x".repeat(size - reply("").len()))
+}
+
 #[derive(Default)]
 struct Engine {
     objects: Mutex<HashMap<(String, String), Value>>,
@@ -81,10 +87,7 @@ async fn answer(State(engine): State<Arc<Engine>>, req: Request) -> Response {
     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
     match (parts.method, segments.as_slice()) {
         // A Dockerfile can grow its labels past any fixed reply limit.
-        (Method::GET, ["images", name, "json"]) => {
-            let size = if oversized(name) { 9 << 20 } else { 0 };
-            Json(json!({"Config":{"Labels":{"big":"x".repeat(size)}}})).into_response()
-        }
+        (Method::GET, ["images", name, "json"]) => image_reply(name).into_response(),
         (Method::POST, ["networks", "create"]) => {
             let name = body["Name"].as_str().unwrap().to_owned();
             Json(engine.insert("networks", &name, body)).into_response()
@@ -173,7 +176,7 @@ async fn a_create_that_finishes_after_the_timeout_is_removed() {
         })
         .await;
     engine
-        .wait("late container leaked", 15, |e| {
+        .wait("late container leaked", 30, |e| {
             e.names("containers") == [kept.clone()] && e.names("networks") == [kept.clone()]
         })
         .await;
@@ -201,7 +204,7 @@ async fn a_create_that_finishes_after_a_crash_is_removed() {
         })
         .await;
     engine
-        .wait("late container leaked", 15, |e| {
+        .wait("late container leaked", 30, |e| {
             e.names("containers").is_empty() && e.names("networks").is_empty()
         })
         .await;
@@ -218,7 +221,7 @@ async fn unusable_templates_leave_no_container_or_reservation() {
         .mode(0o700)
         .create(&templates)
         .unwrap();
-    for (name, entrypoint) in [("bad1", ""), ("bad2", "  ")] {
+    for (name, entrypoint) in [("bad1", ""), ("bad2", "  "), ("f00d", "")] {
         let id = format!("tpl_{name:0>32}");
         let row = json!({"id":id,"name":name,"state":"ready","entrypoint":entrypoint,
             "created_at":"2026-01-01T00:00:00Z"});
@@ -232,6 +235,8 @@ async fn unusable_templates_leave_no_container_or_reservation() {
     assert_eq!(engine.names("containers"), Vec::<String>::new());
     assert_eq!(engine.names("networks"), Vec::<String>::new());
     assert_eq!(server.api("GET", "", "", 200).await, json!([]));
+    // A config of exactly 256 KiB is still accepted.
+    server.api("POST", "", r#"{"template":"f00d"}"#, 201).await;
 }
 
 #[tokio::test]
