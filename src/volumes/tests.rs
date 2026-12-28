@@ -738,3 +738,16 @@ async fn live_mounts_never_use_a_plan_from_before_a_restore() {
     drop(mount.await.unwrap());
     assert!(planned(&app));
 }
+
+#[tokio::test(start_paused = true)]
+async fn trickling_uploads_have_a_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = futures_util::stream::unfold((), |()| async {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        Some((Ok::<_, std::io::Error>("x"), ()))
+    });
+    let req = Request::new(Body::from_stream(body));
+    let slow = writes::stage(req, dir.path(), FILE_LIMIT);
+    let slow = tokio::time::timeout(std::time::Duration::from_secs(7200), slow).await;
+    assert_eq!(slow.expect("upload never ended").unwrap_err().status, 408);
+}

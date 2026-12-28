@@ -3,7 +3,17 @@ use axum::http::HeaderMap;
 use rustix::fs::{RenameFlags, renameat_with};
 use std::time::{Duration, UNIX_EPOCH};
 
+// A 64 MiB file needs about 300 kbit/s to arrive in time.
+const DEADLINE: Duration = Duration::from_secs(1800);
+
+// An upload holds one of the server's few transfer slots, so a trickle must end too.
 pub(super) async fn stage(req: Request, dir: &Path, limit: u64) -> Result<NamedTempFile> {
+    tokio::time::timeout(DEADLINE, receive(req, dir, limit))
+        .await
+        .unwrap_or_else(|_| Err(err(408, "request_timeout", "Upload deadline exceeded")))
+}
+
+async fn receive(req: Request, dir: &Path, limit: u64) -> Result<NamedTempFile> {
     let too_large = || {
         err(
             413,

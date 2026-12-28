@@ -127,7 +127,7 @@ Each plan accepts up to 1 GiB across 10,000 paths with a 2 MiB JSON body limit. 
 - The server checks each hash and length on receipt and again before publishing the batch. A missing block returns 409. Complete the missing PUTs and retry. A mismatched block returns 400.
 - The API serializes commits and reads per volume. A repeated commit returns the original commit ID while it remains in history. Direct mount readers can observe individual file changes during a batch. A host crash can interrupt publication.
 - To bind a plan to a revision, include its `base_id` from `head_commit_id`. If the head moves, cancel the stale plan and start a new one. Use `GET …/files/upload` to list outstanding uploads and `DELETE …/files/upload/{uploadId}` to cancel.
-- Plans expire after one hour. Expired staging data is reclaimed on access. Each volume permits 16 pending plans and up to 2 GiB of reserved block data. The service admits 16 simultaneous binary upload requests. On 429, wait for `Retry-After` before retrying.
+- Plans expire after one hour. Expired staging data is reclaimed on access. Each volume permits 16 pending plans and up to 2 GiB of reserved block data. The service admits 16 simultaneous binary upload requests, each for up to 30 minutes. On 429, wait for `Retry-After` before retrying.
 
 ### 4. Mount a workspace and two folders
 
