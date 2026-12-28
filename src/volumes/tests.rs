@@ -1354,3 +1354,34 @@ fn a_file_deleted_during_a_commit_is_a_conflict() {
         "{codes:?}"
     );
 }
+
+#[tokio::test]
+async fn the_volume_list_does_not_wait_for_a_busy_volume() {
+    let (_temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    let _busy = store.lock("demo").await;
+    let list = Request::get("/v1/volumes").body(Body::empty()).unwrap();
+    let list = json_call(&store, list, 200);
+    let list = tokio::time::timeout(std::time::Duration::from_secs(5), list).await;
+    assert_eq!(
+        list.expect("list waits for a volume")["volumes"][0]["id"],
+        v.id
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_volume_list_survives_concurrent_deletion() {
+    let (_temp, store) = fixture();
+    let other = store.clone();
+    let churn = tokio::spawn(async move {
+        for _ in 0..60 {
+            other.create("demo", true).unwrap();
+            call(&other, request("DELETE", "", ""), 204).await;
+        }
+    });
+    while !churn.is_finished() {
+        let list = Request::get("/v1/volumes").body(Body::empty()).unwrap();
+        json_call(&store, list, 200).await;
+    }
+    churn.await.unwrap();
+}

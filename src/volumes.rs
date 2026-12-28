@@ -440,10 +440,17 @@ impl Volumes {
         let cursor = more.then(|| names.last().cloned()).flatten();
         let mut rows = Vec::new();
         for name in names.into_iter().skip(offset) {
-            let _guard = self.lock(&name).await;
             let store = self.clone();
+            // Do not lock. One busy volume would hold up the whole list.
             let row = tokio::task::spawn_blocking(move || {
-                store.lookup(&name)?.map(|v| v.summary(&name)).transpose()
+                let Some(volume) = store.lookup(&name)? else {
+                    return Ok(None);
+                };
+                let row = volume.summary(&name);
+                if row.is_err() && store.lookup(&name)?.is_none_or(|v| v.id != volume.id) {
+                    return Ok(None);
+                }
+                row.map(Some)
             })
             .await
             .map_err(|_| storage_error())??;
