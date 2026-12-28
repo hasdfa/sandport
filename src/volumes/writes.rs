@@ -284,9 +284,10 @@ impl<'a> Transaction<'a> {
             Undo::Remove(path, slot) => {
                 let (target, _pin) = locate(&path)?;
                 let staged = self.staging.path().join(slot);
+                let folder = fs::symlink_metadata(&staged)?.is_dir();
                 match rename_with(&staged, &target, RenameFlags::NOREPLACE) {
-                    // This replaces an empty folder and nothing else.
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists && staged.is_dir() => {
+                    // A folder can replace only an empty folder.
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists && folder => {
                         fs::rename(staged, target)
                     }
                     result => result,

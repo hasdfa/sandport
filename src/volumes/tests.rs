@@ -1174,6 +1174,14 @@ async fn rollback_keeps_what_a_guest_saved_meanwhile() {
             [Some("guest"), None],
         ),
         (
+            "remove a link to a folder",
+            request("DELETE", "/files?path=/note", ""),
+            true,
+            "note",
+            "note",
+            [Some("guest"), None],
+        ),
+        (
             "move, new source",
             request("POST", "/files/move", moving),
             true,
@@ -1193,7 +1201,9 @@ async fn rollback_keeps_what_a_guest_saved_meanwhile() {
         for name in ["note", "moved"] {
             let _ = fs::remove_file(v.root.join(name));
         }
-        if exists {
+        if case == "remove a link to a folder" {
+            symlink(v.parent(), v.root.join("note")).unwrap();
+        } else if exists {
             fs::write(v.root.join("note"), "old").unwrap();
         }
         let edit = v.parent().join("edit");
