@@ -200,6 +200,8 @@ fn save_json(path: &Path, data: &impl Serialize) -> Result<()> {
 // Accepted connections inherit the probes, which end a response to a client that vanished.
 fn listen(address: SocketAddr) -> io::Result<TcpListener> {
     let listener = TcpListener::bind(address)?;
+    // The standard library queues only 128 connections in musl builds.
+    rustix::net::listen(&listener, 1024)?;
     listener.set_nonblocking(true)?;
     preview::probe(&listener)?;
     Ok(listener)

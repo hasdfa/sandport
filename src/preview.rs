@@ -511,8 +511,7 @@ mod tests {
                 forward(&config, "127.0.0.1", guest.port(), req, slot).await
             }
         });
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
+        let listener = crate::listen(([127, 0, 0, 1], 0).into()).unwrap();
         let address = listener.local_addr().unwrap();
         let server = axum_server::from_tcp(listener).unwrap();
         tokio::spawn(server.serve(app.into_make_service()));
