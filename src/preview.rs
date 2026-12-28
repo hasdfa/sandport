@@ -41,6 +41,7 @@ use url::form_urlencoded;
 // One HTTP/2 connection can open 200 streams, so a large page load must fit or wait.
 const MAX_STREAMS: usize = 256;
 const SLOT_WAIT: Duration = Duration::from_secs(30);
+const MAX_QUERY_TOKENS: usize = 4;
 const LINGER: Duration = Duration::from_secs(5);
 const PROBE_AFTER: Duration = Duration::from_secs(60);
 const PROBE_EVERY: Duration = Duration::from_secs(30);
@@ -134,7 +135,10 @@ fn verify<'a>(config: &Config, b: &Sandbox, token: &'a str) -> Option<(u16, i64,
 pub fn authorized(config: &Config, b: &Sandbox, port: u16, req: &Request) -> bool {
     let valid = |token: &str| verify(config, b, token).is_some_and(|(signed, _, _)| signed == port);
     let query = req.uri().query().unwrap_or_default();
-    form_urlencoded::parse(query.as_bytes()).any(|(key, value)| key == "t" && valid(&value))
+    form_urlencoded::parse(query.as_bytes())
+        .filter(|(key, value)| key == "t" && TOKEN.is_match(value))
+        .take(MAX_QUERY_TOKENS)
+        .any(|(_, value)| valid(&value))
         || valid(field(req, "x-pt-token"))
         || valid(field(req, "x-pt-preview-token"))
 }
@@ -686,5 +690,35 @@ mod tests {
                 "http://127.0.0.1:8000/?t=17&z=3"
             );
         }
+    }
+
+    #[test]
+    fn only_a_few_query_tokens_are_checked() {
+        let config = Config::test(tempfile::tempdir().unwrap().path().to_owned());
+        let mut b = Sandbox::default();
+        let mut token = || {
+            let port = Exposure {
+                port: 8000,
+                ..Default::default()
+            };
+            expose(&config, &mut b, &port)["token"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let (valid, other) = (token(), token());
+        let forged = format!(
+            "t={}{}&",
+            &valid[..valid.len() - 64],
+            &other[other.len() - 64..]
+        );
+        let allowed = |decoys: String| {
+            let uri = format!("/preview/sbx/8000/?{decoys}t={valid}");
+            let req = Request::get(uri).body(Body::empty()).unwrap();
+            authorized(&config, &b, 8000, &req)
+        };
+        assert!(allowed("t=17&".repeat(50)));
+        assert!(allowed(forged.repeat(MAX_QUERY_TOKENS - 1)));
+        assert!(!allowed(forged.repeat(MAX_QUERY_TOKENS)));
     }
 }
