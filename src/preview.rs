@@ -5,6 +5,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, Version, header},
     response::Response,
 };
+use axum_server::{accept::Accept, tls_rustls::RustlsAcceptor};
 use chrono::Utc;
 use hmac::{Hmac, Mac};
 use hyper::{
@@ -14,11 +15,14 @@ use hyper::{
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo, TokioTimer},
+    server::conn::auto::upgrade::downcast,
 };
+use rustix::net::sockopt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::{
+    io::Cursor,
     net::SocketAddr,
     pin::{Pin, pin},
     sync::{Arc, LazyLock},
@@ -26,7 +30,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncWriteExt, copy, split},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy, split},
+    net::TcpStream,
     sync::{OwnedSemaphorePermit, Semaphore},
     time::timeout,
 };
@@ -36,6 +41,9 @@ use url::form_urlencoded;
 const MAX_STREAMS: usize = 256;
 const SLOT_WAIT: Duration = Duration::from_secs(30);
 const LINGER: Duration = Duration::from_secs(5);
+const PROBE_AFTER: Duration = Duration::from_secs(60);
+const PROBE_EVERY: Duration = Duration::from_secs(30);
+const PEER_LOST: Duration = Duration::from_secs(180);
 
 /// Bounds the open requests and WebSockets of one sandbox, not of the whole server.
 #[derive(Clone)]
@@ -147,6 +155,9 @@ pub fn revoke(config: &Config, b: &mut Sandbox, token: &str) -> Result<()> {
 static CLIENT: LazyLock<Client<HttpConnector, Body>> = LazyLock::new(|| {
     let mut connector = HttpConnector::new();
     connector.set_connect_timeout(Some(Duration::from_secs(5)));
+    connector.set_keepalive(Some(PROBE_AFTER));
+    connector.set_keepalive_interval(Some(PROBE_EVERY));
+    connector.set_tcp_user_timeout(Some(PEER_LOST));
     Client::builder(TokioExecutor::new())
         .pool_timer(TokioTimer::new())
         .pool_idle_timeout(Duration::from_secs(30))
@@ -283,9 +294,39 @@ impl hyper::body::Body for Held {
     }
 }
 
-async fn relay(guest: Upgraded, client: Upgraded) {
+type TlsClient = <RustlsAcceptor as Accept<TcpStream, ()>>::Stream;
+
+// A client that vanished sends no close, and would hold its slot until the guest ends.
+fn detect_loss(client: &TcpStream) -> rustix::io::Result<()> {
+    sockopt::set_socket_keepalive(client, true)?;
+    sockopt::set_tcp_keepidle(client, PROBE_AFTER)?;
+    sockopt::set_tcp_keepintvl(client, PROBE_EVERY)?;
+    sockopt::set_tcp_user_timeout(client, PEER_LOST.as_millis() as u32)
+}
+
+async fn relay_upgraded(guest: Upgraded, client: Upgraded) {
+    let client = match downcast::<TokioIo<TcpStream>>(client) {
+        Ok(parts) => {
+            let client = parts.io.into_inner();
+            let _ = detect_loss(&client);
+            return relay(guest, client, parts.read_buf).await;
+        }
+        Err(client) => client,
+    };
+    match downcast::<TokioIo<TlsClient>>(client) {
+        Ok(parts) => {
+            let client = parts.io.into_inner();
+            let _ = detect_loss(client.get_ref().0);
+            relay(guest, client, parts.read_buf).await;
+        }
+        Err(client) => relay(guest, TokioIo::new(client), Bytes::new()).await,
+    }
+}
+
+async fn relay(guest: Upgraded, client: impl AsyncRead + AsyncWrite, early: Bytes) {
     let (mut guest_read, mut guest_write) = split(TokioIo::new(guest));
-    let (mut client_read, mut client_write) = split(TokioIo::new(client));
+    let (client_read, mut client_write) = split(client);
+    let mut client_read = Cursor::new(early).chain(client_read);
     let mut up = pin!(async {
         let _ = copy(&mut client_read, &mut guest_write).await;
         let _ = guest_write.shutdown().await;
@@ -332,7 +373,7 @@ pub async fn forward(
         let upstream = hyper::upgrade::on(&mut response);
         tokio::spawn(async move {
             if let Ok((guest, client)) = tokio::try_join!(upstream, downstream) {
-                relay(guest, client).await;
+                relay_upgraded(guest, client).await;
             }
             drop(slot);
         });
@@ -354,10 +395,7 @@ pub async fn forward(
 mod tests {
     use super::*;
     use axum::Router;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpStream},
-    };
+    use tokio::net::TcpListener;
 
     #[test]
     fn private_http_only() {
@@ -483,11 +521,16 @@ mod tests {
 
     // A closed socket disappears or loses its inode, even while the peer keeps its end open.
     fn open_socket(local: SocketAddr, remote: SocketAddr) -> bool {
+        socket_timer(local, remote).is_some()
+    }
+
+    fn socket_timer(local: SocketAddr, remote: SocketAddr) -> Option<String> {
         let ends = [local, remote].map(|a| format!(":{:04X}", a.port()));
         let table = std::fs::read_to_string("/proc/self/net/tcp").unwrap();
-        table.lines().skip(1).any(|line| {
+        table.lines().skip(1).find_map(|line| {
             let row: Vec<_> = line.split_whitespace().collect();
-            row[1].ends_with(&ends[0]) && row[2].ends_with(&ends[1]) && row[9] != "0"
+            (row[1].ends_with(&ends[0]) && row[2].ends_with(&ends[1]) && row[9] != "0")
+                .then(|| row[5].to_owned())
         })
     }
 
@@ -598,5 +641,36 @@ mod tests {
         };
         let ((), slot) = tokio::join!(free, streams.slot());
         assert!(slot.is_ok());
+    }
+
+    #[tokio::test]
+    async fn relay_probes_both_peers_and_keeps_early_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let guest = listener.local_addr().unwrap();
+        let address = proxy(guest).await;
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let request = "GET /preview/sbx/1/ HTTP/1.1\r\nhost: x\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\nearly";
+        client.write_all(request.as_bytes()).await.unwrap();
+        let (mut upstream, relay) = listener.accept().await.unwrap();
+        head(&mut upstream).await;
+        let accept =
+            b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n";
+        upstream.write_all(accept).await.unwrap();
+        head(&mut client).await;
+        let mut early = [0; 5];
+        upstream.read_exact(&mut early).await.unwrap();
+        assert_eq!(&early, b"early");
+        // Timer 02 is keepalive. It stays off unless the socket asks for it.
+        for (local, remote) in [(relay, guest), (address, client.local_addr().unwrap())] {
+            let mut timer = String::new();
+            for _ in 0..30 {
+                timer = socket_timer(local, remote).unwrap();
+                if timer.starts_with("02:") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(timer.starts_with("02:"), "{local} to {remote}: {timer}");
+        }
     }
 }
