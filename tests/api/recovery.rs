@@ -522,7 +522,11 @@ async fn deletion_removes_folders_the_guest_made_read_only() {
 #[tokio::test]
 async fn deletion_survives_deeply_nested_guest_folders() {
     use rustix::fs::{Mode, OFlags, mkdirat, openat};
-    let dir = TempDir::new().unwrap();
+    // TempDir also deletes recursively, which would abort every test here if this one fails.
+    let dir = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
     let server = start(&dir).await;
     let sandbox = server.api("POST", "", "{}", 201).await;
     let id = sandbox["id"].as_str().unwrap();
@@ -535,6 +539,8 @@ async fn deletion_survives_deeply_nested_guest_folders() {
     }
     server.api("DELETE", &format!("/{id}"), "", 200).await;
     assert!(!path.exists());
+    drop(server);
+    fs::remove_dir_all(dir.path()).unwrap();
 }
 
 #[tokio::test]
