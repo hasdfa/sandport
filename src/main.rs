@@ -142,12 +142,17 @@ fn header<'a>(req: &'a Request, name: &str) -> &'a str {
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
 }
-async fn receive(body: Body) -> Result<Bytes> {
-    to_bytes(body, 2 << 20)
-        .await
-        .map_err(|_| err(413, "payload_too_large", "Maximum JSON size is 2 MiB"))
+fn body_error(e: axum::Error) -> ApiError {
+    let mut causes = std::iter::successors(Some(&e as &dyn std::error::Error), |e| e.source());
+    if causes.any(|e| e.is::<tokio::time::error::Elapsed>()) {
+        return err(408, "request_timeout", "The request body stopped arriving");
+    }
+    err(413, "payload_too_large", "Maximum JSON size is 2 MiB")
 }
-// A client can stall its body forever. Receive it before taking a claim or reservation.
+async fn receive(body: Body) -> Result<Bytes> {
+    to_bytes(body, 2 << 20).await.map_err(body_error)
+}
+// A slow client can take minutes to send its body. Receive it before taking a claim or reservation.
 async fn buffered(req: Request) -> Result<Request> {
     let (parts, body) = req.into_parts();
     Ok(Request::from_parts(parts, receive(body).await?.into()))

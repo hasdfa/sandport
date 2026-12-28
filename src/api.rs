@@ -241,6 +241,17 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn stalled_json_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path()).await;
+        let slow = app.dispatch(request(&app, "PUT", "/v1/volumes/data", stalled()));
+        assert_eq!(slow.await.unwrap_err().status, 408);
+        let large = Body::from(vec![b' '; (2 << 20) + 1]);
+        let large = app.dispatch(request(&app, "PUT", "/v1/volumes/data", large));
+        assert_eq!(large.await.unwrap_err().status, 413);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn silent_connections_are_closed() {
         let dir = tempfile::tempdir().unwrap();
         let handle = axum_server::Handle::<std::net::SocketAddr>::new();
