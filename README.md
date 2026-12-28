@@ -321,7 +321,7 @@ SANDPORT_TEST_DATABASE_URL="${TEST_MIGRATION_URL:?}" \
 cargo test --locked --no-run
 ```
 
-For each executable printed by the last command, run `unshare --user --map-root-user --mount --propagation private <test-executable> --test-threads=1 --ignored isolated_mount_lifecycle` for the binary unit tests or replace the filter with `isolated_live_mounts` for the API suite.
+For each executable printed by the last command, run `unshare --user --map-root-user --mount --propagation private <test-executable> --test-threads=1 --ignored isolated_mount` for the binary unit tests or replace the filter with `isolated_live_mounts` for the API suite.
 
 On a dedicated x86-64 test host with the required runtime installed, preload the pinned Python image for the gVisor or Kata API tests. Set `backend=kata` to test Kata.
 

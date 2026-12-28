@@ -1,8 +1,8 @@
 use crate::volumes::descriptor;
 use rustix::{
     fs::{
-        AtFlags, Dir, FileType, Mode, OFlags, chmod, fcntl_setfl, fstat, openat, renameat, statat,
-        unlinkat,
+        AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, chmod, fcntl_setfl, fstat, openat,
+        openat2, renameat, statat, unlinkat,
     },
     io::{Errno, retry_on_intr},
     mount::{
@@ -170,13 +170,15 @@ fn setup_root() -> io::Result<()> {
 const DEPTH: usize = 32;
 const PASSES: usize = 4;
 
-// Pin a folder without following links, then restore the owner access that a guest can remove.
+// Pin a folder without following links or entering a mount, then restore the owner access that a
+// guest can remove.
 fn unlock(parent: impl AsFd, name: &OsStr) -> rustix::io::Result<File> {
-    let dir = File::from(openat(
+    let dir = File::from(openat2(
         parent,
         name,
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
+        ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS | ResolveFlags::BENEATH,
     )?);
     let mode = Mode::from_raw_mode(fstat(&dir)?.st_mode);
     if !mode.contains(Mode::RWXU) {
@@ -285,7 +287,7 @@ impl Removal {
     }
 }
 
-/// Delete a private directory holding guest files. Fails with
+/// Delete a private directory holding guest files, without entering mounts. Fails with
 /// `DirectoryNotEmpty` if a guest keeps writing to it. What is left can be removed later.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
     remove_within(path, Duration::from_secs(10))
@@ -432,4 +434,27 @@ fn removal_tolerates_entries_that_vanish_or_change_type() {
             }
         }));
     }
+}
+
+#[test]
+#[ignore = "run in unshare --user --map-root-user --mount --propagation private"]
+fn isolated_mount_points_survive_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(outside.join("sub")).unwrap();
+    fs::write(outside.join("sub/file"), b"keep").unwrap();
+    fs::set_permissions(&outside, Permissions::from_mode(0o500)).unwrap();
+    let tree = dir.path().join("tree");
+    let point = tree.join("a/point");
+    fs::create_dir_all(&point).unwrap();
+    mount_bind(&outside, &point).unwrap();
+    let result = remove_tree(&tree);
+    unmount(&point, UnmountFlags::DETACH).unwrap();
+    assert!(result.is_err());
+    assert_eq!(fs::read(outside.join("sub/file")).unwrap(), b"keep");
+    assert_eq!(
+        outside.metadata().unwrap().permissions().mode() & 0o777,
+        0o500
+    );
+    remove_tree(&tree).unwrap();
 }
