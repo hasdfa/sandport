@@ -605,20 +605,26 @@ async fn retained_history_and_live_writes_never_share_file_data() {
     call(&store, request("GET", &path, ""), 404).await;
 }
 
+fn send(
+    app: &Arc<crate::App>,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> impl Future<Output = Response> + use<> {
+    let req = Request::builder()
+        .method(method)
+        .uri(format!("/v1/{path}"))
+        .header("authorization", format!("Bearer {}", app.config.key))
+        .body(Body::from(body.to_owned()))
+        .unwrap();
+    crate::api::route(axum::extract::State(app.clone()), req)
+}
+
 #[tokio::test]
 async fn volume_work_never_holds_admission() {
     let dir = tempfile::tempdir().unwrap();
     let app = crate::App::test(Config::test(dir.path().to_owned())).await;
     call(&app.volumes, request("PUT", "", ""), 201).await;
-    let send = |method: &str, path: &str, body: &str| {
-        let req = Request::builder()
-            .method(method)
-            .uri(format!("/v1/{path}"))
-            .header("authorization", format!("Bearer {}", app.config.key))
-            .body(Body::from(body.to_owned()))
-            .unwrap();
-        crate::api::route(axum::extract::State(app.clone()), req)
-    };
     let create = r#"{"volumes":{"/data":{"volume":"demo"}}}"#;
     // A long commit holds the volume. Nothing may reach the container engine before the test ends.
     let _commit = app.volumes.lock("demo").await;
@@ -629,10 +635,106 @@ async fn volume_work_never_holds_admission() {
         ("DELETE", "volumes/demo", ""),
     ] {
         let wait = std::time::Duration::from_millis(200);
-        let mut pending = std::pin::pin!(send(method, path, body));
+        let mut pending = std::pin::pin!(send(&app, method, path, body));
         assert!(tokio::time::timeout(wait, &mut pending).await.is_err());
         assert!(app.admission.try_lock().is_ok(), "{method} {path}");
     }
     // The volume stays unavailable to new sandboxes until its restore and deletion finish.
-    assert_eq!(send("POST", "sandboxes", create).await.status(), 409);
+    let refused = send(&app, "POST", "sandboxes", create).await;
+    assert_eq!(refused.status(), 409);
+    claimed(refused).await;
+}
+
+async fn claimed(response: Response) {
+    let body = to_bytes(response.into_body(), 8192).await.unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["code"], "volume_busy");
+    assert_eq!(body["error"], "Volume is being restored or deleted");
+}
+
+const RESTORE: &str = r#"{"to":"head"}"#;
+
+// Records belong to Docker, so this backend's creates stop at the first save and never reach an engine.
+async fn planning_app(dir: &tempfile::TempDir) -> Arc<crate::App> {
+    let mut config = Config::test(dir.path().to_owned());
+    config.backend = "gvisor".into();
+    let app = crate::App::test(config).await;
+    for name in ["demo", "slow"] {
+        let volume = send(&app, "PUT", &format!("volumes/{name}"), "").await;
+        assert_eq!(volume.status(), 201);
+    }
+    app
+}
+
+// Planning creates the subdirectory. A restored or new volume lacks it until the next plan.
+fn planned(app: &crate::App) -> bool {
+    let volume = app.volumes.lookup("demo").unwrap();
+    volume.is_some_and(|v| v.root.join("sub").is_dir())
+}
+
+#[tokio::test]
+async fn sandboxes_never_use_a_plan_from_before_a_restore_or_deletion() {
+    for (recreate, rounds, status) in [(false, 1, 500), (true, 1, 500), (false, 3, 409)] {
+        let dir = tempfile::tempdir().unwrap();
+        let app = planning_app(&dir).await;
+        let mut slow = app.volumes.lock("slow").await;
+        let body = r#"{"volumes":{"/a":{"volume":"demo","subdir":"/sub"},"/b":{"volume":"slow"}}}"#;
+        let create = tokio::spawn(send(&app, "POST", "sandboxes", body));
+        for _ in 0..rounds {
+            let wait = std::time::Duration::from_secs(5);
+            tokio::time::timeout(wait, async {
+                while !planned(&app) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("volume was not planned again");
+            if recreate {
+                // Without this marker, deletion has no Docker volume to remove.
+                fs::remove_file(app.volumes.dir.join("demo/.docker")).unwrap();
+                let deleted = send(&app, "DELETE", "volumes/demo", "").await;
+                assert_eq!(deleted.status(), 204);
+                let created = send(&app, "PUT", "volumes/demo", "").await;
+                assert_eq!(created.status(), 201);
+            } else {
+                let restored = send(&app, "POST", "volumes/demo/restore", RESTORE).await;
+                assert_eq!(restored.status(), 200);
+            }
+            assert!(!planned(&app));
+            // The create is first in line for the volume, then this test holds it again.
+            drop(slow);
+            slow = app.volumes.lock("slow").await;
+        }
+        drop(slow);
+        let response = create.await.unwrap();
+        assert_eq!(response.status(), status);
+        if status == 409 {
+            claimed(response).await;
+        } else {
+            assert!(planned(&app), "stale plan, recreate: {recreate}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_mounts_never_use_a_plan_from_before_a_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = planning_app(&dir).await;
+    let wait = std::time::Duration::from_millis(100);
+    // Admission is granted in order: the restore, this test, then the mount.
+    let first = app.admission.lock().await;
+    let restore = tokio::spawn(send(&app, "POST", "volumes/demo/restore", RESTORE));
+    tokio::time::sleep(wait).await;
+    let mut second = std::pin::pin!(app.admission.lock());
+    assert!(tokio::time::timeout(wait, &mut second).await.is_err());
+    let request = serde_json::from_value(json!({"volume":"demo","subdir":"/sub"})).unwrap();
+    let mut mount = std::pin::pin!(app.plan_mount("/drives/a", request));
+    assert!(tokio::time::timeout(wait, &mut mount).await.is_err());
+    assert!(planned(&app));
+    drop(first);
+    assert_eq!(restore.await.unwrap().status(), 200);
+    assert!(!planned(&app));
+    drop(second.await);
+    drop(mount.await.unwrap());
+    assert!(planned(&app));
 }

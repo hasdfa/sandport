@@ -44,8 +44,7 @@ struct App {
     boxes: Mutex<HashMap<String, Sandbox>>,
     // Reserve unique names and volume claims before doing slow backend work.
     admission: Mutex<()>,
-    // Volumes that are being restored or deleted.
-    claims: std::sync::Mutex<Vec<String>>,
+    claims: std::sync::Mutex<sandbox::Claims>,
     events: std::sync::atomic::AtomicU64,
     pool_changed: tokio::sync::Notify,
     lifecycle: TaskTracker,

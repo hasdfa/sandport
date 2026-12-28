@@ -25,7 +25,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::PathBuf,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
@@ -136,14 +139,39 @@ pub struct Sandbox {
 }
 type Boxes = HashMap<String, Sandbox>;
 
+pub(crate) const PLAN_ATTEMPTS: usize = 3;
+
+// Volumes that are being restored or deleted, and the unfinished mount plans that a new claim outdates.
+#[derive(Default)]
+pub(crate) struct Claims {
+    active: Vec<String>,
+    plans: Vec<Weak<Plan>>,
+}
+
+#[derive(Default)]
+pub(crate) struct Plan {
+    volumes: Vec<String>,
+    stale: AtomicBool,
+}
+
+impl Plan {
+    pub(crate) fn stale(&self) -> bool {
+        self.stale.load(Ordering::Relaxed)
+    }
+}
+
+pub(crate) fn volume_claimed() -> crate::ApiError {
+    err(409, "volume_busy", "Volume is being restored or deleted")
+}
+
 // Keeps new mounts away from a volume that is being restored or deleted.
 pub(crate) struct Claim(Arc<App>, String);
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        let mut claims = self.0.claims.lock().unwrap();
-        if let Some(i) = claims.iter().position(|name| *name == self.1) {
-            claims.swap_remove(i);
+        let active = &mut self.0.claims.lock().unwrap().active;
+        if let Some(i) = active.iter().position(|name| *name == self.1) {
+            active.swap_remove(i);
         }
     }
 }
@@ -393,10 +421,25 @@ impl App {
     }
 
     pub(crate) fn volume_free(&self, boxes: &Boxes, name: &str, shared: bool) -> Result<()> {
-        if busy(boxes, name, shared) || self.claims.lock().unwrap().iter().any(|v| v == name) {
+        if busy(boxes, name, shared) {
             return Err(err(409, "volume_busy", "Volume already mounted"));
         }
+        if self.claims.lock().unwrap().active.iter().any(|v| v == name) {
+            return Err(volume_claimed());
+        }
         Ok(())
+    }
+
+    // Call this before planning. Check the plan again under admission.
+    pub(crate) fn watch_volumes(&self, volumes: Vec<String>) -> Arc<Plan> {
+        let plan = Arc::new(Plan {
+            volumes,
+            ..Default::default()
+        });
+        let plans = &mut self.claims.lock().unwrap().plans;
+        plans.retain(|p| p.strong_count() > 0);
+        plans.push(Arc::downgrade(&plan));
+        plan
     }
 
     // Returns nothing when a sandbox uses the volume. Slow volume work must not hold admission.
@@ -405,7 +448,13 @@ impl App {
         if busy(&*self.boxes.lock().await, name, false) {
             return None;
         }
-        self.claims.lock().unwrap().push(name.to_owned());
+        let mut claims = self.claims.lock().unwrap();
+        for plan in claims.plans.iter().filter_map(Weak::upgrade) {
+            if plan.volumes.iter().any(|v| v == name) {
+                plan.stale.store(true, Ordering::Relaxed);
+            }
+        }
+        claims.active.push(name.to_owned());
         Some(Claim(self.clone(), name.to_owned()))
     }
 
@@ -543,7 +592,8 @@ impl App {
         if serde_json::to_vec(&env)?.len() > 96 << 10 {
             return Err(err(413, "invalid_env", "Environment too large"));
         }
-        let mut planned = input.volumes.is_empty().then(Default::default);
+        let mut attempts = 0..PLAN_ATTEMPTS;
+        let mut planned: Option<(_, Arc<Plan>)> = input.volumes.is_empty().then(Default::default);
         let (admission, tpl, mut mounts) = loop {
             let admission = self.admission.lock().await;
             let existing = if key.is_empty() {
@@ -605,12 +655,17 @@ impl App {
                     self.volume_free(&boxes, &m.volume, m.share == "node")?;
                 }
             }
-            if let Some(mounts) = planned.take() {
+            if let Some((mounts, plan)) = planned.take()
+                && !plan.stale()
+            {
                 break (admission, tpl, mounts);
             }
+            attempts.next().ok_or_else(volume_claimed)?;
+            let plan =
+                self.watch_volumes(input.volumes.values().map(|m| m.volume.clone()).collect());
             // Planning can wait for a long commit. Let other requests in, then check again.
             drop(admission);
-            planned = Some(self.volumes.mounts(&input.volumes).await?);
+            planned = Some((self.volumes.mounts(&input.volumes).await?, plan));
         };
         let sid = format!("sbx_{}", id());
         for v in &mut mounts.mounts {

@@ -1,7 +1,9 @@
 use crate::{
     App, Config, Result, Sandbox,
     backend::engine_command,
-    err, read_json, unsupported,
+    err, read_json,
+    sandbox::{PLAN_ATTEMPTS, volume_claimed},
+    unsupported,
     volumes::{self, MOUNT_LIMIT, MountRequest, Volumes},
 };
 use axum::{
@@ -27,7 +29,7 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, time::timeout};
+use tokio::{io::AsyncReadExt, sync::MutexGuard, time::timeout};
 
 fn unavailable() -> crate::ApiError {
     err(
@@ -299,6 +301,26 @@ impl App {
         Ok(Json(json!({"mounts":mounts})).into_response())
     }
 
+    pub(crate) async fn plan_mount(
+        &self,
+        path: &str,
+        m: MountRequest,
+    ) -> Result<(MutexGuard<'_, ()>, Value)> {
+        let (volume, shared) = (m.volume.clone(), m.share == "node");
+        let request = BTreeMap::from([(path.to_owned(), m)]);
+        for _ in 0..PLAN_ATTEMPTS {
+            let plan = self.watch_volumes(vec![volume.clone()]);
+            self.volume_free(&*self.boxes.lock().await, &volume, shared)?;
+            let mut planned = self.volumes.mounts(&request).await?;
+            let admission = self.admission.lock().await;
+            self.volume_free(&*self.boxes.lock().await, &volume, shared)?;
+            if !plan.stale() {
+                return Ok((admission, planned.mounts.pop().ok_or_else(missing)?));
+            }
+        }
+        Err(volume_claimed())
+    }
+
     pub async fn mount_route(&self, req: Request, sid: &str, encoded: &str) -> Result<Response> {
         let path = percent_decode_str(encoded)
             .decode_utf8()
@@ -352,15 +374,7 @@ impl App {
         if b.state != "running" {
             return Err(err(409, "sandbox_not_running", "Sandbox not running"));
         }
-        let (volume, shared) = (m.volume.clone(), m.share == "node");
-        self.volume_free(&*self.boxes.lock().await, &volume, shared)?;
-        let mut planned = self
-            .volumes
-            .mounts(&BTreeMap::from([(path.to_string(), m)]))
-            .await?;
-        let admission = self.admission.lock().await;
-        self.volume_free(&*self.boxes.lock().await, &volume, shared)?;
-        let mut record = planned.mounts.pop().ok_or_else(missing)?;
+        let (admission, mut record) = self.plan_mount(&path, m).await?;
         record["sandbox_id"] = sid.into();
         // Keep the reservation durable so a restart can finish an interrupted mount.
         b.mounts.push(record.clone());
