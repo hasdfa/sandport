@@ -17,6 +17,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto::upgrade::downcast,
 };
+use regex::Regex;
 use rustix::net::sockopt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -164,19 +165,17 @@ static CLIENT: LazyLock<Client<HttpConnector, Body>> = LazyLock::new(|| {
         .build(connector)
 });
 
-// Guest apps use `t` too, so only values with the shape of a token are ours.
-fn is_token(value: &str) -> bool {
-    value
-        .rsplit_once('.')
-        .is_some_and(|(payload, mac)| mac.len() == 64 && payload.split('.').count() == 3)
-}
+// Guest apps use `t` too, so only values that contain a token are ours.
+static TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[0-9]+\.[0-9]+\.[^.]+\.[0-9a-f]{64}").unwrap());
 
 fn target(uri: &Uri, ip: &str, port: u16) -> Option<Uri> {
     let address = SocketAddr::new(ip.parse().ok()?, port);
     let rest = uri.path().splitn(5, '/').nth(4).unwrap_or_default();
     let mut dest = format!("http://{address}/{rest}");
     let query = uri.query().unwrap_or_default().split('&').filter(|pair| {
-        !form_urlencoded::parse(pair.as_bytes()).any(|(key, value)| key == "t" && is_token(&value))
+        !form_urlencoded::parse(pair.as_bytes())
+            .any(|(key, value)| key == "t" && TOKEN.is_match(&value))
     });
     let query = query.collect::<Vec<_>>().join("&");
     if !query.is_empty() {
@@ -671,6 +670,21 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             assert!(timer.starts_with("02:"), "{local} to {remote}: {timer}");
+        }
+    }
+
+    #[test]
+    fn token_with_extra_text_never_reaches_the_guest() {
+        let token = sign("key", "sbx_demo", "marker", 8000, 2_000_000_000, &id());
+        for value in ["{}x", "{}%20", "{};a=1", "x{}", "%20{}"] {
+            let value = value.replace("{}", &token);
+            let uri = format!("/preview/sbx_demo/8000/?t={value}&t=17&z=3")
+                .parse()
+                .unwrap();
+            assert_eq!(
+                target(&uri, "127.0.0.1", 8000).unwrap(),
+                "http://127.0.0.1:8000/?t=17&z=3"
+            );
         }
     }
 }
