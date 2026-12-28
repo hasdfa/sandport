@@ -1,9 +1,31 @@
 use super::*;
-use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::fs::{CWD, RenameFlags, renameat_with, syncfs};
 use std::os::unix::fs::symlink;
 
 const ENTRY_LIMIT: usize = 200_000;
 const KEEP_COMMITS: usize = 32;
+const FLUSH_EACH: usize = 32;
+
+// Save new files before anything refers to them. Flushing a few files one by one avoids waiting
+// for other tenants' data. A large batch is much faster with one flush of the file system.
+#[derive(Default)]
+pub(super) struct Flush(usize);
+
+impl Flush {
+    pub(super) fn add(&mut self, file: &File) -> io::Result<()> {
+        self.0 += 1;
+        if self.0 <= FLUSH_EACH {
+            file.sync_all()?;
+        }
+        Ok(())
+    }
+    pub(super) fn finish(self, dir: &Path) -> io::Result<()> {
+        if self.0 > FLUSH_EACH {
+            syncfs(File::open(dir)?)?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 struct Usage {
@@ -313,6 +335,7 @@ fn copy_tree(
     let mut versions = Versions::new();
     let mut dirs = Vec::new();
     let mut size = 0u64;
+    let mut flush = Flush::default();
     let totals = walk(root, |dir, name, sub, meta| {
         let target = dest.join(sub);
         if meta.is_dir() {
@@ -357,6 +380,7 @@ fn copy_tree(
                 }
                 dst.set_permissions(Permissions::from_mode(meta.mode() & 0o777))?;
                 dst.set_modified(meta.modified()?)?;
+                flush.add(&dst)?;
             }
             versions.insert(path, stamp);
         } else {
@@ -380,6 +404,7 @@ fn copy_tree(
         dir.set_permissions(Permissions::from_mode(mode))?;
         dir.set_modified(modified)?;
     }
+    flush.finish(dest)?;
     Ok((totals, versions))
 }
 

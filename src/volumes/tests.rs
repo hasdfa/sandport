@@ -881,3 +881,47 @@ async fn an_interrupted_upload_cleanup_does_not_block_later_batches() {
     call(&store, request("GET", "/files/upload", ""), 200).await;
     assert!(!half.exists());
 }
+
+// Bytes that a host crash would lose, or None if the kernel cannot tell.
+fn unsaved(path: &Path) -> Option<u64> {
+    let file = File::open(path).unwrap();
+    let range = [0u64; 2];
+    let mut stat = [0u64; 5];
+    // SAFETY: cachestat reads two and writes five u64 values, matching both arrays.
+    let done =
+        unsafe { libc::syscall(451, file.as_raw_fd(), range.as_ptr(), stat.as_mut_ptr(), 0) };
+    (done == 0).then_some(stat[1] + stat[2])
+}
+
+#[tokio::test]
+async fn acknowledged_writes_and_history_are_on_disk() {
+    let (_temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    assert_eq!(unsaved(&v.parent().join("id")).unwrap_or(0), 0);
+    let note = "/files/content?path=/note&overwrite=true";
+    let saved = json_call(&store, request("PUT", note, vec![7; 1 << 20]), 201).await;
+    let commit = v.parent().join(saved["commit_id"].as_str().unwrap());
+    for path in [v.root.join("note"), commit.join("files/note")] {
+        assert_eq!(unsaved(&path).unwrap_or(0), 0, "{}", path.display());
+    }
+    let sha = hex::encode(Sha256::digest("block"));
+    let files: Vec<_> = (0..100)
+        .map(|i| json!({"path":format!("/many/{i}"),"size":5,"blocks":[sha]}))
+        .collect();
+    let plan = json!({ "files": files }).to_string();
+    let plan = json_call(&store, request("POST", "/files/upload", plan), 200).await;
+    let url = format!("/files/upload/{}", plan["upload_id"].as_str().unwrap());
+    call(
+        &store,
+        request("PUT", &format!("{url}/blocks/{sha}"), "block"),
+        204,
+    )
+    .await;
+    let saved = json_call(&store, request("POST", &format!("{url}/commit"), ""), 200).await;
+    let commit = v.parent().join(saved["commit_id"].as_str().unwrap());
+    for i in 0..100 {
+        for root in [&v.root, &commit.join("files")] {
+            assert_eq!(unsaved(&root.join(format!("many/{i}"))).unwrap_or(0), 0);
+        }
+    }
+}

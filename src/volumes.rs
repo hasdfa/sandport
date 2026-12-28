@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, Metadata, Permissions},
-    io::{self, ErrorKind, Seek, SeekFrom},
+    io::{self, ErrorKind, Seek, SeekFrom, Write},
     os::{
         fd::AsRawFd,
         unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
@@ -289,9 +289,14 @@ impl Volumes {
         fs::create_dir(&root)?;
         // The guest UID can differ from the service UID. Only the inner directory is mounted.
         fs::set_permissions(&root, Permissions::from_mode(0o777))?;
-        fs::write(temp.path().join("id"), &id)?;
+        let save = |name: &str, data: &[u8]| {
+            let mut file = File::create_new(temp.path().join(name))?;
+            file.write_all(data)?;
+            file.sync_all()
+        };
+        save("id", id.as_bytes())?;
         if block {
-            fs::write(temp.path().join("block"), [])?;
+            save("block", &[])?;
         }
         let mut volume = Volume {
             id,
@@ -302,6 +307,7 @@ impl Volumes {
         volume.record("init", 0, 0, None)?;
         let parent = self.dir.join(name);
         fs::rename(temp.path(), &parent)?;
+        File::open(&self.dir)?.sync_all()?;
         volume.root = parent.join(&volume.id);
         Ok(volume)
     }

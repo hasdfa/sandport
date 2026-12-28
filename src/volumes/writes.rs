@@ -272,6 +272,8 @@ impl Volume {
         matches_version(headers, old.as_ref())?;
         let replaced = check_target(&self.root, path, overwrite)?;
         self.check_quota(size, replaced)?;
+        // The old contents are gone once this file replaces them.
+        temp.as_file().sync_all()?;
         let mut tx = Transaction::new(self)?;
         tx.put(path, temp, overwrite)?;
         let meta = metadata(&self.root, path)?.ok_or_else(storage_error)?;
