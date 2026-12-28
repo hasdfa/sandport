@@ -105,6 +105,10 @@ case "$1" in
             printf '%064d\n' 2
         else
             /bin/cat > env
+            if [ "$(/usr/bin/wc -L < env)" -gt 65535 ]; then
+                echo "docker: --env-file: invalid env file (/dev/stdin): bufio.Scanner: token too long" >&2
+                exit 125
+            fi
             echo created > state
         fi ;;
     inspect)
@@ -1410,6 +1414,72 @@ async fn a_lost_create_keeps_neither_its_volume_nor_its_key() {
     let (status, row) = server.create("same-request", body).await;
     assert_eq!(status, 201, "{row}");
     assert_eq!(row["name"], "mine");
+}
+
+async fn two_slots(dir: &TempDir) -> Server {
+    fixture(dir, "gvisor");
+    Server::start_with(dir, "gvisor", |cmd| {
+        configure(cmd, dir, "gvisor");
+        cmd.args(["--max-sandboxes", "2"]);
+    })
+    .await
+}
+
+fn large_variable() -> String {
+    json!({"env":{"LARGE":"x".repeat(70 << 10)}}).to_string()
+}
+
+#[tokio::test]
+async fn a_variable_the_cli_cannot_read_takes_no_slot() {
+    let dir = TempDir::new().unwrap();
+    let server = two_slots(&dir).await;
+    let absent = dir.path().join("absent");
+    fs::write(&absent, "").unwrap();
+    let mut refusals = Vec::new();
+    for _ in 0..2 {
+        let request = server.request("POST", "");
+        refusals.push(server.send(request, large_variable()).await.status());
+    }
+    fs::remove_file(absent).unwrap();
+    server.api("POST", "", "{}", 201).await;
+    assert_eq!(refusals, [413, 413]);
+    // The longest line that fits the CLI's buffer together with its line break.
+    let longest = json!({"env":{"A":"x".repeat(65_533)}}).to_string();
+    server.api("POST", "", &longest, 201).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a static binary, Docker and alpine:3.22"]
+async fn docker_reads_or_refuses_a_large_variable() {
+    // The Engine API has no line limit. The CLI does.
+    for (cli, status) in [("0", 201), ("1", 413)] {
+        let dir = TempDir::new().unwrap();
+        let server = Server::start_with(&dir, "docker", |cmd| {
+            cmd.env("SANDPORT_DOCKER_CLI", cli);
+        })
+        .await;
+        let row = server.api("POST", "", &large_variable(), status).await;
+        if status == 413 {
+            assert_eq!(row["code"], "invalid_env");
+            // One byte less than the limit, on the real CLI.
+            let fits = json!({"env":{"A":"x".repeat(65_533)}}).to_string();
+            let row = server.api("POST", "", &fits, 201).await;
+            server
+                .api(
+                    "DELETE",
+                    &format!("/{}", row["id"].as_str().unwrap()),
+                    "",
+                    200,
+                )
+                .await;
+            continue;
+        }
+        let path = format!("/{}", row["id"].as_str().unwrap());
+        let body = r#"{"cmd":"printenv LARGE | wc -c"}"#;
+        let output = server.api("POST", &format!("{path}/exec"), body, 200).await;
+        server.api("DELETE", &path, "", 200).await;
+        assert_eq!(output["result"]["stdout"], "71681\n", "{output}");
+    }
 }
 
 // Sandport tells a refusal from a lost daemon by the engine's own words, so check them on a real one.

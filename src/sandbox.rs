@@ -35,6 +35,8 @@ use tokio_util::sync::CancellationToken;
 
 // How long the engine may still finish a create whose reply was lost.
 const LATE_CREATE_MS: i64 = 120_000;
+// The CLI reads each line of its environment file, with the line break, into a buffer of this size.
+const ENV_LINE: usize = 64 << 10;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -666,6 +668,16 @@ impl App {
                         "Previous attempt is being reconciled",
                     ));
                 }
+        if !local
+            && !crate::backend::http::direct()
+            && env.iter().any(|(k, v)| k.len() + v.len() + 2 > ENV_LINE)
+        {
+            return Err(err(
+                413,
+                "invalid_env",
+                "NAME=value can have at most 65535 bytes for each variable on this backend",
+            ));
+        }
                 let mut view = old.view(c);
                 view["replayed"] = true.into();
                 return Ok(Json(view).into_response());
