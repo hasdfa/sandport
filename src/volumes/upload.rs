@@ -155,6 +155,11 @@ impl Volume {
             if !entry.file_name().to_str().is_some_and(valid_upload) {
                 continue;
             }
+            // A crash can interrupt the removal of an upload after its reservation is gone.
+            if !entry.path().join("reservation.json").try_exists()? {
+                fs::remove_dir_all(entry.path())?;
+                continue;
+            }
             let info: Reservation = read(&entry.path(), "reservation.json")?;
             if info.expires_at <= Utc::now() {
                 fs::remove_dir_all(entry.path())?;

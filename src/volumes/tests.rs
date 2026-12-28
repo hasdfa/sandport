@@ -867,3 +867,17 @@ async fn restart_reclaims_work_interrupted_by_a_crash() {
     );
     assert_eq!(note.await, "keep");
 }
+
+#[tokio::test]
+async fn an_interrupted_upload_cleanup_does_not_block_later_batches() {
+    let (_temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    // A crash can stop directory removal after reservation.json is gone.
+    let half = v.parent().join(format!("upl_{}", id()));
+    fs::create_dir(&half).unwrap();
+    fs::write(half.join("0".repeat(64)), "block").unwrap();
+    let plan = r#"{"files":[{"path":"/empty","size":0,"blocks":[]}]}"#;
+    call(&store, request("POST", "/files/upload", plan), 200).await;
+    call(&store, request("GET", "/files/upload", ""), 200).await;
+    assert!(!half.exists());
+}
