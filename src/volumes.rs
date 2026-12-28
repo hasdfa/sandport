@@ -236,6 +236,8 @@ impl Volumes {
             transfers: Arc::new(Semaphore::new(16)),
             quota: c.volume_quota,
         };
+        // Start the thread now, where a failure to do so stops the server at once.
+        LazyLock::force(&REAPER);
         for path in volumes.leftovers()? {
             let _ = REAPER.send(path);
         }
