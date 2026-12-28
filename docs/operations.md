@@ -164,7 +164,7 @@ sandport verify-backup ./snapshot.tar &&
 sandport restore ./snapshot.tar --data ./restore-drill
 ```
 
-Store the unencrypted archive privately off-host. It includes portable SQLite metadata, workspaces under the data directory, volume contents and history, and template records. It can contain secrets. Verification detects corruption. Restore only trusted archives. Symlinks and special files block backup. Review numeric ownership after a non-root restore.
+Store the unencrypted archive privately off-host. It includes portable SQLite metadata, workspaces under the data directory, volume contents and history, and template records. It can contain secrets. Verification detects corruption. Restore only trusted archives. Symlinks and special files block backup. So does a path of 4096 bytes or more, or more than 256 levels deep, counted from the data directory. Guests can create such paths in volumes. The error names the path. Shorten or remove it and retry. Review numeric ownership after a non-root restore.
 
 **Container images, writable layers and live mounts are excluded.** Keep independent copies of images and durable guest data. After host loss, reload images and provision replacement containers on restored volumes. Never run two copies against the same resources.
 

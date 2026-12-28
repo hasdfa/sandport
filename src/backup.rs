@@ -60,9 +60,10 @@ impl<T: Read> Read for Checked<T> {
 
 fn append<W: Write>(tar: &mut Builder<W>, parent: &File, path: &Path) -> io::Result<()> {
     if path.as_os_str().len() >= 4096 || path.components().count() > 256 {
-        return Err(Error::other(
-            "Backup path exceeds the supported length or depth",
-        ));
+        return Err(Error::other(format!(
+            "Backup path exceeds the supported length or depth: {}",
+            path.display()
+        )));
     }
     let file: File = openat(
         parent,
@@ -387,6 +388,16 @@ mod tests {
         let root = File::open(&dest).unwrap();
         let file = openat(&root, &path, OFlags::RDONLY, Mode::empty()).unwrap();
         assert_eq!(io::read_to_string(File::from(file)).unwrap(), "deep");
+    }
+
+    #[test]
+    fn backup_names_a_path_that_is_too_deep() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let path = format!("volumes{}", "/d".repeat(256));
+        fs::create_dir_all(src.join(&path)).unwrap();
+        let err = create(&src, &dir.path().join("snapshot.tar")).unwrap_err();
+        assert!(err.to_string().ends_with(&format!("depth: {path}")));
     }
 
     #[test]
