@@ -365,7 +365,8 @@ mod tests {
             let mut reply = [0; 1024];
             assert!(conn.read(&mut reply).await.unwrap() > 0);
             conn.write_all(unfinished.as_bytes()).await.unwrap();
-            let rest = timeout(IDLE * 2, conn.read_to_end(&mut Vec::new())).await;
+            // The paused clock can first jump to the previous request's timer, then wait for the new one.
+            let rest = timeout(IDLE * 3, conn.read_to_end(&mut Vec::new())).await;
             assert!(rest.is_ok(), "connection stayed open after {unfinished:?}");
         }
         serving.abort();
