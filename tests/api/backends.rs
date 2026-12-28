@@ -1,7 +1,7 @@
 use super::{
     Server, command,
     isolation::{failed, start_build},
-    operator::template,
+    operator::{template, upload},
 };
 use futures_util::FutureExt;
 use serde_json::{Value, json};
@@ -66,8 +66,23 @@ case "$1" in
             test "$2" != rm
             echo 0123456789ab
         fi ;;
-    network) : ;;
-    ps) if [ -e leftover ]; then /bin/cat leftover; fi ;;
+    network)
+        if [ -e leftover_network ]; then
+            case "$2" in
+                ls) /bin/cat leftover_network ;;
+                rm) /bin/rm leftover_network ;;
+            esac
+        fi ;;
+    ps)
+        case "$*" in
+            *ancestor=*)
+                if [ -e used ]; then
+                    : > checking
+                    while [ -e slow_check ]; do /bin/sleep 0.1; done
+                    echo 0123456789ab
+                fi ;;
+            *) if [ -e leftover ]; then /bin/cat leftover; fi ;;
+        esac ;;
     rm)
         test ! -e stuck
         if [ "$MODE" = gvisor ]; then /bin/rm -f leftover; fi
@@ -268,7 +283,7 @@ async fn server_with_template(dir: &TempDir, state: &str) -> (Server, String) {
     .unwrap();
     let server = Server::start_with(dir, "gvisor", |cmd| {
         configure(cmd, dir, "gvisor");
-        cmd.arg("--builds");
+        cmd.args(["--builds", "--internet", "--sandbox-dns", "1.1.1.1"]);
     })
     .await;
     (server, hex)
@@ -319,6 +334,18 @@ async fn a_builder_created_after_a_lost_reply_is_removed() {
     // Docker finishes the create after the build has already failed.
     fs::remove_file(late).unwrap();
     wait_until("late builder removed", async || calls().contains("rm -fv ")).await;
+}
+
+#[tokio::test]
+async fn a_build_that_never_started_needs_no_cleanup() {
+    let dir = TempDir::new().unwrap();
+    let (server, _) = server_with_template(&dir, "ready").await;
+    let context = upload(&server, vec![0x1f, 0x8b]).await;
+    let body = json!({"name":"broken","context_s3_key":context});
+    let build = template(&server, "POST", "/from-build", &body, 200).await;
+    failed(&server, &build).await;
+    let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert!(!calls.contains("sandport-build-"), "{calls}");
 }
 
 #[tokio::test]
