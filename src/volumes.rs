@@ -558,6 +558,7 @@ impl Volumes {
             // Remove the name before asynchronous garbage collection can be interrupted.
             let trash = Scratch::new(&self.dir)?;
             fs::rename(volume.parent(), trash.path().join("deleted"))?;
+            File::open(&self.dir)?.sync_all()?;
             tokio::task::spawn_blocking(move || remove_tree(trash.path()))
                 .await
                 .map_err(|_| storage_error())??;
