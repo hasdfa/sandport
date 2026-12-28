@@ -15,7 +15,7 @@ A block workspace is an ordinary local directory with one sandbox attachment at 
 
 ## Find a volume
 
-Sandport supports authenticated `GET /v1/volumes?limit=50` on Docker, gVisor and Podman. The response has a `volumes` array ordered by name, including detached volumes. Pass the returned `next_cursor` as `before` until the cursor is null. The default limit is 50 and the maximum is 200. The list reads metadata only. Fetch an individual volume for current usage.
+Sandport supports authenticated `GET /v1/volumes?limit=50` on Docker, gVisor, Kata and Podman. The response has a `volumes` array ordered by name, including detached volumes. Pass the returned `next_cursor` as `before` until the cursor is null. The default limit is 50 and the maximum is 200. The list reads metadata only. Fetch an individual volume for current usage.
 
 The [optional dashboard](../dashboard/README.md) uses `?paginated=true&limit=50&offset=0` for numbered pages with `rows`, `total` and `has_more`. The v1.0.0 server supports lookup by name. On that version the dashboard discovers names from sandbox mounts, and you can enter the name of a detached volume directly.
 
@@ -86,7 +86,7 @@ Other Files operations use the same named volume URL. For example, with `drive` 
 
 | Operation | Request | Notes |
 | --- | --- | --- |
-| List | `GET /files?path=/users&recursive=true&limit=100` | Pass the URL-encoded `next_cursor` back as `cursor` for the next page. Maximum 10,000 entries per page. |
+| List | `GET /files?path=/users&recursive=true&limit=100` | Pass the URL-encoded `next_cursor` back as `cursor` until it is null. A page can be short if a guest deletes files meanwhile. Maximum 10,000 entries per page. |
 | Create a folder | `POST /files/folder` | Send `{"path":"/project/notes"}`. Missing parents are created. |
 | Move | `POST /files/move` | Send `{"src":"/project/notes","dst":"/project/archive","overwrite":false}`. |
 | Remove | `DELETE /files?path=/project/archive` | Add `recursive=true` to remove a nonempty directory. |
@@ -125,9 +125,9 @@ volume_api "$drive/files/usage?path=/project" | jq -e '.bytes==1048579 and .file
 Each plan accepts up to 1 GiB across 10,000 paths with a 2 MiB JSON body limit. Use lowercase SHA-256, 1 MiB raw blocks and a final block of at most 1 MiB. Duplicate hashes within the plan need only one upload. A zero-byte file takes an empty array of blocks.
 
 - The server checks each hash and length on receipt and again before publishing the batch. A missing block returns 409. Complete the missing PUTs and retry. A mismatched block returns 400.
-- The API serializes commits and reads per volume. A repeated commit returns the original commit ID while it remains in history. Direct mount readers can observe individual file changes during a batch. A host crash can interrupt publication.
+- The API serializes commits and reads per volume. One busy volume does not delay others or the volume list. A repeated commit returns the original commit ID while it remains in history. Direct mount readers can observe individual file changes during a batch. A host crash can interrupt publication.
 - To bind a plan to a revision, include its `base_id` from `head_commit_id`. If the head moves, cancel the stale plan and start a new one. Use `GET …/files/upload` to list outstanding uploads and `DELETE …/files/upload/{uploadId}` to cancel.
-- Plans expire after one hour. Expired staging data is reclaimed on access. Each volume permits 16 pending plans and up to 2 GiB of reserved block data. The service admits 16 simultaneous binary upload requests, each for up to 30 minutes. On 429, wait for `Retry-After` before retrying.
+- Plans expire after one hour. Expired staging data is reclaimed on access. Each volume permits 16 pending plans and up to 2 GiB of reserved block data. The service admits 16 simultaneous binary upload requests, each for up to 30 minutes. A longer upload, or one that sends nothing for 120 seconds, returns `408 request_timeout`. On 429, wait for `Retry-After` before retrying.
 
 ### 4. Mount a workspace and two folders
 
@@ -156,7 +156,7 @@ Each sandbox can mount up to 32 targets. Docker needs support for `volume-subpat
 
 ### 5. Restore only the disposable drive and clean up
 
-Restoring replaces the whole live tree. In this example the batch files disappear and the original note returns. An attached volume returns 409 on restore or deletion, even when its sandbox is stopped. Deleting a volume removes its local history and staged uploads.
+Restoring replaces the whole live tree. In this example the batch files disappear and the original note returns. An attached volume returns 409 on restore or deletion, even when its sandbox is stopped. While a restore or deletion runs, creating a sandbox with that volume or mounting it returns `409 volume_busy`. Deleting a volume removes its local history and staged uploads. If a leftover process still writes to it, Sandport frees the name after about ten seconds and removes the rest in the background.
 
 ```bash
 volume_api "$drive/commits?limit=5" | jq '.commits[] | {id,created_at,kind}'
@@ -187,7 +187,7 @@ sid=
 
 ## History, storage and recovery
 
-- Sandport keeps the 32 newest local commits, including creation until it ages out. API writes capture a snapshot of the live tree. Changes through a mount are visible immediately and enter history on the next successful API commit. Pause writers before relying on a consistent snapshot. Concurrent guest changes can interrupt a commit.
+- Sandport keeps the 32 newest local commits, including creation until it ages out. API writes capture a snapshot of the live tree. Changes through a mount are visible immediately and enter history on the next successful API commit. Pause writers before relying on a consistent snapshot. If a guest changes a file while it is copied, the commit returns `409 file_changed`. Retry it.
 - Snapshots reuse unchanged files from previous snapshots. Each commit walks the tree. Use batches for many small files. Special files such as sockets can prevent a snapshot. History requires readable files and has a limit of 200,000 entries and 64 MiB of path names. Restores use local file copies and do not preserve guest ownership.
 - `GET /v1/volumes/{name}` reports live logical bytes, regular-file count and the latest API commit. Use `GET …/usage` for current totals or `GET …/files/usage?path=/project` for one folder. Check `too_large` or `complete` before treating a capped scan as exact.
 - `--volume-quota` is a byte limit per volume for API writes. The default is zero, which disables it. A write over the limit returns 403 with `quota_exceeded`. Guest writes, history, staging and filesystem overhead also use host space. Use filesystem quotas and monitor free disk space separately.
