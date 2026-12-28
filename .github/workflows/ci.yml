@@ -65,7 +65,12 @@ jobs:
           # The migration test runs local sandboxes, which need user namespaces.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           psql "$SERVER" -c 'CREATE DATABASE store' -c 'CREATE DATABASE migration'
-          SANDPORT_TEST_POSTGRES_EMPTY_URL="$SERVER/store?sslmode=disable" \
-            cargo test --locked --target "$TARGET" --bin sandport -- --ignored exclusive_postgres_session
-          SANDPORT_TEST_DATABASE_URL="$SERVER/migration?sslmode=disable" \
-            cargo test --locked --target "$TARGET" --test api -- --ignored sqlite_to_postgres
+          export SANDPORT_TEST_POSTGRES_EMPTY_URL="$SERVER/store?sslmode=disable"
+          export SANDPORT_TEST_DATABASE_URL="$SERVER/migration?sslmode=disable"
+          run_stored() {
+            tests=(cargo test --locked --target "$TARGET" "$@")
+            "${tests[@]}" --list | grep ': test$'
+            "${tests[@]}"
+          }
+          run_stored --bin sandport -- --ignored exclusive_postgres_session
+          run_stored --test api -- --ignored sqlite_to_postgres
