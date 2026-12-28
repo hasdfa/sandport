@@ -103,7 +103,7 @@ ws.onmessage = ({ data }) => process.stdout.write(new Uint8Array(data))
 JS
 ```
 
-The socket accepts text or binary input up to 64 KiB per message. Send resize commands as JSON text. Output arrives as binary frames. A program that prints faster than the client reads waits for it. Sandport pings an idle client every 30 seconds. Disconnecting cancels the terminal, and so does a client that accepts no data for 30 seconds.
+The socket accepts text or binary input up to 64 KiB per message. Send resize commands as JSON text. Output arrives as binary frames. A program that prints faster than the client reads waits for it. Sandport pings the client about every 30 seconds while no output is waiting, and cancels the terminal if nothing arrives from the client within 60 seconds of a ping. Standard WebSocket clients answer pings automatically. Disconnecting cancels the terminal, and so does a client that accepts no data for 30 seconds.
 
 For a pseudo-terminal controlled over HTTP, launch a process with `"pty":true`. Output merges into stdout. Set `cols` and `rows` at launch or send `{"cols":100,"rows":40}` to `POST …/resize`. Both terminal APIs default to 80×24 and accept 1–1,000 per dimension. On a canonical PTY, `"close":true` sends the configured EOF character twice to flush a partial line and deliver EOF. Raw mode or disabled EOF returns 409 `pty_eof_unsupported` before writing.
 

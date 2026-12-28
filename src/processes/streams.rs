@@ -24,6 +24,7 @@ const CHUNK: usize = 64 << 10;
 // A full socket buffer frees space in steps of several MiB, which take a slow client many seconds.
 const SLOW_CLIENT: Duration = Duration::from_secs(30);
 const PING: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 30_000 });
+const PONG: Duration = Duration::from_millis(if cfg!(test) { 2000 } else { 60_000 });
 
 struct Cursor {
     stdout: u64,
@@ -151,8 +152,10 @@ impl Process {
             data: STANDARD.encode(bytes),
             close: false,
         };
+        let heard = watch::Sender::new(Instant::now());
         let receive = async {
             while let Some(Ok(msg)) = reader.next().await {
+                heard.send_replace(Instant::now());
                 let action = match msg {
                     Message::Binary(bytes) => input(&bytes),
                     Message::Text(text) => {
@@ -182,6 +185,7 @@ impl Process {
         let send = async {
             let mut rx = self.record.subscribe();
             let mut offset = 0;
+            let mut pinged = *heard.borrow();
             loop {
                 let ((bytes, dropped), running) = {
                     let r = rx.borrow_and_update();
@@ -195,11 +199,16 @@ impl Process {
                 } else if !running {
                     break;
                 } else {
-                    match timeout(PING, rx.changed()).await {
+                    let answered = *heard.borrow() >= pinged;
+                    let wait = if answered { PING } else { PONG };
+                    match timeout_at(pinged + wait, rx.changed()).await {
                         Ok(Ok(())) => continue,
-                        Ok(Err(_)) => break,
-                        // Without traffic a vanished client would keep its shell forever.
-                        Err(_) => Message::Ping(Bytes::new()),
+                        // A vanished client would otherwise keep its shell for many minutes.
+                        Err(_) if *heard.borrow() >= pinged => {
+                            pinged = Instant::now();
+                            Message::Ping(Bytes::new())
+                        }
+                        _ => break,
                     }
                 };
                 let send = writer.send(message);
@@ -298,9 +307,21 @@ mod terminal_tests {
     }
 
     #[tokio::test]
-    async fn an_idle_terminal_pings_its_client() {
-        let mut socket = connect(attach("exec sleep 60")).await;
-        let frame = timeout(Duration::from_secs(5), socket.next()).await;
-        assert!(matches!(frame, Ok(Some(Ok(Frame::Ping(_))))), "{frame:?}");
+    async fn an_idle_terminal_stays_open_only_while_its_client_answers() {
+        let mut live = connect(attach("exec sleep 60")).await;
+        let mut vanished = connect(attach("exec sleep 60")).await;
+        // Reading answers pings. The second client does not read until its time is up.
+        let mut pings = 0;
+        let read = async {
+            while let Some(Ok(frame)) = live.next().await {
+                assert!(matches!(frame, Frame::Ping(_)), "{frame:?}");
+                pings += 1;
+            }
+        };
+        assert!(timeout(Duration::from_secs(4), read).await.is_err());
+        assert!(pings > 1);
+        assert!(matches!(vanished.next().await, Some(Ok(Frame::Ping(_)))));
+        let end = timeout(Duration::from_secs(1), vanished.next()).await;
+        assert!(matches!(end, Ok(Some(Ok(Frame::Close(_))))), "{end:?}");
     }
 }
