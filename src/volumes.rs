@@ -835,13 +835,15 @@ fn listing(
     let mut entries = Vec::new();
     // Names a guest deletes meanwhile still count toward the page, which bounds the names we keep.
     let (mut used, mut last) = (0, String::new());
-    let mut stack = vec![(
-        dir,
-        path.trim_end_matches('/').to_owned(),
-        cursor,
-        BTreeSet::new(),
-    )];
-    while let Some((parent, prefix, after, mut names)) = stack.pop() {
+    let base = path.trim_end_matches('/');
+    let mut stack = vec![(base.to_owned(), cursor, BTreeSet::new())];
+    while let Some((prefix, after, mut names)) = stack.pop() {
+        // Reopen each level. A guest can nest more folders than the process may hold open.
+        let level = prefix[base.len()..].trim_start_matches('/');
+        let parent = match directory(&descriptor(&dir), level, false) {
+            Err(e) if e.kind() == ErrorKind::NotFound && !level.is_empty() => continue,
+            parent => parent.map_err(file_error)?,
+        };
         let (start, rest) = after.split_once('/').unwrap_or((after, ""));
         if names.is_empty() {
             // Retain at most one page of sorted names plus a possible cursor directory and lookahead.
@@ -879,19 +881,10 @@ fn listing(
                 entries.push(entry(&path, &meta));
             }
             if recursive && meta.is_dir() {
-                let child = match child_dir(&parent, name.as_ref()) {
-                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                    child => child.map_err(file_error)?,
-                };
                 if !names.is_empty() {
-                    stack.push((parent, prefix, after, names));
+                    stack.push((prefix, after, names));
                 }
-                stack.push((
-                    child,
-                    path,
-                    if name == start { rest } else { "" },
-                    BTreeSet::new(),
-                ));
+                stack.push((path, if name == start { rest } else { "" }, BTreeSet::new()));
                 break;
             }
         }

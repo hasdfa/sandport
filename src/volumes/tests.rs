@@ -1070,3 +1070,41 @@ fn long_guest_paths_cannot_exhaust_server_memory() {
     assert_eq!(v.info("demo", true).unwrap()["too_large"], true);
     assert_eq!(v.record("api", 0, 0, None).unwrap_err().status, 413);
 }
+
+#[test]
+fn listing_a_deep_tree_uses_few_descriptors() {
+    const CHILD: &str = "SANDPORT_TEST_LISTING";
+    if std::env::var_os(CHILD).is_none() {
+        // Resource limits apply to a process, so measure in a separate one.
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("volumes::tests::listing_a_deep_tree_uses_few_descriptors")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let (_temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    let mut dir = File::open(&v.root).unwrap();
+    for _ in 0..100 {
+        mkdirat(&dir, "a", Mode::RWXU).unwrap();
+        for i in 0..2 {
+            openat(&dir, format!("z{i}"), OFlags::CREATE, Mode::RUSR).unwrap();
+        }
+        dir = child_dir(&dir, "a".as_ref()).unwrap();
+    }
+    let limit = rustix::process::Rlimit {
+        current: Some(64),
+        maximum: Some(64),
+    };
+    rustix::process::setrlimit(rustix::process::Resource::Nofile, limit).unwrap();
+    let root = File::open(&v.root).unwrap();
+    let page = listing(root, "/", &HashMap::new(), true).unwrap();
+    assert_eq!(page["entries"].as_array().unwrap().len(), 300);
+}
