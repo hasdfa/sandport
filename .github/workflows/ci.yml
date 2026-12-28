@@ -35,14 +35,19 @@ jobs:
         run: |
           podman --remote=false pull docker.io/library/alpine:3.22
           cargo test --locked --target "$TARGET" --test api -- --ignored optional_runtime_podman_ --test-threads=1
-      - name: Exercise live mounts in a private namespace
+      - name: Exercise mounts in a private namespace
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUNNER: unshare --user --map-root-user --mount --propagation private
         run: |
           # Ubuntu 24.04 denies mounts in unprivileged user namespaces by default.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          tests=(cargo test --locked --target "$TARGET" --test api -- --ignored isolated_live_mounts)
-          # grep fails the step if the filter matches no test.
-          "${tests[@]}" --list | grep ': test$'
-          # Each test checks that no other test has shared mounts in the namespace.
-          "${tests[@]}" --test-threads=1
+          run_isolated() {
+            tests=(cargo test --locked --target "$TARGET" "$@")
+            # grep fails the step if the filter matches no test.
+            "${tests[@]}" --list | grep ': test$'
+            # Each test checks that no other test has shared mounts in the namespace.
+            "${tests[@]}" --test-threads=1
+          }
+          run_isolated --test api -- --ignored isolated_live_mounts
+          # Includes isolated_mount_points_survive_removal.
+          run_isolated --bin sandport -- --ignored isolated_mount
