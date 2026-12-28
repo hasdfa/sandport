@@ -1580,3 +1580,57 @@ fn history_without_a_usable_list_is_copied_again_once() {
         assert_eq!(inode(&second), inode(&third));
     }
 }
+
+#[test]
+fn a_file_with_the_same_contents_is_stored_once() {
+    let (_temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    let note = v.root.join("note");
+    let copy = |commit: &Value| v.snapshot(commit).unwrap().0.join("note");
+    let inode = |commit: &Value| fs::metadata(copy(commit)).unwrap().ino();
+    let record = || v.record("api", 0, 0, None).unwrap();
+    // Too fresh to trust its version, so the next commit reads it again.
+    fs::write(&note, "same").unwrap();
+    let first = record();
+    let second = record();
+    assert_eq!(inode(&first), inode(&second));
+    let list = v.parent().join(second["id"].as_str().unwrap());
+    fs::remove_file(list.join("unsealed.json")).unwrap();
+    let third = record();
+    assert_eq!(inode(&second), inode(&third));
+    // Equal size, mode and time do not make the contents equal.
+    let modified = fs::metadata(&note).unwrap().modified().unwrap();
+    fs::write(&note, "diff").unwrap();
+    File::open(&note).unwrap().set_modified(modified).unwrap();
+    let fourth = record();
+    assert_eq!(fs::read(copy(&third)).unwrap(), b"same");
+    assert_eq!(fs::read(copy(&fourth)).unwrap(), b"diff");
+    // A copy keeps the mode it was recorded with.
+    fs::set_permissions(&note, Permissions::from_mode(0o600)).unwrap();
+    let fifth = record();
+    assert_ne!(fs::metadata(copy(&fourth)).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(copy(&fifth)).unwrap().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn history_never_links_files_from_outside_the_volume() {
+    let (temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("file"), "host").unwrap();
+    symlink(&outside, v.root.join("folder")).unwrap();
+    v.record("api", 0, 0, None).unwrap();
+    // The path now names a real file that looks the same as the one behind the old link.
+    fs::remove_file(v.root.join("folder")).unwrap();
+    fs::create_dir(v.root.join("folder")).unwrap();
+    let file = v.root.join("folder/file");
+    fs::copy(outside.join("file"), &file).unwrap();
+    let meta = fs::metadata(outside.join("file")).unwrap();
+    File::open(&file)
+        .unwrap()
+        .set_modified(meta.modified().unwrap())
+        .unwrap();
+    v.record("api", 0, 0, None).unwrap();
+    assert_eq!(fs::metadata(outside.join("file")).unwrap().nlink(), 1);
+}

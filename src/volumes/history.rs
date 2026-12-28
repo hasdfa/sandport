@@ -5,6 +5,7 @@ use rustix::{
     time::{ClockId, Timespec, clock_gettime},
 };
 use std::{
+    io::{BufRead, BufReader, Read},
     os::unix::fs::{OpenOptionsExt, symlink},
     time::SystemTime,
 };
@@ -399,6 +400,31 @@ impl Seal {
     }
 }
 
+// Compare a live file with our copy of an earlier version. The caller checks afterwards that the
+// live file did not change meanwhile.
+fn identical(live: &File, meta: &Metadata, copy: &File) -> io::Result<bool> {
+    let old = copy.metadata()?;
+    if (old.len(), old.mode() & 0o777, old.modified()?)
+        != (meta.len(), meta.mode() & 0o777, meta.modified()?)
+    {
+        return Ok(false);
+    }
+    let mut live = BufReader::with_capacity(1 << 17, live.take(meta.len()));
+    let mut copy = BufReader::with_capacity(1 << 17, copy);
+    loop {
+        let (a, b) = (live.fill_buf()?, copy.fill_buf()?);
+        let len = a.len().min(b.len());
+        if len == 0 {
+            return Ok(a.is_empty() && b.is_empty());
+        }
+        if a[..len] != b[..len] {
+            return Ok(false);
+        }
+        live.consume(len);
+        copy.consume(len);
+    }
+}
+
 // Only private snapshots share unchanged inodes. Never hard-link mutable guest data into history.
 fn copy_tree(
     root: &Path,
@@ -465,15 +491,33 @@ fn copy_tree(
                     unsealed.push(path.clone());
                 }
                 src.rewind()?;
-                let mut dst = File::create_new(&target)?;
-                if io::copy(&mut std::io::Read::take(src, meta.len()), &mut dst)? != meta.len()
-                    || version(&pin.metadata()?) != stamp
+                // Look up only files that were recorded. Any other path can lead through a guest's
+                // link to a file of the host.
+                let twin = base
+                    .as_ref()
+                    .filter(|(_, prior_versions)| prior_versions.contains_key(&path))
+                    .map(|(prior, _)| prior.join(sub));
+                let saved = if let Some(twin) = twin
+                    && let Ok(copy) = File::open(&twin)
+                    && identical(&src, meta, &copy)?
                 {
+                    fs::hard_link(twin, &target)?;
+                    copy
+                } else {
+                    src.rewind()?;
+                    let mut dst = File::create_new(&target)?;
+                    if io::copy(&mut src.take(meta.len()), &mut dst)? != meta.len() {
+                        return Err(changed());
+                    }
+                    dst.set_permissions(Permissions::from_mode(meta.mode() & 0o777))?;
+                    dst.set_modified(meta.modified()?)?;
+                    dst
+                };
+                // Check before the slow flush, which would give a busy guest time to interfere.
+                if version(&pin.metadata()?) != stamp {
                     return Err(changed());
                 }
-                dst.set_permissions(Permissions::from_mode(meta.mode() & 0o777))?;
-                dst.set_modified(meta.modified()?)?;
-                flush.add(&dst)?;
+                flush.add(&saved)?;
             }
             versions.insert(path, stamp);
         } else {
