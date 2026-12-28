@@ -1108,3 +1108,107 @@ fn listing_a_deep_tree_uses_few_descriptors() {
     let page = listing(root, "/", &HashMap::new(), true).unwrap();
     assert_eq!(page["entries"].as_array().unwrap().len(), 300);
 }
+
+// Call back with the name of each entry in a folder that sees one of these events.
+fn on_event(dir: &Path, events: rustix::fs::inotify::WatchFlags) -> impl FnMut() -> String + use<> {
+    use rustix::fs::inotify::{CreateFlags, Reader, add_watch, init};
+    let fd = init(CreateFlags::CLOEXEC).unwrap();
+    add_watch(&fd, dir, events).unwrap();
+    let mut queue = std::collections::VecDeque::new();
+    move || {
+        while queue.is_empty() {
+            let mut buf = [std::mem::MaybeUninit::uninit(); 4096];
+            let mut reader = Reader::new(&fd, &mut buf);
+            loop {
+                let event = reader.next().unwrap();
+                queue.extend(event.file_name().map(|n| n.to_str().unwrap().to_owned()));
+                if reader.is_buffer_empty() {
+                    break;
+                }
+            }
+        }
+        queue.pop_front().unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_keeps_what_a_guest_saved_meanwhile() {
+    use rustix::fs::inotify::WatchFlags;
+    use std::os::unix::net::UnixListener;
+    let (_temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    // The commit finds the socket last, after enough copying for a guest to act.
+    for i in 0..300 {
+        fs::write(v.root.join(format!("f{i}")), "x").unwrap();
+    }
+    fs::create_dir(v.root.join("last")).unwrap();
+    let _socket = UnixListener::bind(v.root.join("last/socket")).unwrap();
+    let note = "/files/content?path=/note";
+    let replace = format!("{note}&overwrite=true");
+    let moving = r#"{"src":"/note","dst":"/moved"}"#;
+    let mut wrong = vec![];
+    for (case, req, exists, watch, save, expected) in [
+        (
+            "replace",
+            request("PUT", &replace, "api"),
+            true,
+            "note",
+            "note",
+            [Some("guest"), None],
+        ),
+        (
+            "create",
+            request("PUT", note, "api"),
+            false,
+            "note",
+            "note",
+            [Some("guest"), None],
+        ),
+        (
+            "remove",
+            request("DELETE", "/files?path=/note", ""),
+            true,
+            "note",
+            "note",
+            [Some("guest"), None],
+        ),
+        (
+            "move, new source",
+            request("POST", "/files/move", moving),
+            true,
+            "moved",
+            "note",
+            [Some("guest"), Some("old")],
+        ),
+        (
+            "move, new target",
+            request("POST", "/files/move", moving),
+            true,
+            "moved",
+            "moved",
+            [None, Some("guest")],
+        ),
+    ] {
+        for name in ["note", "moved"] {
+            let _ = fs::remove_file(v.root.join(name));
+        }
+        if exists {
+            fs::write(v.root.join("note"), "old").unwrap();
+        }
+        let edit = v.parent().join("edit");
+        fs::write(&edit, "guest").unwrap();
+        let mut next = on_event(&v.root, WatchFlags::MOVED_TO | WatchFlags::MOVED_FROM);
+        let target = v.root.join(save);
+        let guest = std::thread::spawn(move || {
+            while next() != watch {}
+            fs::rename(edit, target).unwrap();
+        });
+        call(&store, req, 422).await;
+        guest.join().unwrap();
+        let found = ["note", "moved"].map(|name| fs::read_to_string(v.root.join(name)).ok());
+        if found.each_ref().map(|s| s.as_deref()) != expected {
+            wrong.push((case, found));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
