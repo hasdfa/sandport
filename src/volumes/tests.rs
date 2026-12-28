@@ -1385,3 +1385,67 @@ async fn the_volume_list_survives_concurrent_deletion() {
     }
     churn.await.unwrap();
 }
+
+#[tokio::test]
+async fn folders_a_guest_kept_writing_to_are_removed_later() {
+    let (_temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    fs::create_dir(v.root.join("busy")).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writers: Vec<_> = (0..4)
+        .map(|_| {
+            let (held, stop) = (File::open(v.root.join("busy")).unwrap(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = mkdirat(&held, id(), Mode::RWXU);
+                }
+            })
+        })
+        .collect();
+    call(
+        &store,
+        request("DELETE", "/files?path=/busy&recursive=true", ""),
+        200,
+    )
+    .await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    for _ in 0..200 {
+        let staging = |e: io::Result<fs::DirEntry>| {
+            e.unwrap().file_name().to_string_lossy().starts_with(".tmp")
+        };
+        if !fs::read_dir(v.parent()).unwrap().any(staging) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("staging was never removed");
+}
+
+#[tokio::test]
+async fn startup_cleanup_and_deletion_can_overlap() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::test(dir.path().to_path_buf());
+    let store = Volumes::new(&config).unwrap();
+    for _ in 0..20 {
+        let v = store.create("demo", false).unwrap();
+        for i in 0..5 {
+            let lost = v.parent().join(format!(".tmp{i}/a/b/c"));
+            fs::create_dir_all(&lost).unwrap();
+            for j in 0..20 {
+                fs::write(lost.join(format!("{j}")), []).unwrap();
+            }
+        }
+        let restarted = Volumes::new(&config).unwrap();
+        call(&restarted, request("DELETE", "", ""), 204).await;
+    }
+    for _ in 0..200 {
+        if fs::read_dir(dir.path().join("volumes")).unwrap().count() == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("deleted volumes are still on disk");
+}

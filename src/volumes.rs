@@ -28,7 +28,8 @@ use std::{
         unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::{Arc, LazyLock, Weak, mpsc},
+    time::Duration,
 };
 use tempfile::NamedTempFile;
 use tokio::{
@@ -70,6 +71,45 @@ pub struct Volumes {
     quota: u64,
 }
 
+// Remove what a crash or a guest that kept writing left behind.
+static REAPER: LazyLock<mpsc::Sender<PathBuf>> = LazyLock::new(|| {
+    const RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+    let (sender, paths) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut left: Vec<PathBuf> = Vec::new();
+        loop {
+            left.extend(paths.recv_timeout(RETRY));
+            left.extend(paths.try_iter());
+            left.retain(|path| {
+                let removed = if path.is_dir() {
+                    remove_tree(path)
+                } else {
+                    fs::remove_file(path)
+                };
+                match removed.map_err(|e| e.kind()) {
+                    Ok(()) | Err(ErrorKind::NotFound) => false,
+                    Err(ErrorKind::DirectoryNotEmpty) => true,
+                    Err(_) => {
+                        eprintln!("Unable to remove interrupted volume work");
+                        false
+                    }
+                }
+            });
+        }
+    });
+    sender
+});
+
+fn discard(path: &Path) -> io::Result<()> {
+    match remove_tree(path) {
+        Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => {
+            let _ = REAPER.send(path.to_owned());
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 // tempfile deletes recursively, and a guest's nesting depth would overflow the stack.
 struct Scratch(PathBuf);
 
@@ -84,7 +124,7 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = remove_tree(&self.0);
+        let _ = discard(&self.0);
     }
 }
 
@@ -191,19 +231,9 @@ impl Volumes {
             transfers: Arc::new(Semaphore::new(16)),
             quota: c.volume_quota,
         };
-        let lost = volumes.leftovers()?;
-        std::thread::spawn(move || {
-            for path in lost {
-                let removed = if path.is_dir() {
-                    remove_tree(&path)
-                } else {
-                    fs::remove_file(&path)
-                };
-                if removed.is_err() {
-                    eprintln!("Unable to remove interrupted volume work");
-                }
-            }
-        });
+        for path in volumes.leftovers()? {
+            let _ = REAPER.send(path);
+        }
         Ok(volumes)
     }
 
@@ -559,7 +589,7 @@ impl Volumes {
             let trash = Scratch::new(&self.dir)?;
             fs::rename(volume.parent(), trash.path().join("deleted"))?;
             File::open(&self.dir)?.sync_all()?;
-            tokio::task::spawn_blocking(move || remove_tree(trash.path()))
+            tokio::task::spawn_blocking(move || discard(trash.path()))
                 .await
                 .map_err(|_| storage_error())??;
             return Ok(StatusCode::NO_CONTENT.into_response());
