@@ -286,7 +286,9 @@ impl Volume {
             // An empty version matches no file.
             if let Some(unsealed) = self.unsealed(&head) {
                 for path in unsealed {
-                    versions.insert(path, String::new());
+                    if let Some(version) = versions.get_mut(&path) {
+                        version.clear();
+                    }
                 }
             } else {
                 versions.values_mut().for_each(String::clear);

@@ -1561,6 +1561,177 @@ async fn a_deletion_interrupted_by_a_guest_frees_the_name_after_one_attempt() {
     panic!("the deleted volume was never removed");
 }
 
+// Contents of every regular file that a guest can see.
+fn visible(v: &Volume) -> Vec<String> {
+    let mut found = vec![];
+    let mut folders = vec![v.root.clone()];
+    while let Some(folder) = folders.pop() {
+        for item in fs::read_dir(folder).unwrap() {
+            let item = item.unwrap();
+            if item.file_type().unwrap().is_dir() {
+                folders.push(item.path());
+            } else if item.file_type().unwrap().is_file() {
+                found.push(fs::read_to_string(item.path()).unwrap());
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn rollback_destroys_nothing_at_any_step() {
+    use std::{cell::Cell, os::unix::net::UnixListener, panic, rc::Rc};
+    let (_temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    let note = HashMap::from([
+        ("path".to_string(), "/note".to_string()),
+        ("overwrite".to_string(), "true".to_string()),
+        ("recursive".to_string(), "true".to_string()),
+    ]);
+    let write = || {
+        let mut temp = NamedTempFile::new_in(&store.dir).unwrap();
+        temp.write_all(b"api").unwrap();
+        v.write_file(&note, &Default::default(), temp)
+    };
+    let remove = || v.remove(&note);
+    let rename = || v.move_file(json!({"src":"/note","dst":"/moved"}));
+
+    // Run a request that fails. The guest acts at one step, and the server can die at another.
+    let run = |act: &dyn Fn() -> Result<Response>,
+               original: &str,
+               guest: (&[usize], &[&str], bool),
+               crash: Option<usize>| {
+        fs::remove_dir_all(&v.root).unwrap();
+        fs::create_dir(&v.root).unwrap();
+        let _socket = UnixListener::bind(v.root.join("socket")).unwrap();
+        match original {
+            "file" => fs::write(v.root.join("note"), "old").unwrap(),
+            "folder" => {
+                fs::create_dir(v.root.join("note")).unwrap();
+                fs::write(v.root.join("note/inside"), "old").unwrap();
+            }
+            _ => (),
+        }
+        let edit = v.parent().join("edit");
+        let targets: Vec<_> = guest.1.iter().map(|name| v.root.join(name)).collect();
+        let (turns, replaces) = (guest.0.to_vec(), guest.2);
+        let steps = Rc::new(Cell::new(0));
+        let count = steps.clone();
+        writes::GUEST.set(Some(Box::new(move || {
+            let now = count.replace(count.get() + 1);
+            for target in targets.iter().filter(|_| turns.contains(&now)) {
+                if replaces {
+                    let last = turns.last() == Some(&now);
+                    fs::write(&edit, if last { "guest" } else { "early" }).unwrap();
+                    fs::rename(&edit, target).unwrap();
+                } else if let Ok(mut file) = File::create_new(target) {
+                    file.write_all(b"guest").unwrap();
+                }
+            }
+            if Some(now) == crash {
+                panic::resume_unwind(Box::new("crash"));
+            }
+        })));
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(act));
+        writes::GUEST.set(None);
+        if let Ok(response) = result {
+            assert_eq!(response.unwrap_err().status, 422);
+        }
+        for path in store.leftovers().unwrap() {
+            remove_tree(&path).unwrap();
+        }
+        (steps.get(), visible(&v))
+    };
+
+    let mut wrong = vec![];
+    for (case, original, act) in [
+        ("replace", "file", &write as &dyn Fn() -> Result<Response>),
+        ("create", "", &write),
+        ("remove", "file", &remove),
+        ("remove", "folder", &remove),
+        ("move", "file", &rename),
+        ("move", "folder", &rename),
+    ] {
+        let moves = case == "move";
+        let (steps, found) = run(act, original, (&[], &[], false), None);
+        assert!(steps > 1, "{case} never reached a rename");
+        let intact = if original.is_empty() {
+            vec![]
+        } else {
+            vec!["old"]
+        };
+        if found != intact {
+            wrong.push(format!("{case} {original}: {found:?}"));
+        }
+        for step in 0..12 {
+            // A crash can leave the request applied, but a move must keep its entry.
+            let (_, found) = run(act, original, (&[], &[], false), Some(step));
+            let applied = match case {
+                "replace" => found.contains(&"api".to_string()),
+                "remove" => step == 0,
+                _ => !moves,
+            };
+            if !applied && !found.contains(&"old".to_string()) {
+                wrong.push(format!("{case} {original}, crash at {step}: {found:?}"));
+            }
+            // Creating a file never replaces one, so the original must survive too.
+            let (_, found) = run(act, original, (&[step], &["note", "moved"], false), None);
+            if !original.is_empty() && !found.contains(&"old".to_string()) {
+                wrong.push(format!(
+                    "{case} {original}, both names at {step}: {found:?}"
+                ));
+            }
+            for crash in step..12 {
+                let (_, found) = run(
+                    act,
+                    original,
+                    (&[step], &["note", "moved"], false),
+                    Some(crash),
+                );
+                if moves && !found.contains(&"old".to_string()) {
+                    wrong.push(format!(
+                        "{case} {original}, both names at {step}, crash at {crash}: {found:?}"
+                    ));
+                }
+            }
+            if original == "folder" {
+                continue;
+            }
+            for again in step + 1..12 {
+                let (steps, found) = run(act, original, (&[step, again], &["note"], true), None);
+                if steps > again && !found.contains(&"guest".to_string()) {
+                    wrong.push(format!("{case}, saves at {step} and {again}: {found:?}"));
+                }
+            }
+            for name in ["note", "moved"] {
+                for crash in std::iter::once(None).chain((step..12).map(Some)) {
+                    let (steps, found) = run(act, original, (&[step], &[name], true), crash);
+                    if steps > step && !found.contains(&"guest".to_string()) {
+                        wrong.push(format!(
+                            "{case}, save to {name} at {step}, crash at {crash:?}: {found:?}"
+                        ));
+                    }
+                    let kept = fs::read_to_string(v.root.join("note")).ok();
+                    if !moves
+                        && name == "note"
+                        && crash.is_none()
+                        && steps > step
+                        && kept.as_deref() != Some("guest")
+                    {
+                        wrong.push(format!("{case}, save at {step} replaced by {kept:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} losses:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 #[test]
 fn history_without_a_usable_list_is_copied_again_once() {
     for list in [None, Some(""), Some(r#"["/no"#), Some(r#"{"version":2}"#)] {
@@ -1635,6 +1806,9 @@ fn history_never_links_files_from_outside_the_volume() {
         .unwrap()
         .set_modified(meta.modified().unwrap())
         .unwrap();
+    let head = v.head().unwrap();
+    let list = v.parent().join(head["id"].as_str().unwrap());
+    save_json(&list.join("unsealed.json"), &["/folder/file"]).unwrap();
     v.record("api", 0, 0, None).unwrap();
     assert_eq!(fs::metadata(outside.join("file")).unwrap().nlink(), 1);
 }
