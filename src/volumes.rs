@@ -23,6 +23,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, Metadata, Permissions},
     io::{self, ErrorKind, Seek, SeekFrom, Write},
+    mem::ManuallyDrop,
     os::{
         fd::AsRawFd,
         unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
@@ -119,6 +120,10 @@ impl Scratch {
     }
     fn path(&self) -> &Path {
         &self.0
+    }
+    // Remove it now and report failures. Dropping it afterwards would try a second time.
+    fn close(self) -> io::Result<()> {
+        discard(&ManuallyDrop::new(self).0)
     }
 }
 
@@ -589,7 +594,7 @@ impl Volumes {
             let trash = Scratch::new(&self.dir)?;
             fs::rename(volume.parent(), trash.path().join("deleted"))?;
             File::open(&self.dir)?.sync_all()?;
-            tokio::task::spawn_blocking(move || discard(trash.path()))
+            tokio::task::spawn_blocking(move || trash.close())
                 .await
                 .map_err(|_| storage_error())??;
             return Ok(StatusCode::NO_CONTENT.into_response());

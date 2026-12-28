@@ -1450,3 +1450,50 @@ async fn startup_cleanup_and_deletion_can_overlap() {
     }
     panic!("deleted volumes are still on disk");
 }
+
+#[tokio::test]
+async fn a_deletion_interrupted_by_a_guest_frees_the_name_after_one_attempt() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let app = crate::App::test(Config::test(dir.path().to_owned())).await;
+    call(&app.volumes, request("PUT", "", ""), 201).await;
+    let old = app.volumes.lookup("demo").unwrap().unwrap();
+    // A process that outlived its mount still holds this folder open.
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (0..4)
+        .map(|_| {
+            let (held, stop) = (File::open(&old.root).unwrap(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = mkdirat(&held, id(), Mode::RWXU);
+                }
+            })
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let deleted = send(&app, "DELETE", "volumes/demo", "").await;
+    let elapsed = started.elapsed().as_secs();
+    // The name and the claim are free while the background removal still works.
+    let free = app.volume_free(&*app.boxes.lock().await, "demo", false);
+    call(&app.volumes, request("PUT", "", ""), 201).await;
+    let file = "/files/content?path=/a";
+    call(&app.volumes, request("PUT", file, "new"), 201).await;
+    stop.store(true, Ordering::Relaxed);
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    assert_eq!(deleted.status(), 204);
+    assert!(free.is_ok());
+    assert!(elapsed < 15, "held the claim for {elapsed} s");
+    for _ in 0..400 {
+        if fs::read_dir(&app.volumes.dir).unwrap().count() == 1 {
+            assert_eq!(
+                call(&app.volumes, request("GET", file, ""), 200).await,
+                "new"
+            );
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the deleted volume was never removed");
+}
