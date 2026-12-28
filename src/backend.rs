@@ -142,7 +142,12 @@ fn refused(output: &Output) -> bool {
     output.status.code().is_some_and(|code| code != 0)
         && String::from_utf8_lossy(&output.stderr)
             .lines()
-            .any(|line| line.starts_with(answer))
+            // Exit code 125 adds this prefix, to local errors too.
+            .any(|line| {
+                line.strip_prefix("docker: ")
+                    .unwrap_or(line)
+                    .starts_with(answer)
+            })
 }
 
 async fn invoke(args: &[&str], stdin: &[u8]) -> Result<Output> {

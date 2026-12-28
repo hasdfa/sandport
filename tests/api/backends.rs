@@ -478,6 +478,20 @@ async fn only_an_engine_answer_settles_a_failed_create() {
         (
             "gvisor",
             "create",
+            "docker: error during connect: EOF",
+            false,
+            "unavailable",
+        ),
+        (
+            "gvisor",
+            "create",
+            "docker: Error response from daemon: No such image: alpine:3.22",
+            false,
+            "container_create_failed",
+        ),
+        (
+            "gvisor",
+            "create",
             REFUSED,
             false,
             "container_create_failed",
