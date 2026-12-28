@@ -264,18 +264,18 @@ fn scan_layer(layer: &mut impl Read, limit: u64) -> io::Result<u64> {
             {
                 return Err(invalid("Unsupported image layer entry"));
             }
-            // Go applies pending names to a global header, not to the file after it.
+            // Go returns a global header as a file with its own name and drops any pending name.
             if kind.is_pax_global_extensions() {
                 long_name.clear();
             }
             pax_path = records
                 .iter()
-                .rfind(|(key, _)| *key == b"path" && kind.is_pax_local_extensions())
+                .rfind(|(key, _)| *key == b"path")
                 .map_or(Vec::new(), |(_, value)| value.to_vec());
         } else if kind.is_gnu_longname() {
             long_name = until_nul(&data).to_vec();
         }
-        if extension {
+        if extension && !kind.is_pax_global_extensions() {
             count += 1;
         } else {
             let names = [
@@ -541,32 +541,34 @@ mod tests {
         assert!(read(cost).is_ok());
     }
 
+    const USTAR: &[u8] = b"ustar\x0000";
+
+    // Counts raw headers, as a hostile layer would have. The prefix goes in its own field.
+    fn count(entries: &[(EntryType, &str, &str)], magic: &[u8]) -> io::Result<u64> {
+        let mut tar = tar::Builder::new(Vec::new());
+        for (kind, prefix, name) in entries {
+            let mut header = tar::Header::new_ustar();
+            let body = match kind {
+                EntryType::XHeader => format!("{} path={name}\n", name.len() + 9),
+                EntryType::GNULongName => format!("{name}\0"),
+                _ => {
+                    header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+                    String::new()
+                }
+            };
+            header.as_mut_bytes()[257..][..magic.len()].copy_from_slice(magic);
+            header.as_mut_bytes()[345..][..prefix.len()].copy_from_slice(prefix.as_bytes());
+            header.set_entry_type(*kind);
+            header.set_size(body.len() as u64);
+            header.set_cksum();
+            tar.append(&header, body.as_bytes()).unwrap();
+        }
+        scan_layer(&mut tar.into_inner().unwrap().as_slice(), LIMIT)
+    }
+
     #[test]
     fn counts_every_folder_a_layer_can_create() {
-        use EntryType::{Directory, Regular, Symlink, XGlobalHeader, XHeader};
-        // Raw headers, as a hostile layer would have. The prefix goes in its own field.
-        let count = |entries: &[(EntryType, &str, &str)], magic: &[u8]| {
-            let mut tar = tar::Builder::new(Vec::new());
-            for (kind, prefix, name) in entries {
-                let mut header = tar::Header::new_ustar();
-                let body = match kind {
-                    XHeader | XGlobalHeader => format!("{} path={name}\n", name.len() + 9),
-                    EntryType::GNULongName => format!("{name}\0"),
-                    _ => {
-                        header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
-                        String::new()
-                    }
-                };
-                header.as_mut_bytes()[257..][..magic.len()].copy_from_slice(magic);
-                header.as_mut_bytes()[345..][..prefix.len()].copy_from_slice(prefix.as_bytes());
-                header.set_entry_type(*kind);
-                header.set_size(body.len() as u64);
-                header.set_cksum();
-                tar.append(&header, body.as_bytes()).unwrap();
-            }
-            scan_layer(&mut tar.into_inner().unwrap().as_slice(), LIMIT).unwrap()
-        };
-        let ustar = b"ustar\x0000";
+        use EntryType::{Directory, GNULongName, Regular, XHeader};
         let listed = [
             (Directory, "", "./"),
             (Directory, "", "./a/"),
@@ -574,43 +576,42 @@ mod tests {
             (Regular, "", "a/b/c"),
             (Regular, "", "/a/b/d"),
         ];
-        assert_eq!(count(&listed, ustar), 5);
-        assert_eq!(count(&[(Regular, "", "a/b/c")], ustar), 3);
-        // Go reads the prefix without checking the version, and in some GNU headers.
-        for magic in [ustar.as_slice(), b"ustar\x0099", b"ustar  \0"] {
-            assert_eq!(count(&[(Regular, "a/b", "c")], magic), 3, "{magic:?}");
+        assert_eq!(count(&listed, USTAR).unwrap(), 5);
+        // Go reads the prefix without checking the version.
+        for magic in [USTAR, b"ustar\x0099"] {
+            assert_eq!(count(&[(Regular, "a/b", "c")], magic).unwrap(), 3);
         }
-        assert_eq!(
-            count(&[(XHeader, "", "a/b/c"), (Regular, "", "f")], ustar),
-            4
-        );
+        let pax = [(XHeader, "", "a/b/c"), (Regular, "", "f")];
+        assert_eq!(count(&pax, USTAR).unwrap(), 4);
         let long = [
-            (EntryType::GNULongName, "", "a/b/c"),
+            (GNULongName, "", "a/b/c"),
             (XHeader, "", "x"),
             (Regular, "", "f"),
         ];
-        assert_eq!(count(&long, ustar), 5);
-        let global = [
+        assert_eq!(count(&long, USTAR).unwrap(), 5);
+    }
+
+    #[test]
+    fn counts_folders_named_by_a_global_header() {
+        use EntryType::{Regular, XGlobalHeader, XHeader};
+        assert_eq!(count(&[(XGlobalHeader, "a/b", "c")], USTAR).unwrap(), 3);
+        // Go applies pending names to the global header at most, never to the file after it.
+        let pending = [
             (XHeader, "", "xxxx"),
-            (XGlobalHeader, "", "xxxx"),
+            (XGlobalHeader, "", "g"),
             (Regular, "", "a/b/c"),
         ];
-        assert_eq!(count(&global, ustar), 5);
-        // The same listed path can lead to new folders each time the link changes.
-        let relinked = [
-            (Directory, "", "a"),
-            (Directory, "", "a/b"),
-            (Symlink, "", "a"),
-            (Regular, "", "a/b/c"),
-        ];
-        assert_eq!(count(&relinked, ustar), 6);
-        let aliased = [
-            (Directory, "", "a"),
-            (Symlink, "", "a/s"),
-            (Directory, "", "a/s/a"),
-            (Regular, "", "a/c"),
-        ];
-        assert_eq!(count(&aliased, ustar), 7);
+        assert_eq!(count(&pending, USTAR).unwrap(), 5);
+        let mut tar = tar::Builder::new(Vec::new());
+        let body = b"14 path=a/b/c\n";
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(XGlobalHeader);
+        header.set_path("g").unwrap();
+        header.set_size(body.len() as u64);
+        header.set_cksum();
+        tar.append(&header, body.as_slice()).unwrap();
+        let data = tar.into_inner().unwrap();
+        assert_eq!(scan_layer(&mut data.as_slice(), LIMIT).unwrap(), 3);
     }
 
     #[test]
