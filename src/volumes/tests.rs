@@ -755,11 +755,12 @@ async fn trickling_uploads_have_a_deadline() {
 #[tokio::test]
 async fn work_on_one_volume_never_blocks_another_name() {
     let (_temp, store) = fixture();
-    let _busy = store.lock("tenant-0").await;
-    for i in 1..256 {
+    // Keep every lock, so that any fixed number of shared locks below 256 must run out.
+    let mut busy = Vec::new();
+    for i in 0..256 {
         let name = format!("tenant-{i}");
         let free = tokio::time::timeout(std::time::Duration::from_secs(1), store.lock(&name));
-        assert!(free.await.is_ok(), "{name} waits for tenant-0");
+        busy.push(free.await.expect("the lock is shared with another name"));
     }
 }
 
