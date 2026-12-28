@@ -19,7 +19,7 @@ use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
     extract::Request,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
 use axum_server::tls_rustls::{RustlsConfig, bind_rustls};
@@ -118,11 +118,16 @@ impl From<serde_json::Error> for ApiError {
 }
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
+        let mut res = (
             StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             Json(json!({"code":self.code,"error":self.message})),
         )
-            .into_response()
+            .into_response();
+        if self.status == 429 {
+            res.headers_mut()
+                .insert("retry-after", HeaderValue::from_static("5"));
+        }
+        res
     }
 }
 

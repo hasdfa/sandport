@@ -1287,14 +1287,19 @@ async fn one_sandbox_cannot_fill_the_host_with_helper_processes() {
     fs::write(&hold, "").unwrap();
     let requests = (0..40).map(|_| server.api("POST", &exec, r#"{"cmd":"true"}"#, 200));
     let count = async {
-        let (mut helpers, mut before) = (0, None);
-        // Wait until no further helper starts.
-        while before != Some(helpers) {
-            before = (helpers > 0).then_some(helpers);
-            tokio::time::sleep(Duration::from_secs(1)).await;
+        let started = || {
             let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
-            helpers = calls.lines().filter(|s| s.starts_with("exec ")).count();
-        }
+            calls.lines().filter(|s| s.starts_with("exec ")).count()
+        };
+        timeout(Duration::from_secs(10), async {
+            while started() < 32 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the sandbox never reached its limit");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let helpers = started();
         fs::remove_file(hold).unwrap();
         helpers
     };
