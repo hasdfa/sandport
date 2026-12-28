@@ -10,6 +10,13 @@ jobs:
   server:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ['127.0.0.1:5432:5432']
+        options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
     env:
       RUSTUP_TOOLCHAIN: 1.99.1
       TARGET: x86_64-unknown-linux-musl
@@ -51,3 +58,14 @@ jobs:
           run_isolated --test api -- --ignored isolated_live_mounts
           # Includes isolated_mount_points_survive_removal.
           run_isolated --bin sandport -- --ignored isolated_mount
+      - name: Exercise PostgreSQL storage
+        env:
+          SERVER: postgresql://postgres:test@127.0.0.1:5432
+        run: |
+          # The migration test runs local sandboxes, which need user namespaces.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          psql "$SERVER" -c 'CREATE DATABASE store' -c 'CREATE DATABASE migration'
+          SANDPORT_TEST_POSTGRES_EMPTY_URL="$SERVER/store?sslmode=disable" \
+            cargo test --locked --target "$TARGET" --bin sandport -- --ignored exclusive_postgres_session
+          SANDPORT_TEST_DATABASE_URL="$SERVER/migration?sslmode=disable" \
+            cargo test --locked --target "$TARGET" --test api -- --ignored sqlite_to_postgres
