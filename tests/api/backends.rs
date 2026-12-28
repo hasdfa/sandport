@@ -1307,3 +1307,16 @@ async fn one_sandbox_cannot_fill_the_host_with_helper_processes() {
     let (_, helpers) = tokio::join!(futures_util::future::join_all(requests), count);
     assert_eq!(helpers, 32);
 }
+
+#[tokio::test]
+async fn a_deeply_nested_guest_reply_is_refused() {
+    let (dir, server, path) = sandbox().await;
+    let exec = format!("{path}/exec");
+    // The reply object adds one level to its body.
+    for (depth, status) in [(126, 200), (127, 502)] {
+        let body = format!("{}\"]\\\"[\"{}", "[".repeat(depth), "]".repeat(depth));
+        let reply = format!(r#"{{"Status":200,"Body":{body},"Data":null,"Total":0}}"#);
+        fs::write(dir.path().join("reply"), reply).unwrap();
+        server.api("POST", &exec, r#"{"cmd":"true"}"#, status).await;
+    }
+}

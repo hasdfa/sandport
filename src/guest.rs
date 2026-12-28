@@ -270,6 +270,25 @@ fn reply(op: &Operation) -> io::Result<Value> {
     }))
 }
 
+// A client may parse the reply recursively. Allow what serde_json's own limit of 128 allows here.
+fn shallow(json: &str) -> bool {
+    let (mut depth, mut quoted, mut escaped) = (0, false, false);
+    for byte in json.bytes() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b'[' | b'{' if !quoted => depth += 1,
+            b']' | b'}' if !quoted => depth -= 1,
+            _ => {}
+        }
+        if depth > 126 {
+            return false;
+        }
+    }
+    true
+}
+
 fn response(op: &Operation, output: &[u8]) -> Result<Response> {
     let reply: Reply<'_> = serde_json::from_slice(output).map_err(|_| failed())?;
     if !(200..=599).contains(&reply.status) {
@@ -291,6 +310,9 @@ fn response(op: &Operation, output: &[u8]) -> Result<Response> {
             HeaderValue::from_static(if eof { "true" } else { "false" }),
         );
         return Ok(res);
+    }
+    if !shallow(reply.body.get()) {
+        return Err(failed());
     }
     let status = StatusCode::from_u16(reply.status).map_err(|_| failed())?;
     Ok((status, Json(reply.body)).into_response())
