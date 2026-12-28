@@ -29,7 +29,7 @@ percent-encoding = "2"
 regex = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustix = { version = "1", features = ["fs", "net", "process", "mount", "thread", "system"] }
+rustix = { version = "1", features = ["fs", "net", "process", "mount", "thread", "system", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"

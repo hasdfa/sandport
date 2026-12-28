@@ -1,6 +1,12 @@
 use super::*;
-use rustix::fs::{CWD, RenameFlags, renameat_with, syncfs};
-use std::os::unix::fs::symlink;
+use rustix::{
+    fs::{CWD, RenameFlags, SeekFrom as SeekPoint, renameat_with, seek, syncfs},
+    time::{ClockId, clock_gettime},
+};
+use std::{
+    os::unix::fs::symlink,
+    time::{Duration, SystemTime},
+};
 
 const ENTRY_LIMIT: usize = 200_000;
 const KEEP_COMMITS: usize = 32;
@@ -33,7 +39,7 @@ struct Usage {
     files: usize,
     dirs: usize,
     entries: usize,
-    newest: Option<std::time::SystemTime>,
+    newest: Option<SystemTime>,
     stopped: bool,
 }
 
@@ -324,6 +330,18 @@ impl Volume {
     }
 }
 
+// File times come from a coarse clock, so a write right after a copy could keep the same version.
+// Wait until that clock moves on.
+fn settle(meta: &Metadata) {
+    let age = || {
+        let now = clock_gettime(ClockId::RealtimeCoarse);
+        (now.tv_sec - meta.ctime()).saturating_mul(1_000_000_000) + now.tv_nsec - meta.ctime_nsec()
+    };
+    while (0..20_000_000).contains(&age()) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 // Only private snapshots share unchanged inodes. Never hard-link mutable guest data into history.
 fn copy_tree(
     root: &Path,
@@ -358,6 +376,7 @@ fn copy_tree(
             {
                 fs::hard_link(prior.join(sub), &target)?;
             } else {
+                settle(meta);
                 let pin = File::from(
                     openat(
                         dir,
@@ -371,7 +390,22 @@ fn copy_tree(
                 if !pin.metadata()?.is_file() || version(&pin.metadata()?) != stamp {
                     return Err(changed());
                 }
-                let src = File::open(descriptor(&pin)).map_err(file_error)?;
+                let mut src = File::open(descriptor(&pin)).map_err(file_error)?;
+                // A write sets the version before its data. This seek waits for one in progress.
+                let _ = seek(&src, SeekPoint::Data(0));
+                src.rewind()?;
+                // Writeback protects mapped pages again, so a later mapped write updates the version.
+                // SAFETY: src is an open file and the call takes no pointers.
+                unsafe {
+                    libc::sync_file_range(
+                        src.as_raw_fd(),
+                        0,
+                        0,
+                        libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                            | libc::SYNC_FILE_RANGE_WRITE
+                            | libc::SYNC_FILE_RANGE_WAIT_AFTER,
+                    )
+                };
                 let mut dst = File::create_new(&target)?;
                 if io::copy(&mut std::io::Read::take(src, meta.len()), &mut dst)? != meta.len()
                     || version(&pin.metadata()?) != stamp

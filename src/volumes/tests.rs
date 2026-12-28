@@ -925,3 +925,61 @@ async fn acknowledged_writes_and_history_are_on_disk() {
         }
     }
 }
+
+#[test]
+fn history_never_keeps_an_older_copy_of_a_file_edited_during_a_commit() {
+    let (_temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    let note = v.root.join("note");
+    let saved = |commit: &Value| {
+        let (root, _) = v.snapshot(commit).unwrap();
+        fs::read_to_string(root.join("note")).unwrap()
+    };
+    for i in 0..60u64 {
+        fs::write(&note, "before").unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_micros(i * 50));
+                let file = File::options().write(true).open(&note).unwrap();
+                std::os::unix::fs::FileExt::write_all_at(&file, b"after!", 0).unwrap();
+            });
+            // A conflict with the guest is allowed. A stale copy is not.
+            let _ = v.record("api", 0, 0, None);
+        });
+        let commit = v.record("api", 0, 0, None).unwrap();
+        assert_eq!(saved(&commit), "after!", "attempt {i}");
+    }
+}
+
+#[test]
+fn history_sees_later_writes_through_a_guest_memory_map() {
+    let (temp, store) = fixture();
+    // tmpfs never updates timestamps for mapped writes.
+    if rustix::fs::statfs(temp.path()).unwrap().f_type == 0x0102_1994 {
+        return;
+    }
+    let v = store.create("demo", false).unwrap();
+    let note = v.root.join("note");
+    fs::write(&note, "a").unwrap();
+    let file = File::options().read(true).write(true).open(&note).unwrap();
+    // SAFETY: the one-byte shared mapping stays valid for the test and is only used here.
+    let map = unsafe {
+        let access = libc::PROT_READ | libc::PROT_WRITE;
+        libc::mmap(
+            std::ptr::null_mut(),
+            1,
+            access,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(map, libc::MAP_FAILED);
+    for byte in *b"bc" {
+        // SAFETY: as above.
+        unsafe { map.cast::<u8>().write_volatile(byte) };
+        let commit = v.record("api", 0, 0, None).unwrap();
+        let (root, _) = v.snapshot(&commit).unwrap();
+        assert_eq!(fs::read(root.join("note")).unwrap(), [byte]);
+    }
+}
