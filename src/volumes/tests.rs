@@ -1556,3 +1556,27 @@ async fn a_deletion_interrupted_by_a_guest_frees_the_name_after_one_attempt() {
     }
     panic!("the deleted volume was never removed");
 }
+
+#[test]
+fn history_without_a_usable_list_is_copied_again_once() {
+    for list in [None, Some(""), Some(r#"["/no"#), Some(r#"{"version":2}"#)] {
+        let (_temp, store) = fixture();
+        let v = store.create("demo", false).unwrap();
+        fs::write(v.root.join("note"), "live!").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let first = v.record("api", 0, 0, None).unwrap();
+        let copy = |commit: &Value| v.snapshot(commit).unwrap().0.join("note");
+        // v1.4.0 could record an old copy under the current version.
+        fs::write(copy(&first), "stale").unwrap();
+        let path = v.parent().join(first["id"].as_str().unwrap());
+        match list {
+            None => fs::remove_file(path.join("unsealed.json")).unwrap(),
+            Some(list) => fs::write(path.join("unsealed.json"), list).unwrap(),
+        }
+        let second = v.record("api", 0, 0, None).unwrap();
+        assert_eq!(fs::read(copy(&second)).unwrap(), b"live!", "{list:?}");
+        let third = v.record("api", 0, 0, None).unwrap();
+        let inode = |commit: &Value| fs::metadata(copy(commit)).unwrap().ino();
+        assert_eq!(inode(&second), inode(&third));
+    }
+}

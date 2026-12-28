@@ -262,15 +262,11 @@ impl Volume {
         ))
     }
 
-    // Files that the next commit must copy again. Snapshots from v1.4.0 and earlier have no list.
-    fn unsealed(&self, commit: &Value) -> Result<Vec<String>> {
-        let dir = self
-            .parent()
-            .join(commit["id"].as_str().unwrap_or_default());
-        match fs::read(dir.join("unsealed.json")) {
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(vec![]),
-            bytes => serde_json::from_slice(&bytes?).map_err(|_| storage_error()),
-        }
+    // Files whose copies the next commit cannot trust. Without a list, as in snapshots from v1.4.0
+    // and earlier, it can trust none.
+    fn unsealed(&self, commit: &Value) -> Option<Vec<String>> {
+        let dir = self.parent().join(commit["id"].as_str()?);
+        serde_json::from_slice(&fs::read(dir.join("unsealed.json")).ok()?).ok()
     }
 
     pub(super) fn record(
@@ -286,8 +282,13 @@ impl Volume {
             None
         } else {
             let (files, mut versions) = self.snapshot(&head)?;
-            for path in self.unsealed(&head)? {
-                versions.remove(&path);
+            // An empty version matches no file.
+            if let Some(unsealed) = self.unsealed(&head) {
+                for path in unsealed {
+                    versions.insert(path, String::new());
+                }
+            } else {
+                versions.values_mut().for_each(String::clear);
             }
             Some((files, versions))
         };

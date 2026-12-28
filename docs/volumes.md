@@ -191,6 +191,7 @@ sid=
 - Snapshots reuse unchanged files from previous snapshots. Each commit walks the tree. Use batches for many small files. Special files such as sockets can prevent a snapshot. History requires readable files and has a limit of 200,000 entries and 64 MiB of path names. Restores use local file copies and do not preserve guest ownership.
 - `GET /v1/volumes/{name}` reports live logical bytes, regular-file count and the latest API commit. Use `GET …/usage` for current totals or `GET …/files/usage?path=/project` for one folder. Check `too_large` or `complete` before treating a capped scan as exact.
 - `--volume-quota` is a byte limit per volume for API writes. The default is zero, which disables it. A write over the limit returns 403 with `quota_exceeded`. Guest writes, history, staging and filesystem overhead also use host space. Use filesystem quotas and monitor free disk space separately.
+- After an upgrade from v1.4.0 or earlier, the first API commit on each volume reads and copies the whole volume once, because older versions could keep an outdated copy of a file. Plan for the time, and for history space up to the size of the volume.
 - v1.4.0 and earlier could record a commit with more than 64 MiB of path names. You can still list and download its files with `at`, but you cannot restore it.
 - A retained commit lives on the same host as the data. Keep independent offline backups. Sandport has no multi-host replication, object storage, tag references or automatic branch merges.
 
