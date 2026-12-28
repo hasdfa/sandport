@@ -17,7 +17,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use std::{
     collections::BTreeMap,
     io,
@@ -87,7 +87,9 @@ struct Exec {
 #[serde(rename_all = "PascalCase")]
 struct Reply<'a> {
     status: u16,
-    body: Value,
+    // The guest controls this text. Parsing it into a Value can take 90 times its size in memory.
+    #[serde(borrow)]
+    body: &'a RawValue,
     #[serde(borrow)]
     data: Option<&'a str>,
     total: u64,

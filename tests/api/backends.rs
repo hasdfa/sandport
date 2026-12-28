@@ -146,6 +146,7 @@ case "$1" in
         test "$4" = /.sandport
         test "$5" = --guest
         /bin/cat > input
+        if [ -e reply ]; then /bin/cat reply; exit 0; fi
         echo '{"Status":200,"Body":{"result":{"stdout":"ok"}},"Total":0}' ;;
     *) exit 1 ;;
 esac
@@ -1217,4 +1218,40 @@ async fn verify_workspace(server: &Server) {
             assert_eq!(result["result"]["stdout"], "saved\n");
         })
         .await;
+}
+
+async fn sandbox() -> (TempDir, Server, String) {
+    let dir = TempDir::new().unwrap();
+    fixture(&dir, "gvisor");
+    let server = Server::start_with(&dir, "gvisor", |cmd| configure(cmd, &dir, "gvisor")).await;
+    let row = server.api("POST", "", "{}", 201).await;
+    let path = format!("/{}", row["id"].as_str().unwrap());
+    (dir, server, path)
+}
+
+#[tokio::test]
+async fn a_hostile_guest_reply_does_not_multiply_in_server_memory() {
+    let (dir, server, path) = sandbox().await;
+    let exec = format!("{path}/exec");
+    let body = format!("[{}0]", r#"{"":0},"#.repeat(200_000));
+    let reply = format!(r#"{{"Status":200,"Body":{body},"Data":null,"Total":0}}"#);
+    fs::write(dir.path().join("reply"), reply).unwrap();
+    let peak = || {
+        let status = fs::read_to_string(format!("/proc/{}/status", server.child.id())).unwrap();
+        let line = status.lines().find(|s| s.starts_with("VmHWM:")).unwrap();
+        line.split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            >> 10
+    };
+    let before = peak();
+    let res = server
+        .send(server.request("POST", &exec), r#"{"cmd":"true"}"#)
+        .await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.body(), body.as_bytes());
+    let used = peak() - before;
+    assert!(used < 32, "a 1.4 MB reply took {used} MiB");
 }
