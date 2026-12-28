@@ -191,6 +191,26 @@ sid=
 - Snapshots reuse unchanged files from previous snapshots. Each commit walks the tree. Use batches for many small files. Special files such as sockets can prevent a snapshot. History requires readable files and has a limit of 200,000 entries and 64 MiB of path names. Restores use local file copies and do not preserve guest ownership.
 - `GET /v1/volumes/{name}` reports live logical bytes, regular-file count and the latest API commit. Use `GET …/usage` for current totals or `GET …/files/usage?path=/project` for one folder. Check `too_large` or `complete` before treating a capped scan as exact.
 - `--volume-quota` is a byte limit per volume for API writes. The default is zero, which disables it. A write over the limit returns 403 with `quota_exceeded`. Guest writes, history, staging and filesystem overhead also use host space. Use filesystem quotas and monitor free disk space separately.
+- v1.4.0 and earlier could record a commit with more than 64 MiB of path names. You can still list and download its files with `at`, but you cannot restore it.
 - A retained commit lives on the same host as the data. Keep independent offline backups. Sandport has no multi-host replication, object storage, tag references or automatic branch merges.
+
+### Guests that run as another user
+
+Files in a volume keep the numeric owner of the guest process that wrote them. With Docker, gVisor or Kata, a guest running as root creates root-owned folders. If Sandport runs as an ordinary user, as in the quick start, it cannot empty those folders:
+
+- `DELETE /v1/volumes/{name}` returns 500. The name is free again, but the data stays on disk in a `.tmp*` folder.
+- A restore succeeds and leaves the previous files in a `.tmp*` folder.
+- API edits inside those folders return 403. Files that Sandport cannot read stop every API commit on that volume.
+
+Choose one of these setups before you create volumes:
+
+- Run Sandport as root, with a data directory owned by root.
+- Run guests as the user that runs Sandport. Set `USER` in the sandbox image to that numeric UID.
+
+To reclaim the space afterwards, stop Sandport and delete the leftovers as root. The command matches only Sandport's own staging folders, never files inside a volume. Check the list it prints before you run it again with `-exec rm -rf -- {} +` in place of `-print`.
+
+```bash
+sudo find /var/lib/sandport/volumes -mindepth 1 -maxdepth 2 -name '.tmp*' -prune -print
+```
 
 See the [route checklist](compatibility.csv) for the API subset.

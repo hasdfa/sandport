@@ -86,7 +86,7 @@ To restore the archive, stop the replacement through the API and set `NEW_SID` t
 
 ## Start and monitor
 
-Run as the owner of a private persistent directory with mode `0700`. Put the verified binary on the service's PATH. Inject a stable random `SANDPORT_KEY` of at least 24 characters through the service environment. Leave `SANDPORT_DATABASE_URL` unset for SQLite. This example uses the default loopback listener.
+Run as the owner of a private persistent directory with mode `0700`. If guests run as root and use named volumes, [run Sandport as root too](volumes.md#guests-that-run-as-another-user), or it cannot delete their files. Put the verified binary on the service's PATH. Inject a stable random `SANDPORT_KEY` of at least 24 characters through the service environment. Leave `SANDPORT_DATABASE_URL` unset for SQLite. This example uses the default loopback listener.
 
 ```bash
 docker image inspect alpine:3.22 --format '{{.Id}}' &&
