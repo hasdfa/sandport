@@ -1451,6 +1451,49 @@ async fn startup_cleanup_and_deletion_can_overlap() {
     panic!("deleted volumes are still on disk");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_name_never_gets_two_locks() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_temp, store) = fixture();
+    let held = Arc::new(AtomicBool::new(false));
+    let tasks = (0..8).map(|_| {
+        let (store, held) = (store.clone(), held.clone());
+        tokio::spawn(async move {
+            for _ in 0..500 {
+                let _guard = store.lock("demo").await;
+                assert!(!held.swap(true, Ordering::SeqCst));
+                tokio::task::yield_now().await;
+                held.store(false, Ordering::SeqCst);
+            }
+        })
+    });
+    for task in futures_util::future::join_all(tasks).await {
+        task.unwrap();
+    }
+    let _other = store.lock("other").await;
+    assert_eq!(
+        store.locks.lock().unwrap().len(),
+        1,
+        "unused names are kept"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_upload_keeps_no_file_and_no_slot() {
+    let (_temp, store) = fixture();
+    call(&store, request("PUT", "", ""), 201).await;
+    let body = futures_util::stream::unfold((), |()| async {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        Some((Ok::<_, std::io::Error>("x"), ()))
+    });
+    let slow = request("PUT", "/files/content?path=/a", Body::from_stream(body));
+    assert_eq!(store.handle(slow, false).await.unwrap_err().status, 408);
+    assert_eq!(store.transfers.available_permits(), 16);
+    let names = fs::read_dir(&store.dir).unwrap();
+    let names: Vec<_> = names.map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names, ["demo"]);
+}
+
 #[tokio::test]
 async fn a_deletion_interrupted_by_a_guest_frees_the_name_after_one_attempt() {
     use std::sync::atomic::{AtomicBool, Ordering};
