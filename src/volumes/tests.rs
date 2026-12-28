@@ -6,7 +6,7 @@ fn fixture() -> (tempfile::TempDir, Volumes) {
     let dir = tempfile::tempdir().unwrap();
     let store = Volumes {
         dir: dir.path().to_path_buf(),
-        locks: Arc::new(std::array::from_fn(|_| Arc::new(Mutex::new(())))),
+        locks: Arc::default(),
         transfers: Arc::new(Semaphore::new(16)),
         quota: 0,
     };
@@ -366,7 +366,7 @@ async fn kortix_batch_checks_hashes_before_any_publication_and_retries_once() {
     assert_eq!(fs::read_dir(&v.root).unwrap().count(), 0);
     call(&store, request("PUT", &put(&b), "end"), 204).await;
     let reopened = Volumes {
-        locks: Arc::new(std::array::from_fn(|_| Arc::new(Mutex::new(())))),
+        locks: Arc::default(),
         ..store.clone()
     };
     let (left, right) = tokio::join!(
@@ -750,4 +750,15 @@ async fn trickling_uploads_have_a_deadline() {
     let slow = writes::stage(req, dir.path(), FILE_LIMIT);
     let slow = tokio::time::timeout(std::time::Duration::from_secs(7200), slow).await;
     assert_eq!(slow.expect("upload never ended").unwrap_err().status, 408);
+}
+
+#[tokio::test]
+async fn work_on_one_volume_never_blocks_another_name() {
+    let (_temp, store) = fixture();
+    let _busy = store.lock("tenant-0").await;
+    for i in 1..256 {
+        let name = format!("tenant-{i}");
+        let free = tokio::time::timeout(std::time::Duration::from_secs(1), store.lock(&name));
+        assert!(free.await.is_ok(), "{name} waits for tenant-0");
+    }
 }

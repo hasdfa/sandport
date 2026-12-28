@@ -21,14 +21,13 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, Metadata, Permissions},
-    hash::{DefaultHasher, Hash, Hasher},
     io::{self, ErrorKind, Seek, SeekFrom},
     os::{
         fd::AsRawFd,
         unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 use tempfile::NamedTempFile;
 use tokio::{
@@ -65,7 +64,7 @@ pub struct Mounts {
 #[derive(Clone)]
 pub struct Volumes {
     dir: PathBuf,
-    locks: Arc<[Arc<Mutex<()>>; 64]>,
+    locks: Arc<std::sync::Mutex<HashMap<String, Weak<Mutex<()>>>>>,
     transfers: Arc<Semaphore>,
     quota: u64,
 }
@@ -169,19 +168,22 @@ impl Volumes {
             .create(&dir)?;
         Ok(Self {
             dir,
-            locks: Arc::new(std::array::from_fn(|_| Arc::new(Mutex::new(())))),
+            locks: Arc::default(),
             transfers: Arc::new(Semaphore::new(16)),
             quota: c.volume_quota,
         })
     }
 
     async fn lock(&self, name: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let mut h = DefaultHasher::new();
-        name.hash(&mut h);
-        self.locks[h.finish() as usize % self.locks.len()]
-            .clone()
-            .lock_owned()
-            .await
+        // One lock per name. A long commit must not block volumes of other tenants.
+        let lock = {
+            let mut locks = self.locks.lock().unwrap();
+            let lock = locks.get(name).and_then(Weak::upgrade).unwrap_or_default();
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            locks.insert(name.to_owned(), Arc::downgrade(&lock));
+            lock
+        };
+        lock.lock_owned().await
     }
 
     pub async fn live_path(&self, req: &MountRequest) -> Result<PathBuf> {
