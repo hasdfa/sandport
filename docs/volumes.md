@@ -188,7 +188,7 @@ sid=
 ## History, storage and recovery
 
 - Sandport keeps the 32 newest local commits, including creation until it ages out. API writes capture a snapshot of the live tree. Changes through a mount are visible immediately and enter history on the next successful API commit. Pause writers before relying on a consistent snapshot. Concurrent guest changes can interrupt a commit.
-- Snapshots reuse unchanged files from previous snapshots. Each commit walks the tree. Use batches for many small files. Special files such as sockets can prevent a snapshot. History requires readable files and has a 200,000-entry limit. Restores use local file copies and do not preserve guest ownership.
+- Snapshots reuse unchanged files from previous snapshots. Each commit walks the tree. Use batches for many small files. Special files such as sockets can prevent a snapshot. History requires readable files and has a limit of 200,000 entries and 64 MiB of path names. Restores use local file copies and do not preserve guest ownership.
 - `GET /v1/volumes/{name}` reports live logical bytes, regular-file count and the latest API commit. Use `GET …/usage` for current totals or `GET …/files/usage?path=/project` for one folder. Check `too_large` or `complete` before treating a capped scan as exact.
 - `--volume-quota` is a byte limit per volume for API writes. The default is zero, which disables it. A write over the limit returns 403 with `quota_exceeded`. Guest writes, history, staging and filesystem overhead also use host space. Use filesystem quotas and monitor free disk space separately.
 - A retained commit lives on the same host as the data. Keep independent offline backups. Sandport has no multi-host replication, object storage, tag references or automatic branch merges.

@@ -1050,3 +1050,23 @@ fn usage_and_listing_tolerate_files_a_guest_deletes_meanwhile() {
         );
     });
 }
+
+#[test]
+fn long_guest_paths_cannot_exhaust_server_memory() {
+    let (_temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    let dir = nest(&v.root, &"d".repeat(249), 16);
+    openat(&dir, "file", OFlags::CREATE, Mode::RUSR).unwrap();
+    for i in 0..17_000 {
+        rustix::fs::linkat(
+            &dir,
+            "file",
+            &dir,
+            format!("{i}"),
+            rustix::fs::AtFlags::empty(),
+        )
+        .unwrap();
+    }
+    assert_eq!(v.info("demo", true).unwrap()["too_large"], true);
+    assert_eq!(v.record("api", 0, 0, None).unwrap_err().status, 413);
+}

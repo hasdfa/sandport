@@ -9,6 +9,8 @@ use std::{
 };
 
 const ENTRY_LIMIT: usize = 200_000;
+// Commits keep every path in memory. A guest can make each one 4 KiB long.
+const PATH_LIMIT: usize = 64 << 20;
 const KEEP_COMMITS: usize = 32;
 const FLUSH_EACH: usize = 32;
 
@@ -63,6 +65,7 @@ fn walk(
     mut visit: impl FnMut(&File, &str, &str, &Metadata) -> Result<()>,
 ) -> Result<Usage> {
     let mut usage = Usage::default();
+    let mut path_bytes = 0;
     let mut pending = vec![String::new()];
     while let Some(path) = pending.pop() {
         let dir = match directory(root, &path, false) {
@@ -71,7 +74,7 @@ fn walk(
             dir => dir.map_err(file_error)?,
         };
         for item in fs::read_dir(descriptor(&dir)).map_err(file_error)? {
-            if usage.entries == ENTRY_LIMIT {
+            if usage.entries == ENTRY_LIMIT || path_bytes > PATH_LIMIT {
                 usage.stopped = true;
                 return Ok(usage);
             }
@@ -88,6 +91,7 @@ fn walk(
             if sub.len() >= 4096 {
                 return Err(invalid_path());
             }
+            path_bytes += sub.len();
             let meta = match fs::symlink_metadata(descriptor(&dir).join(&name)) {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 meta => meta.map_err(file_error)?,
@@ -437,7 +441,7 @@ fn copy_tree(
         return Err(err(
             413,
             "volume_too_large",
-            "Volume history supports at most 200000 entries",
+            "Volume history supports at most 200000 entries and 64 MiB of paths",
         ));
     }
     for (path, mode, modified) in dirs.into_iter().rev() {
