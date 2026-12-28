@@ -17,7 +17,7 @@ Use the [restart example](/sandport/examples/#keep-a-file-across-a-restart) to c
 
 ## Pause and resume
 
-On Docker, `pause` freezes the container in host memory and reports `stopped` with `memory_saved: true`. Use `resume` to continue. Losing the daemon or host loses the paused state.
+On Docker, `pause` freezes the container in host memory and reports `stopped` with `memory_saved: true`. Use `resume` to continue. The container's own entrypoint and the processes it started keep their memory. **Pausing ends commands, background processes and terminals started through the API**, so start those again after `resume`. Losing the daemon or host loses the paused state.
 
 ## Idle timeout and expiration
 
