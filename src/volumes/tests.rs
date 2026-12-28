@@ -983,3 +983,32 @@ fn history_sees_later_writes_through_a_guest_memory_map() {
         assert_eq!(fs::read(root.join("note")).unwrap(), [byte]);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conditional_write_never_discards_a_concurrent_guest_edit() {
+    let (_temp, mut store) = fixture();
+    store.quota = 1 << 30;
+    let v = store.create("demo", false).unwrap();
+    // The quota walk is the gap between the version check and publication.
+    for i in 0..3000 {
+        fs::write(v.root.join(format!("f{i}")), []).unwrap();
+    }
+    let note = v.root.join("note");
+    for i in 0..30u64 {
+        fs::write(&note, "original").unwrap();
+        let stat = json_call(&store, request("GET", "/files/stat?path=/note", ""), 200).await;
+        let mut save = request("PUT", "/files/content?path=/note&overwrite=true", "api");
+        let etag = stat["version"].as_str().unwrap().parse().unwrap();
+        save.headers_mut().insert(header::IF_MATCH, etag);
+        let (root, target) = (v.root.clone(), note.clone());
+        let guest = std::thread::spawn(move || {
+            fs::write(root.join("edit"), "guest").unwrap();
+            std::thread::sleep(std::time::Duration::from_micros(i * 300));
+            fs::rename(root.join("edit"), target).unwrap();
+        });
+        let status = store.handle(save, false).await.into_response().status();
+        guest.join().unwrap();
+        // The guest saved last, or its edit made the API request stale.
+        assert_eq!(fs::read_to_string(&note).unwrap(), "guest", "{status}");
+    }
+}

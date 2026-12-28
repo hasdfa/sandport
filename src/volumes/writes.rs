@@ -90,14 +90,14 @@ fn matches_version(headers: &HeaderMap, meta: Option<&Metadata>) -> Result<()> {
                 })
         });
         if !matched {
-            return Err(err(
-                412,
-                "file_changed",
-                "The file version no longer matches",
-            ));
+            return Err(stale());
         }
     }
     Ok(())
+}
+
+fn stale() -> ApiError {
+    err(412, "file_changed", "The file version no longer matches")
 }
 
 fn exists() -> ApiError {
@@ -157,7 +157,13 @@ impl<'a> Transaction<'a> {
         Ok(dir)
     }
 
-    pub(super) fn put(&mut self, path: &str, temp: NamedTempFile, overwrite: bool) -> Result<()> {
+    /// Publish a file and return the metadata of the one it replaced.
+    pub(super) fn put(
+        &mut self,
+        path: &str,
+        temp: NamedTempFile,
+        overwrite: bool,
+    ) -> Result<Option<Metadata>> {
         let (parent, name) = split(path);
         let dir = self.mkdir(parent)?;
         let slot = self.undo.len().to_string();
@@ -176,7 +182,9 @@ impl<'a> Transaction<'a> {
         renameat_with(rustix::fs::CWD, &staged, &dir, name, flags)
             .map_err(|e| file_error(e.into()))?;
         self.undo.push(Undo::Publish(path.into(), slot, exchange));
-        Ok(())
+        Ok(exchange
+            .then(|| fs::symlink_metadata(&staged))
+            .transpose()?)
     }
 
     pub(super) fn remove(&mut self, path: &str) -> Result<()> {
@@ -275,7 +283,17 @@ impl Volume {
         // The old contents are gone once this file replaces them.
         temp.as_file().sync_all()?;
         let mut tx = Transaction::new(self)?;
-        tx.put(path, temp, overwrite)?;
+        let displaced = tx.put(path, temp, overwrite)?;
+        // A guest can save the file after the check above. Renaming changes only its ctime.
+        let same = |a: &Metadata, b: &Metadata| {
+            (a.dev(), a.ino(), a.len()) == (b.dev(), b.ino(), b.len())
+                && (a.mtime(), a.mtime_nsec()) == (b.mtime(), b.mtime_nsec())
+        };
+        if headers.get(header::IF_MATCH).is_some_and(|v| v != "*")
+            && !displaced.zip(old).is_some_and(|(a, b)| same(&a, &b))
+        {
+            return Err(stale());
+        }
         let meta = metadata(&self.root, path)?.ok_or_else(storage_error)?;
         let mut answer = tx.commit(1, 0, None)?;
         answer["path"] = format!("/{path}").into();
