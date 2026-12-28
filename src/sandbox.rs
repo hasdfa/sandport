@@ -788,6 +788,8 @@ impl App {
             self.pool_changed.notify_one();
         }
         drop(admission);
+        // That row covers a crash. From here, `boot` records a create whose outcome is unknown.
+        b.creating = 0;
         let image = t.map_or(c.image.as_str(), |t| t.image.as_str());
         let entry = t.map_or("", |t| t.entrypoint.as_str());
         let result = async {

@@ -168,6 +168,8 @@ impl App {
         let _lease = b.gate.clone().lock_owned().await;
         b.creating = now();
         self.publish(&b).await?;
+        // The saved row covers a crash. `boot` records a create whose outcome is unknown.
+        b.creating = 0;
         drop(admission);
         let prepare = async {
             fs::create_dir_all(b.path(c).join("workspace"))?;

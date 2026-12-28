@@ -32,6 +32,7 @@ case "$1" in
         if [ "${5##*/}" = view ]; then mode=true; else mode=false; fi
         /usr/bin/stat -c "%d %i $mode" "$path" ;;
     inspect)
+        if [ -f absent ]; then echo "No such object" >&2; exit 1; fi
         case "$5" in
             *State.Status*)
                 read -r state < "$id.state"
@@ -677,4 +678,18 @@ async fn deletion_removes_read_only_guest_directories() {
         outside.metadata().unwrap().permissions().mode() & 0o777,
         0o555
     );
+}
+
+#[tokio::test]
+async fn a_create_that_never_asked_the_engine_frees_its_slot() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("absent"), "").unwrap();
+    // Staging live mounts fails without mount privileges, before any request to the engine.
+    let server = start_backend(&dir, true).await;
+    let reply = server.api("POST", "", "{}", 503).await;
+    assert_eq!(reply["code"], "mount_unavailable");
+    assert_eq!(server.api("GET", "", "", 200).await, json!([]));
 }
