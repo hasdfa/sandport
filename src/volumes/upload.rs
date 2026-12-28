@@ -1,6 +1,6 @@
 use super::*;
 use axum::http::HeaderMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use writes::{Transaction, attributes, check_target, metadata};
 
 pub(super) const BLOCK: u64 = 1 << 20;
@@ -155,6 +155,11 @@ impl Volume {
             if !entry.file_name().to_str().is_some_and(valid_upload) {
                 continue;
             }
+            // A crash can interrupt the removal of an upload after its reservation is gone.
+            if !entry.path().join("reservation.json").try_exists()? {
+                fs::remove_dir_all(entry.path())?;
+                continue;
+            }
             let info: Reservation = read(&entry.path(), "reservation.json")?;
             if info.expires_at <= Utc::now() {
                 fs::remove_dir_all(entry.path())?;
@@ -229,6 +234,7 @@ impl Volume {
         let blocks = plan.validate(self)?;
         // Assemble and re-hash the entire batch before making the first live change.
         let mut staged = Vec::with_capacity(plan.files.len());
+        let mut flush = history::Flush::default();
         for part in &plan.files {
             let mut temp = NamedTempFile::new_in(dir)?;
             for sha in &part.blocks {
@@ -242,8 +248,10 @@ impl Volume {
                 temp.write_all(&checked_block(block, sha, blocks[sha])?)?;
             }
             attributes(temp.as_file(), part.mode, part.mtime)?;
+            flush.add(temp.as_file())?;
             staged.push(temp.into_temp_path());
         }
+        flush.finish(dir)?;
         let mut tx = Transaction::new(self)?;
         for path in &plan.removes {
             tx.remove(file_path(path)?)?;

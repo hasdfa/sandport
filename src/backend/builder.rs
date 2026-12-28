@@ -3,7 +3,9 @@ use super::{
 };
 use crate::{Config, Result, Sandbox, image::Image};
 use regex::Regex;
-use std::{fs::File, io, path::Path, process::Stdio, sync::LazyLock, time::Duration};
+use std::{
+    collections::HashSet, fs::File, io, path::Path, process::Stdio, sync::LazyLock, time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     time::sleep,
@@ -106,18 +108,32 @@ pub(crate) async fn cleanup(c: &Config, template: &str) -> Result<()> {
         }
         sleep(Duration::from_secs(1)).await;
     }
-    b.cleanup().await
+    b.cleanup().await.map(drop)
 }
 
-// A previous server can leave a builder behind after its template already failed.
-pub(crate) async fn cleanup_all(c: &Config) -> Result<()> {
+// A previous server can leave a builder or its network behind after the template already failed.
+pub(crate) async fn leftovers(c: &Config) -> Result<HashSet<String>> {
     let filter = format!("label=sandport.build={}", engine::probe_marker(&c.dir));
     let format = r#"{{.Label "sandport.id"}}"#;
-    let ids = docker(&["ps", "-a", "--filter", &filter, "--format", format]).await?;
-    for id in ids.lines().filter_map(|id| id.strip_prefix("build-")) {
-        cleanup(c, id).await?;
+    let filter = ["--filter", &filter, "--format", format];
+    let guests = docker(&[&["ps", "-a"], filter.as_slice()].concat()).await?;
+    let networks = docker(&[&["network", "ls"], filter.as_slice()].concat()).await?;
+    Ok(guests
+        .lines()
+        .chain(networks.lines())
+        .filter_map(|id| id.strip_prefix("build-"))
+        .map(|id| format!("tpl_{id}"))
+        .collect())
+}
+
+pub(crate) async fn cleanup_until_gone(c: &Config, template: &str) {
+    while cleanup(c, template).await.is_err() {
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"build_cleanup_failed","id":template})
+        );
+        sleep(Duration::from_secs(5)).await;
     }
-    Ok(())
 }
 
 pub(crate) async fn build(
@@ -132,7 +148,8 @@ pub(crate) async fn build(
     let b = container(c, template);
     let name = b.container();
     let label = format!("sandport.id={}", b.id);
-    let owner = format!("sandport.build={}", engine::probe_marker(&c.dir));
+    let marker = engine::probe_marker(&c.dir);
+    let owner = format!("sandport.build={marker}");
     let runtime_arg = format!("--runtime={runtime}");
     let cpu = builder.cpu.to_string();
     let memory = format!("{}m", builder.ram);
@@ -149,7 +166,7 @@ pub(crate) async fn build(
         dir.join("context.tgz").display()
     );
     let network = if c.internet {
-        b.create_network(true).await?
+        b.create_network(true, Some(&marker)).await?
     } else {
         "none".into()
     };

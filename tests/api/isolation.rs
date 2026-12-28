@@ -48,7 +48,7 @@ async fn isolated_builds_kata() {
     verify_builds("kata", "io.containerd.kata.v2").await;
 }
 
-async fn start_build(s: &Server, name: &str, dockerfile: &str, status: u16) -> Value {
+pub(super) async fn start_build(s: &Server, name: &str, dockerfile: &str, status: u16) -> Value {
     let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
     // A path this long needs a PAX or GNU header.
     let long = format!("{}/note", "d".repeat(120));
@@ -63,7 +63,7 @@ async fn start_build(s: &Server, name: &str, dockerfile: &str, status: u16) -> V
     template(s, "POST", "/from-build", &body, status).await
 }
 
-async fn failed(s: &Server, tpl: &Value) -> String {
+pub(super) async fn failed(s: &Server, tpl: &Value) -> String {
     let path = format!("/{}", tpl["id"].as_str().unwrap());
     for _ in 0..240 {
         let row = template(s, "GET", &path, &Value::Null, 200).await;
@@ -190,6 +190,24 @@ ONBUILD RUN touch /triggered
         println!("{backend} build kernel: {kernel}");
     }).await;
 
+    // /lib is a link to usr/lib here. The check on layer paths must accept what BuildKit exports.
+    let linked = format!(
+        "FROM debian:12-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c\nRUN test -L /lib && mkdir /lib/made && echo made > /lib/made/file\nCOPY {}/note /lib/note\n",
+        "d".repeat(120)
+    );
+    let linked = start_build(&s, "linked", &linked, 200).await;
+    ready(&s, &linked).await;
+    sandbox(
+        &s,
+        json!({"template":"linked","cpu":1,"ram_mb":256}),
+        async |id, _| {
+            let cmd = json!("cat /usr/lib/made/file /usr/lib/note");
+            let output = successful(&s, &format!("/{id}"), cmd).await;
+            assert_eq!(output, "made\ncontext note");
+        },
+    )
+    .await;
+
     let broken = "FROM alpine:3.22\nRUN echo to-stdout; echo to-stderr >&2; exit 7\n";
     let broken = start_build(&s, "broken", broken, 200).await;
     let log = failed(&s, &broken).await;
@@ -229,7 +247,7 @@ ONBUILD RUN touch /triggered
     let log = failed(&s, &stopped).await;
     assert!(log.contains("server stopped during build"), "{log}");
     assert!(log.contains("load build definition"), "{log}");
-    for tpl in [&next, &base] {
+    for tpl in [&next, &base, &linked] {
         let path = format!("/{}", tpl["id"].as_str().unwrap());
         template(&s, "DELETE", &path, &Value::Null, 200).await;
     }

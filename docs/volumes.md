@@ -15,7 +15,7 @@ A block workspace is an ordinary local directory with one sandbox attachment at 
 
 ## Find a volume
 
-Sandport supports authenticated `GET /v1/volumes?limit=50` on Docker, gVisor and Podman. The response has a `volumes` array ordered by name, including detached volumes. Pass the returned `next_cursor` as `before` until the cursor is null. The default limit is 50 and the maximum is 200. The list reads metadata only. Fetch an individual volume for current usage.
+Sandport supports authenticated `GET /v1/volumes?limit=50` on Docker, gVisor, Kata and Podman. The response has a `volumes` array ordered by name, including detached volumes. Pass the returned `next_cursor` as `before` until the cursor is null. The default limit is 50 and the maximum is 200. The list reads metadata only. Fetch an individual volume for current usage.
 
 The [optional dashboard](../dashboard/README.md) uses `?paginated=true&limit=50&offset=0` for numbered pages with `rows`, `total` and `has_more`. The v1.0.0 server supports lookup by name. On that version the dashboard discovers names from sandbox mounts, and you can enter the name of a detached volume directly.
 
@@ -86,7 +86,7 @@ Other Files operations use the same named volume URL. For example, with `drive` 
 
 | Operation | Request | Notes |
 | --- | --- | --- |
-| List | `GET /files?path=/users&recursive=true&limit=100` | Pass the URL-encoded `next_cursor` back as `cursor` for the next page. Maximum 10,000 entries per page. |
+| List | `GET /files?path=/users&recursive=true&limit=100` | Pass the URL-encoded `next_cursor` back as `cursor` until it is null. A page can be short if a guest deletes files meanwhile. Maximum 10,000 entries per page. |
 | Create a folder | `POST /files/folder` | Send `{"path":"/project/notes"}`. Missing parents are created. |
 | Move | `POST /files/move` | Send `{"src":"/project/notes","dst":"/project/archive","overwrite":false}`. |
 | Remove | `DELETE /files?path=/project/archive` | Add `recursive=true` to remove a nonempty directory. |
@@ -125,9 +125,9 @@ volume_api "$drive/files/usage?path=/project" | jq -e '.bytes==1048579 and .file
 Each plan accepts up to 1 GiB across 10,000 paths with a 2 MiB JSON body limit. Use lowercase SHA-256, 1 MiB raw blocks and a final block of at most 1 MiB. Duplicate hashes within the plan need only one upload. A zero-byte file takes an empty array of blocks.
 
 - The server checks each hash and length on receipt and again before publishing the batch. A missing block returns 409. Complete the missing PUTs and retry. A mismatched block returns 400.
-- The API serializes commits and reads per volume. A repeated commit returns the original commit ID while it remains in history. Direct mount readers can observe individual file changes during a batch. A host crash can interrupt publication.
+- The API serializes commits and reads per volume. One busy volume does not delay others or the volume list. A repeated commit returns the original commit ID while it remains in history. Direct mount readers can observe individual file changes during a batch. A host crash can interrupt publication.
 - To bind a plan to a revision, include its `base_id` from `head_commit_id`. If the head moves, cancel the stale plan and start a new one. Use `GET …/files/upload` to list outstanding uploads and `DELETE …/files/upload/{uploadId}` to cancel.
-- Plans expire after one hour. Expired staging data is reclaimed on access. Each volume permits 16 pending plans and up to 2 GiB of reserved block data. The service admits 16 simultaneous binary upload requests. On 429, wait for `Retry-After` before retrying.
+- Plans expire after one hour. Expired staging data is reclaimed on access. Each volume permits 16 pending plans and up to 2 GiB of reserved block data. The service admits 16 simultaneous binary upload requests, each for up to 30 minutes. A longer upload, or one that sends nothing for 120 seconds, returns `408 request_timeout`. On 429, wait for `Retry-After` before retrying.
 
 ### 4. Mount a workspace and two folders
 
@@ -156,7 +156,7 @@ Each sandbox can mount up to 32 targets. Docker needs support for `volume-subpat
 
 ### 5. Restore only the disposable drive and clean up
 
-Restoring replaces the whole live tree. In this example the batch files disappear and the original note returns. An attached volume returns 409 on restore or deletion, even when its sandbox is stopped. Deleting a volume removes its local history and staged uploads.
+Restoring replaces the whole live tree. In this example the batch files disappear and the original note returns. An attached volume returns 409 on restore or deletion, even when its sandbox is stopped. While a restore or deletion runs, creating a sandbox with that volume or mounting it returns `409 volume_busy`. Deleting a volume removes its local history and staged uploads. If a leftover process still writes to it, Sandport frees the name after about ten seconds and removes the rest in the background.
 
 ```bash
 volume_api "$drive/commits?limit=5" | jq '.commits[] | {id,created_at,kind}'
@@ -170,7 +170,7 @@ finish_demo
 
 ## Live mounts on a dedicated host
 
-`--live-mounts` is opt-in. It requires a dedicated Linux Docker host, shared mount propagation and host mount privileges for Sandport. Enable the flag before creating a sandbox and keep it enabled across restarts while the data directory contains any live-mount sandboxes. The `/drives` root is read-only. Attachments can be changed at direct children such as `/drives/project`. Other create-time targets such as `/workspace` remain fixed. Attach while the sandbox is running. Close open file handles before detaching. If the mount is busy, the API returns 409. `GET /v1/volumes/{name}/mounts` lists attachments and marks stopped or archived ones as `parked`.
+`--live-mounts` is opt-in. It requires a dedicated Linux Docker host, shared mount propagation and host mount privileges for Sandport. Enable the flag before creating a sandbox and keep it enabled across restarts while the data directory contains any live-mount sandboxes. The `/drives` root is read-only. Attachments can be changed at direct children such as `/drives/project`. Other create-time targets such as `/workspace` remain fixed. Attach while the sandbox is running. Close open file handles before detaching. If the mount is busy, the API returns 409. `GET /v1/volumes/{name}/mounts` lists attachments and marks stopped or archived ones as `parked`. If a mounted folder no longer exists when Sandport restarts, the server still starts and reports that attachment as `failed`.
 
 For a separate test, repeat steps 1–3 with `--live-mounts` on the server command. Run this block in place of step 4, then run step 5. The mount path occupies one URL segment, so encode each slash as `%2F`.
 
@@ -187,10 +187,31 @@ sid=
 
 ## History, storage and recovery
 
-- Sandport keeps the 32 newest local commits, including creation until it ages out. API writes capture a snapshot of the live tree. Changes through a mount are visible immediately and enter history on the next successful API commit. Pause writers before relying on a consistent snapshot. Concurrent guest changes can interrupt a commit.
-- Snapshots reuse unchanged files from previous snapshots. Each commit walks the tree. Use batches for many small files. Special files such as sockets can prevent a snapshot. History requires readable files and has a 200,000-entry limit. Restores use local file copies and do not preserve guest ownership.
+- Sandport keeps the 32 newest local commits, including creation until it ages out. API writes capture a snapshot of the live tree. Changes through a mount are visible immediately and enter history on the next successful API commit. Pause writers before relying on a consistent snapshot. If a guest changes a file while it is copied, the commit returns `409 file_changed`. Retry it. If a guest saves a file while a request fails, its version stays. During a failed move, it can end up under the other name. If a guest has reused the name of a file or folder that a failed request had removed, Sandport puts the original next to it as `.sandport-*`. A crash can leave such a file too. Sandport never deletes them, so check their contents and remove them yourself. Guests should leave `.sandport-*` names alone while a request runs.
+- Snapshots reuse unchanged files from previous snapshots. Each commit walks the tree. Use batches for many small files. Special files such as sockets can prevent a snapshot. History requires readable files and has a limit of 200,000 entries and 64 MiB of path names. Restores use local file copies and do not preserve guest ownership.
 - `GET /v1/volumes/{name}` reports live logical bytes, regular-file count and the latest API commit. Use `GET …/usage` for current totals or `GET …/files/usage?path=/project` for one folder. Check `too_large` or `complete` before treating a capped scan as exact.
 - `--volume-quota` is a byte limit per volume for API writes. The default is zero, which disables it. A write over the limit returns 403 with `quota_exceeded`. Guest writes, history, staging and filesystem overhead also use host space. Use filesystem quotas and monitor free disk space separately.
+- After an upgrade from v1.4.0 or earlier, the first successful commit on each volume reads the whole volume once and compares it with the last snapshot, because older versions could keep an outdated copy of a file. Plan for the time. Files whose stored copy differs are copied again, which can take history space up to the size of the volume.
+- v1.4.0 and earlier could record a commit with more than 64 MiB of path names. You can still list and download its files with `at`, but you cannot restore it.
 - A retained commit lives on the same host as the data. Keep independent offline backups. Sandport has no multi-host replication, object storage, tag references or automatic branch merges.
+
+### Guests that run as another user
+
+Files in a volume keep the numeric owner of the guest process that wrote them. With Docker, gVisor or Kata, a guest running as root creates root-owned folders. If Sandport runs as an ordinary user, as in the quick start, it cannot empty those folders:
+
+- `DELETE /v1/volumes/{name}` returns 500. The name is free again, but the data stays on disk in a `.tmp*` folder.
+- A restore succeeds and leaves the previous files in a `.tmp*` folder.
+- API edits inside those folders return 403. Files that Sandport cannot read stop every API commit on that volume.
+
+Choose one of these setups before you create volumes:
+
+- Run Sandport as root, with a data directory owned by root.
+- Run guests as the user that runs Sandport. Set `USER` in the sandbox image to that numeric UID.
+
+To reclaim the space afterwards, stop Sandport and delete the leftovers as root. The command matches only Sandport's own staging folders, never files inside a volume. Check the list it prints before you run it again with `-exec rm -rf -- {} +` in place of `-print`.
+
+```bash
+sudo find /var/lib/sandport/volumes -mindepth 1 -maxdepth 2 -name '.tmp*' -prune -print
+```
 
 See the [route checklist](compatibility.csv) for the API subset.

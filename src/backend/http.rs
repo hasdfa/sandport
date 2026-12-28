@@ -104,10 +104,19 @@ pub(super) async fn request(
     path: &str,
     body: Option<&Value>,
 ) -> Result<(StatusCode, Value)> {
+    request_limited(method, path, body, 8 << 20).await
+}
+
+pub(super) async fn request_limited(
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    limit: usize,
+) -> Result<(StatusCode, Value)> {
     timeout(TIMEOUT, async {
         let response = send(method, path, body, false).await?;
         let status = response.status();
-        let data = to_bytes(response.into_body(), 8 << 20)
+        let data = to_bytes(response.into_body(), limit)
             .await
             .map_err(|_| unavailable())?;
         let json = if data.is_empty() {

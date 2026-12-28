@@ -21,6 +21,8 @@ CI runs both on x86-64 with Docker Engine 28. ARM64 is unverified, and no indepe
 | Podman | The same mechanisms, run by an unprivileged host user | Rootless Podman | Trusted code without a root daemon |
 | Local | Linux namespaces on the host kernel, with no resource limits | Linux 5.11+ | Offline development |
 
+Every backend needs Linux 5.6 or later on the host that runs Sandport.
+
 Remote Docker has the isolation of the Docker daemon it connects to. The network filter covers only Docker, gVisor and Kata on a local rootful Docker Engine. It does not cover Podman, local mode, rootless Docker or remote Docker.
 
 ### Kata
@@ -81,7 +83,7 @@ In v1.4.0 and later, `GET /v1/templates/{id}` returns the last 64 KiB of a faile
 
 **Cons**
 - Every build downloads its base image and starts from nothing. In our CI, a Node.js image with ffmpeg and a PostgreSQL client took about 95 seconds with Kata and 122 with gVisor.
-- Build files live in memory. A build uses up to `--build-memory-mb`, 8 GiB by default, and up to two run at once. The finished, uncompressed image must fit in that limit too, counting 4 KiB extra for each file.
+- Build files live in memory. A build uses up to `--build-memory-mb`, 8 GiB by default, and up to two run at once. The finished, uncompressed image must fit in that limit too, counting 4 KiB extra for each file and folder.
 - Docker on the host still unpacks the finished layers and applies `from-patch` uploads. Both handle untrusted files without running them. Keep Docker up to date.
 - Private base images are not supported.
 - The build log appears only after a build fails. You cannot follow a running build.
@@ -125,6 +127,7 @@ Sandport refuses to start if the runtime or the filter fails its check. It never
 ## What to handle yourself
 
 - **Tenant access.** Sandport has one service key, and it controls every sandbox and volume. Keep the API on a private network behind your own service. Authenticate users there, check which sandbox and volume each one may use, and never send the key to a client or a sandbox.
+- **Connection and request limits.** Sandport does not cap connections and cannot tell tenants apart. Put a proxy that limits connections in front, with an idle timeout for upstream connections below 120 seconds. Rate-limit upload URL requests (`POST /v1/templates/from-build/presign`) for each user, or one tenant can use up the shared upload slots. [Proxy settings](/sandport/operations/#start-and-monitor)
 - **Image storage.** Finished templates stay on the host until you delete them. Limit how many builds and templates each tenant may keep.
 - **Disk space.** Kata has no limit on a sandbox's writable layer. gVisor accepts `--disk-quota-gb` on overlay2 with XFS project quotas, but test on your host that it is enforced. `--volume-quota` covers API writes, not files written inside a sandbox. Use file system quotas and monitor free space, or one tenant can fill the disk for everyone.
 - **Internet abuse.** With `--internet`, a sandbox can reach any public address. A create request can only turn Internet access off for its sandbox. There are no hostname rules, bandwidth limits or per-sandbox allowlists, and `firewall --allow` exceptions apply to every sandbox. Apply finer controls upstream.

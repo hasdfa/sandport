@@ -1,5 +1,5 @@
 use crate::store::{self, DATABASE};
-use rustix::fs::{Dir, Mode, OFlags, openat};
+use rustix::fs::{Dir, Mode, OFlags, mkdirat, openat};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
@@ -60,9 +60,10 @@ impl<T: Read> Read for Checked<T> {
 
 fn append<W: Write>(tar: &mut Builder<W>, parent: &File, path: &Path) -> io::Result<()> {
     if path.as_os_str().len() >= 4096 || path.components().count() > 256 {
-        return Err(Error::other(
-            "Backup path exceeds the supported length or depth",
-        ));
+        return Err(Error::other(format!(
+            "Backup path exceeds the supported length or depth: {}",
+            path.display()
+        )));
     }
     let file: File = openat(
         parent,
@@ -171,14 +172,20 @@ fn metadata(file: &File, header: &Header, changed_owner: &mut bool) -> io::Resul
         *changed_owner |= uid != actual.uid() || gid != actual.gid();
     }
     file.set_permissions(Permissions::from_mode(header.mode()? & 0o777))?;
-    let time = UNIX_EPOCH
-        .checked_add(Duration::from_secs(header.mtime()?))
-        .ok_or_else(invalid)?;
+    // The header stores times before 1970 as negative numbers.
+    let seconds = header.mtime()?.cast_signed();
+    let offset = Duration::from_secs(seconds.unsigned_abs());
+    let time = if seconds < 0 {
+        UNIX_EPOCH.checked_sub(offset)
+    } else {
+        UNIX_EPOCH.checked_add(offset)
+    }
+    .ok_or_else(invalid)?;
     file.set_modified(time)?;
     file.sync_all()
 }
 
-fn read_archive(archive: &Path, dir: Option<&Path>) -> io::Result<()> {
+fn read_archive(archive: &Path, dir: Option<&File>) -> io::Result<()> {
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
@@ -225,12 +232,13 @@ fn read_archive(archive: &Path, dir: Option<&Path>) -> io::Result<()> {
         }
         found = true;
         if let Some(dir) = dir {
-            let dest = dir.join(path);
+            // Relative to the open directory, so its own path cannot push a long name over the limit.
             if kind.is_dir() {
-                fs::create_dir(&dest)?;
-                directories.push((dest, entry.header().clone()));
+                mkdirat(dir, &path, Mode::RWXU)?;
+                directories.push((path, entry.header().clone()));
             } else {
-                let mut file = File::create_new(dest)?;
+                let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+                let mut file = File::from(openat(dir, &path, flags, Mode::RUSR | Mode::WUSR)?);
                 if io::copy(&mut entry, &mut file)? != entry.size() {
                     return Err(invalid());
                 }
@@ -244,8 +252,12 @@ fn read_archive(archive: &Path, dir: Option<&Path>) -> io::Result<()> {
     if !found || long_name.is_some() || end != [0; 512] || expected != manifest(checked.1)? {
         return Err(invalid());
     }
-    for (path, header) in directories.into_iter().rev() {
-        metadata(&File::open(path)?, &header, &mut changed_owner)?;
+    if let Some(dir) = dir {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        for (path, header) in directories.into_iter().rev() {
+            let file = File::from(openat(dir, &path, flags, Mode::empty())?);
+            metadata(&file, &header, &mut changed_owner)?;
+        }
     }
     if changed_owner {
         eprintln!(
@@ -271,7 +283,7 @@ pub fn restore(dir: &Path, archive: &Path) -> io::Result<()> {
         .tempdir_in(parent)?;
     let lock = File::open(stage.path())?;
     lock.try_lock().map_err(Error::other)?;
-    read_archive(archive, Some(stage.path()))?;
+    read_archive(archive, Some(&lock))?;
     store::verify(stage.path())?;
     lock.sync_all()?;
     // POSIX rename can only replace an empty destination directory, even if a writer raced us.
@@ -327,6 +339,65 @@ mod tests {
         assert!(!dest.join("live").exists() && !dest.join("unrelated").exists());
         let reopened = Sqlite::open(&dest, "local").unwrap();
         assert_eq!(reopened.load().unwrap()[0].id, b.id);
+    }
+
+    #[test]
+    fn files_dated_before_1970_can_be_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dest) = (dir.path().join("src"), dir.path().join("dest"));
+        fs::create_dir_all(src.join("volumes/old")).unwrap();
+        fs::create_dir(&dest).unwrap();
+        fs::write(src.join("volumes/old/file"), b"data").unwrap();
+        let time = UNIX_EPOCH - Duration::from_secs(86_400);
+        for path in ["volumes/old/file", "volumes/old"] {
+            let file = File::open(src.join(path)).unwrap();
+            file.set_modified(time).unwrap();
+        }
+        let archive = dir.path().join("snapshot.tar");
+        create(&src, &archive).unwrap();
+        verify(&archive).unwrap();
+        restore(&dest, &archive).unwrap();
+        for path in ["volumes/old/file", "volumes/old"] {
+            let meta = dest.join(path).metadata().unwrap();
+            assert_eq!(meta.modified().unwrap(), time);
+        }
+    }
+
+    #[test]
+    fn longest_archived_path_can_be_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dest) = (dir.path().join("src"), dir.path().join("dest"));
+        fs::create_dir_all(src.join("volumes")).unwrap();
+        fs::create_dir(&dest).unwrap();
+        // The archive accepts 4095 bytes. The staging directory's own path must not count.
+        let folder = "d".repeat(200);
+        let mut path = PathBuf::from("volumes");
+        let root = File::open(&src).unwrap();
+        for _ in 0..20 {
+            path.push(&folder);
+            mkdirat(&root, &path, Mode::RWXU).unwrap();
+        }
+        path.push("f".repeat(4094 - path.as_os_str().len()));
+        let flags = OFlags::CREATE | OFlags::WRONLY;
+        let file = openat(&root, &path, flags, Mode::RUSR | Mode::WUSR).unwrap();
+        File::from(file).write_all(b"deep").unwrap();
+        let archive = dir.path().join("snapshot.tar");
+        create(&src, &archive).unwrap();
+        verify(&archive).unwrap();
+        restore(&dest, &archive).unwrap();
+        let root = File::open(&dest).unwrap();
+        let file = openat(&root, &path, OFlags::RDONLY, Mode::empty()).unwrap();
+        assert_eq!(io::read_to_string(File::from(file)).unwrap(), "deep");
+    }
+
+    #[test]
+    fn backup_names_a_path_that_is_too_deep() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let path = format!("volumes{}", "/d".repeat(256));
+        fs::create_dir_all(src.join(&path)).unwrap();
+        let err = create(&src, &dir.path().join("snapshot.tar")).unwrap_err();
+        assert!(err.to_string().ends_with(&format!("depth: {path}")));
     }
 
     #[test]

@@ -5,7 +5,7 @@ description: Install Sandport on Linux, start the Docker backend and verify a di
 
 In this walkthrough, Sandport runs directly on your Linux host. When you ask its API to create a sandbox, Sandport starts an Alpine container in Docker. You’ll run a command inside that container and read the file it creates. You can try this before connecting Kortix.
 
-Use a Linux x86-64 or ARM64 host with Docker Engine and its CLI. You’ll also need Bash, curl 7.82 or later, jq, OpenSSL, tar, gzip and GNU sha256sum. Run all three steps in the same Bash session so the verification script inherits the API key and you can stop the background server afterward.
+Use a Linux x86-64 or ARM64 host with kernel 5.6 or later, Docker Engine and its CLI. You’ll also need Bash, curl 7.82 or later, jq, OpenSSL, tar, gzip and GNU sha256sum. Run all three steps in the same Bash session so the verification script inherits the API key and you can stop the background server afterward.
 
 If you already run Sandport, read the [upgrade notes](/sandport/operations/#upgrade-to-v140) first. To run the server itself in a container, follow the [Docker image guide](/sandport/container/).
 

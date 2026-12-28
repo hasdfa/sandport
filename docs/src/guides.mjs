@@ -17,6 +17,7 @@ const links = {
   '../dashboard/README.md#prebuilt-linux-archive': 'dashboard/#prebuilt-linux-archive',
   'operations.md#tune-local-docker': 'operations/#tune-local-docker',
   'volumes.md': 'volumes/',
+  'volumes.md#guests-that-run-as-another-user': 'volumes/#guests-that-run-as-another-user',
   'compatibility.csv': 'compatibility.csv',
   'examples/quickstart.sh': 'examples/quickstart.sh',
 };

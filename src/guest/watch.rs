@@ -1,5 +1,5 @@
 use super::{
-    Operation, WIRE_LIMIT, failed,
+    Held, Operation, UNIT, WIRE_LIMIT, failed,
     files::file_error,
     response,
     search::{Entry, Snapshot, snapshot},
@@ -81,7 +81,8 @@ pub(super) fn serve(op: &Operation) -> io::Result<()> {
 }
 
 pub(super) async fn stream(
-    child: Child,
+    // Held until the stream ends.
+    child: (Child, Held),
     mut stdin: ChildStdin,
     stdout: ChildStdout,
     token: CancellationToken,
@@ -93,7 +94,8 @@ pub(super) async fn stream(
     input.push(b'\n');
     let ready = async {
         stdin.write_all(&input).await?;
-        reader.read_until(b'\n', &mut status).await
+        let mut line = (&mut reader).take(UNIT as u64);
+        line.read_until(b'\n', &mut status).await
     };
     tokio::select! {
         _ = token.cancelled() => return Err(err(409, "sandbox_not_running", "Watch canceled")),
@@ -101,7 +103,7 @@ pub(super) async fn stream(
         result = ready => result.map_err(|_| failed())?,
     };
     if status != b"ready\n" {
-        return response(&Operation::default(), &status);
+        return response(&Operation::default(), status, child.1);
     }
     let body = stream::unfold(
         (ReaderStream::new(reader), child, stdin),

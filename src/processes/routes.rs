@@ -1,5 +1,9 @@
 use super::{Control, Launch, MAX_INPUT, Process, Size};
-use crate::{App, Result, err, query, read_json, unsupported};
+use crate::{
+    App, Result, err,
+    guest::{arguments, body_size},
+    query, read_json, unsupported,
+};
 use axum::{
     Json, RequestExt,
     extract::{Request, WebSocketUpgrade},
@@ -8,7 +12,10 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{
+    Value, json,
+    value::{RawValue, to_raw_value},
+};
 use std::{
     collections::{BTreeMap, HashMap},
     time::Duration,
@@ -27,16 +34,9 @@ pub(super) fn number(params: &Query, name: &str, default: u64, min: u64, max: u6
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum Command {
-    Script(String),
-    Args(Vec<String>),
-}
-
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Start {
-    cmd: Command,
+    cmd: Box<RawValue>,
     cwd: Option<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
@@ -60,10 +60,7 @@ impl Size {
 
 impl Start {
     fn launch(self) -> Result<Launch> {
-        let cmd = match self.cmd {
-            Command::Script(script) => vec!["/bin/sh".into(), "-c".into(), script],
-            Command::Args(args) => args,
-        };
+        let cmd = arguments(&self.cmd)?;
         let cwd = self.cwd.unwrap_or_else(|| "/".into());
         if cmd.first().is_none_or(String::is_empty)
             || cmd.iter().any(|arg| arg.contains('\0'))
@@ -103,16 +100,22 @@ struct Input {
 
 #[derive(Deserialize)]
 struct Signal {
-    signal: Value,
+    signal: Box<RawValue>,
     group: Option<bool>,
 }
 
-fn signal_number(value: Value) -> Result<i32> {
+fn signal_number(signal: &RawValue) -> Result<i32> {
     const NAMES: &[&str] = &[
         "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2",
         "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG",
         "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
     ];
+    let unknown = || err(400, "invalid_signal", "Unknown signal");
+    // No name is longer than this, and a large value would take many times its size.
+    if signal.get().len() > 16 {
+        return Err(unknown());
+    }
+    let value: Value = serde_json::from_str(signal.get())?;
     if let Some(n @ 1..=64) = value.as_u64() {
         return Ok(n as i32);
     }
@@ -125,7 +128,7 @@ fn signal_number(value: Value) -> Result<i32> {
             return Ok(n as i32 + 1);
         }
     }
-    Err(err(400, "invalid_signal", "Unknown signal"))
+    Err(unknown())
 }
 
 impl Process {
@@ -183,7 +186,7 @@ impl Process {
             }
             ("POST", ["signal"]) => {
                 let input: Signal = read_json(req, false).await?;
-                let number = signal_number(input.signal)?;
+                let number = signal_number(&input.signal)?;
                 self.control(Control::Signal {
                     number,
                     group: input.group.unwrap_or(true),
@@ -208,6 +211,11 @@ impl Process {
 impl App {
     pub async fn process_route(&self, req: Request, sid: &str, rest: &[&str]) -> Result<Response> {
         let q = query(&req);
+        // Kept until the request has been handled.
+        let mut held = self.helpers(sid).await?.hold(&self.guest_memory)?;
+        if req.method() == "POST" {
+            held.json(body_size(&req)).await?;
+        }
         let (start, socket) = match (req.method().as_str(), rest) {
             ("POST", ["processes"]) => (read_json::<Start>(req, false).await?, None),
             ("GET", ["terminal"]) => {
@@ -217,10 +225,7 @@ impl App {
                     .map_err(|_| err(400, "invalid_upgrade", "Expected a WebSocket upgrade"))?;
                 (
                     Start {
-                        cmd: Command::Args(vec![
-                            q.get("shell").cloned().unwrap_or_else(|| "/bin/sh".into()),
-                            "-i".into(),
-                        ]),
+                        cmd: to_raw_value(&[q.get("shell").map_or("/bin/sh", |s| s), "-i"])?,
                         cwd: Some(q.get("cwd").cloned().unwrap_or_else(|| "/workspace".into())),
                         env: BTreeMap::new(),
                         pty: true,
@@ -265,10 +270,14 @@ impl App {
             _ => return Err(unsupported()),
         };
         let launch = start.launch()?;
-        let (_lease, mut b) = self.checkout(sid).await?;
-        self.access(&mut b, false).await?;
+        let b = {
+            let (_lease, mut b) = self.checkout(sid).await?;
+            self.access(&mut b, false).await?;
+            b
+        };
         let p = self.launch(&b, launch).await?;
         if let Some(ws) = socket {
+            p.sent.send_replace(0);
             let guard = p.stop.clone().drop_guard();
             return Ok(ws
                 .max_message_size(MAX_INPUT)

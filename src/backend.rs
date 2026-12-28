@@ -4,7 +4,7 @@ pub(crate) mod http;
 pub(crate) mod network;
 mod runtime;
 
-use crate::{Config, Result, Sandbox, err};
+use crate::{Config, Result, Sandbox, err, sandbox::now};
 pub(crate) use engine::usable_resolver;
 pub use engine::{check_kata, configure, engine, engine_command};
 use std::{
@@ -115,6 +115,14 @@ fn unavailable() -> crate::ApiError {
     err(503, "unavailable", "Container operation failed")
 }
 
+fn create_failed() -> crate::ApiError {
+    err(
+        503,
+        "container_create_failed",
+        "Docker rejected sandbox creation",
+    )
+}
+
 fn missing_object(stderr: &[u8], name: &str) -> bool {
     let reason = String::from_utf8_lossy(stderr);
     reason.contains("No such container")
@@ -122,6 +130,24 @@ fn missing_object(stderr: &[u8], name: &str) -> bool {
         || reason.contains("No such network")
         || reason.contains(&format!("network {name} not found"))
         || (engine() == "podman" && reason.contains("no such container") && reason.contains(name))
+}
+
+// The CLI also fails when it loses the daemon, which can still finish the request.
+fn refused(output: &Output) -> bool {
+    let answer = if engine() == "podman" {
+        "Error: "
+    } else {
+        "Error response from daemon: "
+    };
+    output.status.code().is_some_and(|code| code != 0)
+        && String::from_utf8_lossy(&output.stderr)
+            .lines()
+            // Exit code 125 adds this prefix, to local errors too.
+            .any(|line| {
+                line.strip_prefix("docker: ")
+                    .unwrap_or(line)
+                    .starts_with(answer)
+            })
 }
 
 async fn invoke(args: &[&str], stdin: &[u8]) -> Result<Output> {
@@ -207,18 +233,32 @@ impl Sandbox {
         }
     }
 
-    async fn create_network(&self, internet: bool) -> Result<String> {
+    async fn create_network(&self, internet: bool, owner: Option<&str>) -> Result<String> {
         if network::dedicated() {
-            return network::create(self, internet).await;
+            return network::create(self, internet, owner).await;
         }
         let name = self.container();
         let label = format!("sandport.id={}", self.id);
         let mut args = vec!["network", "create", "--label", &label];
+        let owner = owner.map(|owner| format!("sandport.build={owner}"));
+        if let Some(owner) = &owner {
+            args.extend(["--label", owner]);
+        }
         if !internet {
             args.push("--internal");
         }
         args.push(&name);
-        docker(&args).await?;
+        let output = invoke(&args, &[]).await?;
+        if refused(&output) {
+            return Err(err(
+                503,
+                "network_create_failed",
+                "Docker could not create the sandbox network",
+            ));
+        }
+        if !output.status.success() {
+            return Err(unavailable());
+        }
         Ok(name)
     }
 
@@ -431,10 +471,33 @@ impl Sandbox {
             }
             return Ok(());
         }
-        if http::direct() {
-            runtime::create(self, c, image, entry, env, mounts, internet).await?;
-            return self.start_container().await;
-        }
+        let created = if !entry.is_empty() && entry.trim().is_empty() {
+            Err(create_failed())
+        } else if http::direct() {
+            runtime::create(self, c, image, entry, env, mounts, internet).await
+        } else {
+            self.create_container(c, image, entry, env, mounts, internet)
+                .await
+        };
+        // Only a missing reply leaves the outcome open. Every refusal has its own code.
+        self.creating = if matches!(&created, Err(e) if e.code == "unavailable") {
+            now()
+        } else {
+            0
+        };
+        created?;
+        self.start_container().await
+    }
+
+    async fn create_container(
+        &self,
+        c: &Config,
+        image: &str,
+        entry: &str,
+        env: &BTreeMap<String, String>,
+        mounts: &[String],
+        internet: bool,
+    ) -> Result<()> {
         let resolver = if internet && container_runtime(&self.backend).is_some() {
             Some(write_resolver(c, &self.resolver_file(c), "").await?)
         } else {
@@ -446,7 +509,7 @@ impl Sandbox {
         let network = if podman {
             if internet { "pasta" } else { "none" }.to_owned()
         } else {
-            self.create_network(internet).await?
+            self.create_network(internet, None).await?
         };
         let cpu = self.cpu.to_string();
         let ram = format!("{}m", self.ram);
@@ -465,6 +528,8 @@ impl Sandbox {
             &network,
             "--pull=never",
             "--init",
+            // The engine starts each health check from the host, outside the sandbox's CPU limit.
+            "--no-healthcheck",
             "--cpus",
             &cpu,
             "--memory",
@@ -553,7 +618,7 @@ impl Sandbox {
             vars.push('\n');
         }
         let output = invoke(&args, vars.as_bytes()).await?;
-        if !output.status.success() {
+        if refused(&output) {
             if c.limits.disk_quota_gb > 0 {
                 let reason = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
                 if ["storage-opt", "storage option", "quota", "size option"]
@@ -567,15 +632,20 @@ impl Sandbox {
                     ));
                 }
             }
+            return Err(create_failed());
+        }
+        if !output.status.success() {
             return Err(unavailable());
         }
-        self.start_container().await
+        Ok(())
     }
 
-    pub async fn cleanup(&self) -> Result<()> {
+    // Reports whether a container was there to remove.
+    pub async fn cleanup(&self) -> Result<bool> {
         if http::direct() {
             return runtime::cleanup(self).await;
         }
+        let mut found = false;
         if self.backend != "local" {
             let name = self.container();
             for (kind, label) in [("container", ".Config.Labels"), ("network", ".Labels")] {
@@ -600,6 +670,7 @@ impl Sandbox {
                     return Err(unavailable());
                 }
                 let object = owned_object(&out.stdout, &self.id)?;
+                found |= kind == "container";
                 let args = if kind == "container" {
                     ["rm", "-fv", object]
                 } else {
@@ -611,7 +682,7 @@ impl Sandbox {
                 }
             }
         }
-        Ok(())
+        Ok(found)
     }
 }
 

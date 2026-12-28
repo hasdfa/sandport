@@ -1,5 +1,6 @@
 use crate::{
-    Config, Result, docker, equal, err, header, id, query, read_json, save_json, unsupported,
+    Config, Result, body_error, docker, equal, err, header, id, query, read_json, save_json,
+    unsupported,
 };
 use axum::{
     Json,
@@ -32,6 +33,7 @@ use std::{
 use tokio::{
     io::AsyncWriteExt,
     sync::{Mutex, Semaphore, watch},
+    task::JoinHandle,
     time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -40,6 +42,8 @@ const MAX_UPLOAD: u64 = 1 << 30;
 const MAX_EXPANDED: u64 = 4 << 30;
 const DEADLINE: Duration = Duration::from_secs(600);
 const WORK_PREFIX: &str = ".build-";
+const MAX_PRESIGNED: usize = 256;
+const MAX_STARTED: usize = 4;
 const MAX_AGE: Duration = Duration::from_secs(900);
 static NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("^[a-z0-9][a-z0-9._-]{0,127}$").unwrap());
@@ -152,6 +156,12 @@ impl Templates {
             .mode(0o700)
             .create(&dir)?;
         let mut rows = HashMap::new();
+        let isolated = crate::backend::container_runtime(&c.backend).is_some();
+        let mut leftovers = if isolated {
+            crate::backend::builder::leftovers(c).await?
+        } else {
+            HashSet::new()
+        };
         if c.backend != "local" {
             for entry in fs::read_dir(&dir)? {
                 let path = entry?.path();
@@ -178,8 +188,8 @@ impl Templates {
                 };
                 row.image = image_name(&row.id);
                 if row.state == "building" {
-                    if crate::backend::container_runtime(&c.backend).is_some() {
-                        crate::backend::builder::cleanup(c, &row.id).await?;
+                    if isolated {
+                        leftovers.insert(row.id.clone());
                     }
                     row.state = "failed".into();
                     row.build_logs = "[build failed] server restarted during build".into();
@@ -202,7 +212,7 @@ impl Templates {
                 },
             );
         }
-        Ok(Self {
+        let templates = Self {
             config: c.clone(),
             dir,
             rows: Arc::new(Mutex::new(rows)),
@@ -210,7 +220,18 @@ impl Templates {
             slots: Arc::new(Semaphore::new(2)),
             building: Arc::default(),
             shutdown: CancellationToken::new(),
-        })
+        };
+        for id in leftovers {
+            if crate::backend::builder::cleanup(c, &id).await.is_err() {
+                // One stuck guest must not stop the server. It keeps its capacity until it is gone.
+                let (c, reservation) = (c.clone(), templates.reserve());
+                tokio::spawn(async move {
+                    let _reservation = reservation;
+                    crate::backend::builder::cleanup_until_gone(&c, &id).await;
+                });
+            }
+        }
+        Ok(templates)
     }
 
     pub fn reserve(&self) -> Reservation {
@@ -334,54 +355,81 @@ impl Templates {
                 }
                 Ok(Json(json!({"template_id": key, "region": "local", "state":"ready", "status":"ready"})).into_response())
             }
-            (Method::DELETE, ["", "v1", "templates", key]) => {
-                let mut rows = self.rows.lock().await;
-                let row = rows.get(*key).ok_or_else(missing)?;
-                if rows
-                    .values()
-                    .any(|other| other.state == "building" && other.source_template_id == row.id)
-                {
-                    return Err(err(
-                        409,
-                        "template_in_use",
-                        "A patch is using this template",
-                    ));
-                }
-                if row.id == self.config.template {
-                    return Err(err(
-                        409,
-                        "template_in_use",
-                        "The configured template belongs to the operator",
-                    ));
-                }
-                if row.state == "ready" {
-                    let filter = format!("ancestor={}", row.image);
-                    let uses = docker(&["ps", "-aq", "--filter", &filter])
-                        .await
-                        .map_err(|_| err(502, "docker_error", "Cannot check template usage"))?
-                        .split_whitespace()
-                        .count();
-                    if uses > 0 {
-                        return Ok((
-                            StatusCode::CONFLICT,
-                            Json(json!({
-                                "code":"template_in_use", "error":"Template in use", "in_use": uses
-                            })),
-                        )
-                            .into_response());
-                    }
-                    docker(&["image", "rm", "--no-prune", &row.image])
-                        .await
-                        .map_err(|_| err(502, "docker_error", "Cannot remove template image"))?;
-                } else if row.state != "failed" {
-                    return Err(err(409, "build_in_progress", "Template is busy"));
-                }
-                fs::remove_file(self.dir.join(format!("{key}.json")))?;
-                rows.remove(*key);
-                Ok(Json(json!({"id": key, "ok": true})).into_response())
-            }
             _ => Err(unsupported()),
         }
+    }
+
+    // Runs before the row is marked, so a refusal never hides the template. Docker itself refuses
+    // to remove an image that another container starts to use after this.
+    pub async fn refuse_used(&self, key: &str) -> Result<Option<Response>> {
+        let row = self.rows.lock().await.get(key).cloned();
+        let Some(row) = row.filter(|r| r.state == "ready" && r.id != self.config.template) else {
+            return Ok(None);
+        };
+        let filter = format!("ancestor={}", row.image);
+        let uses = docker(&["ps", "-aq", "--filter", &filter])
+            .await
+            .map_err(|_| err(502, "docker_error", "Cannot check template usage"))?
+            .split_whitespace()
+            .count();
+        Ok((uses > 0).then(|| {
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "code":"template_in_use", "error":"Template in use", "in_use": uses
+                })),
+            )
+                .into_response()
+        }))
+    }
+
+    // The row stays unusable while Docker works, so callers need no lock until it finishes.
+    pub async fn start_delete(&self, key: &str) -> Result<JoinHandle<Result<Response>>> {
+        if self.config.backend == "local" {
+            return Err(unsupported());
+        }
+        let mut records = self.rows.lock().await;
+        let row = records
+            .get(key)
+            .cloned()
+            .ok_or_else(|| err(404, "template_not_found", "Template not found"))?;
+        if records
+            .values()
+            .any(|other| other.state == "building" && other.source_template_id == row.id)
+        {
+            return Err(err(
+                409,
+                "template_in_use",
+                "A patch is using this template",
+            ));
+        }
+        if row.id == self.config.template {
+            return Err(err(
+                409,
+                "template_in_use",
+                "The configured template belongs to the operator",
+            ));
+        }
+        if !matches!(row.state.as_str(), "ready" | "failed") {
+            return Err(err(409, "build_in_progress", "Template is busy"));
+        }
+        let deleting = Template {
+            state: "deleting".into(),
+            ..row.clone()
+        };
+        records.insert(row.id.clone(), deleting);
+        let rows = self.rows.clone();
+        let path = self.dir.join(format!("{key}.json"));
+        Ok(tokio::spawn(async move {
+            let result = remove(&row, &path).await;
+            let mut rows = rows.lock().await;
+            if result.is_ok() {
+                rows.remove(&row.id);
+            } else {
+                rows.insert(row.id.clone(), row.clone());
+            }
+            result.map(|()| Json(json!({"id": row.id, "ok": true})).into_response())
+        }))
     }
 
     async fn presign(&self, req: Request) -> Result<Response> {
@@ -396,7 +444,7 @@ impl Templates {
             ));
         }
         let mut uploads = self.uploads.lock().await;
-        if uploads.len() >= 4 {
+        if uploads.len() >= MAX_PRESIGNED {
             return Err(err(429, "rate_limited", "Too many pending uploads"));
         }
         let (key, signature) = (id(), id());
@@ -435,9 +483,14 @@ impl Templates {
         };
         let mut cancelled = {
             let mut uploads = self.uploads.lock().await;
+            // Starting an upload consumes its signature. Its file counts until a build takes it.
+            let started = uploads.values().filter(|u| u.signature.is_empty()).count();
             let upload = uploads.get_mut(key).ok_or_else(invalid)?;
             if upload.signature.is_empty() || !equal(&upload.signature, signature) {
                 return Err(invalid());
+            }
+            if started >= MAX_STARTED {
+                return Err(err(429, "rate_limited", "Too many pending uploads"));
             }
             upload.signature.clear();
             upload.cancel.subscribe()
@@ -638,7 +691,11 @@ impl Templates {
         let config = self.config.clone();
         let shutdown = self.shutdown.clone();
         let mut records = rows.lock().await;
-        if !row.source_template_id.is_empty() && !records.contains_key(&row.source_template_id) {
+        if !row.source_template_id.is_empty()
+            && records
+                .get(&row.source_template_id)
+                .is_none_or(|source| source.state != "ready")
+        {
             return Err(err(409, "template_not_found", "Source template removed"));
         }
         save_json(&path, &row)?;
@@ -676,6 +733,21 @@ impl Templates {
     }
 }
 
+async fn remove(row: &Template, path: &Path) -> Result<()> {
+    // An interrupted build can leave an image, and an interrupted delete can leave none.
+    let removed = docker(&["image", "rm", "--no-prune", &row.image])
+        .await
+        .is_ok()
+        || docker(&["image", "ls", "-q", &row.image])
+            .await
+            .is_ok_and(|ids| ids.is_empty());
+    if !removed {
+        return Err(err(502, "docker_error", "Cannot remove template image"));
+    }
+    fs::remove_file(path)?;
+    Ok(())
+}
+
 async fn receive(req: Request, dir: &Path) -> Result<File> {
     let large = || err(413, "upload_too_large", "Maximum upload size is 1 GiB");
     if header(&req, "content-length")
@@ -688,7 +760,8 @@ async fn receive(req: Request, dir: &Path) -> Result<File> {
     let mut file = tokio::fs::File::from_std(tempfile::tempfile_in(dir)?);
     let mut size = 0u64;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| err(400, "upload_error", "Could not read upload"))?;
+        let chunk =
+            chunk.map_err(|e| body_error(e, err(400, "upload_error", "Could not read upload")))?;
         size += chunk.len() as u64;
         if size > MAX_UPLOAD {
             return Err(large());
@@ -771,6 +844,7 @@ async fn build_isolated(
     let work = work_dir(dir).map_err(|_| "Cannot create isolated directory")?;
     let limit = c.builder.as_ref().ok_or(FAILED)?.bytes();
     let mut log = Vec::new();
+    let mut started = false;
     let run = async {
         let (target, name) = (work.path().join("context.tgz"), dockerfile.clone());
         tokio::task::spawn_blocking(move || {
@@ -781,6 +855,7 @@ async fn build_isolated(
         .ok()
         .and_then(|r| r.ok())
         .ok_or("invalid or oversized gzip input, or missing Dockerfile")?;
+        started = true;
         let output = crate::backend::builder::build(c, &row.id, &dockerfile, work.path(), &mut log)
             .await
             .map_err(|_| FAILED)?;
@@ -807,15 +882,21 @@ async fn build_isolated(
         _ = shutdown.cancelled() => Err("server stopped during build"),
     };
     // The caller holds the reservation until the guest is really gone.
-    while crate::backend::builder::cleanup(c, &row.id).await.is_err() {
-        eprintln!("{}", json!({"event":"build_cleanup_failed","id":row.id}));
-        sleep(Duration::from_secs(5)).await;
-    }
-    if result.is_err() {
-        // Docker can finish a create after its client is gone.
-        sleep(Duration::from_secs(1)).await;
-        let _ = crate::backend::builder::cleanup(c, &row.id).await;
-        let _ = docker(&["image", "rm", &row.image]).await;
+    if started {
+        crate::backend::builder::cleanup_until_gone(c, &row.id).await;
+        if result.is_err() {
+            // Docker can finish a create after its client is gone, and much later on a busy host.
+            sleep(Duration::from_secs(1)).await;
+            let _ = crate::backend::builder::cleanup(c, &row.id).await;
+            let _ = docker(&["image", "rm", &row.image]).await;
+            let (c, id) = (c.clone(), row.id.clone());
+            tokio::spawn(async move {
+                for delay in [10, 60, 600] {
+                    sleep(Duration::from_secs(delay)).await;
+                    let _ = crate::backend::builder::cleanup(&c, &id).await;
+                }
+            });
+        }
     }
     result.map_err(|reason| {
         let log = crate::backend::builder::log_text(&log);
@@ -959,6 +1040,47 @@ mod tests {
         for invalid in ["/absolute", "sub/../../escape"] {
             assert!(validate(archive(Some(invalid)), "Dockerfile", MAX_EXPANDED).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn idle_presigns_do_not_block_uploads() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config::test(root.path().to_owned());
+        let store = Templates::new(&config).await.unwrap();
+        let presign = async || {
+            let req = Request::post("/v1/templates/from-build/presign")
+                .body(Body::empty())
+                .unwrap();
+            let res = store.handle(req).await?;
+            let bytes = to_bytes(res.into_body(), 4096).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            Ok::<_, crate::ApiError>(body["upload_url"].as_str().unwrap().to_owned())
+        };
+        let put = async |url: &str| {
+            let body = Body::from(vec![0x1f, 0x8b]);
+            store.handle(Request::put(url).body(body).unwrap()).await
+        };
+        let mut urls = Vec::new();
+        for _ in 0..5 {
+            urls.push(presign().await.unwrap());
+        }
+        for url in &urls[..4] {
+            assert!(put(url).await.is_ok());
+        }
+        assert_eq!(put(&urls[4]).await.unwrap_err().status, 429);
+        store
+            .uploads
+            .lock()
+            .await
+            .retain(|key, _| !urls[0].contains(key));
+        assert!(
+            put(&urls[4]).await.is_ok(),
+            "a refused upload can be retried"
+        );
+        while store.uploads.lock().await.len() < MAX_PRESIGNED {
+            presign().await.unwrap();
+        }
+        assert_eq!(presign().await.unwrap_err().status, 429);
     }
 
     #[tokio::test]

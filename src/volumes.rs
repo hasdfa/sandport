@@ -2,7 +2,10 @@ mod history;
 mod upload;
 mod writes;
 
-use crate::{ApiError, Config, Result, docker, err, id, query, read_json, save_json, unsupported};
+use crate::{
+    ApiError, Config, Result, body_error, docker, err, id, local::remove_tree, query, read_json,
+    save_json, unsupported,
+};
 use axum::{
     Json,
     body::Body,
@@ -19,14 +22,15 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, Metadata, Permissions},
-    hash::{DefaultHasher, Hash, Hasher},
-    io::{self, ErrorKind, Seek, SeekFrom},
+    io::{self, ErrorKind, Seek, SeekFrom, Write},
+    mem::ManuallyDrop,
     os::{
         fd::AsRawFd,
         unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock, Weak, mpsc},
+    time::Duration,
 };
 use tempfile::NamedTempFile;
 use tokio::{
@@ -63,9 +67,70 @@ pub struct Mounts {
 #[derive(Clone)]
 pub struct Volumes {
     dir: PathBuf,
-    locks: Arc<[Arc<Mutex<()>>; 64]>,
+    locks: Arc<std::sync::Mutex<HashMap<String, Weak<Mutex<()>>>>>,
     transfers: Arc<Semaphore>,
     quota: u64,
+}
+
+// Remove what a crash or a guest that kept writing left behind.
+static REAPER: LazyLock<mpsc::Sender<PathBuf>> = LazyLock::new(|| {
+    const RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+    let (sender, paths) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut left: Vec<PathBuf> = Vec::new();
+        loop {
+            left.extend(paths.recv_timeout(RETRY));
+            left.extend(paths.try_iter());
+            left.retain(|path| {
+                let removed = if path.is_dir() {
+                    remove_tree(path)
+                } else {
+                    fs::remove_file(path)
+                };
+                match removed.map_err(|e| e.kind()) {
+                    Ok(()) | Err(ErrorKind::NotFound) => false,
+                    Err(ErrorKind::DirectoryNotEmpty) => true,
+                    Err(_) => {
+                        eprintln!("Unable to remove interrupted volume work");
+                        false
+                    }
+                }
+            });
+        }
+    });
+    sender
+});
+
+fn discard(path: &Path) -> io::Result<()> {
+    match remove_tree(path) {
+        Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => {
+            let _ = REAPER.send(path.to_owned());
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+// tempfile deletes recursively, and a guest's nesting depth would overflow the stack.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(parent: &Path) -> io::Result<Self> {
+        Ok(Self(tempfile::tempdir_in(parent)?.keep()))
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+    // Remove it now and report failures. Dropping it afterwards would try a second time.
+    fn close(self) -> io::Result<()> {
+        discard(&ManuallyDrop::new(self).0)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = discard(&self.0);
+    }
 }
 
 struct Volume {
@@ -104,7 +169,7 @@ fn relative(path: &str) -> Option<&str> {
     .then_some(path)
 }
 
-fn descriptor(file: &File) -> PathBuf {
+pub(crate) fn descriptor(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
@@ -165,21 +230,59 @@ impl Volumes {
             .recursive(true)
             .mode(0o700)
             .create(&dir)?;
-        Ok(Self {
+        let volumes = Self {
             dir,
-            locks: Arc::new(std::array::from_fn(|_| Arc::new(Mutex::new(())))),
+            locks: Arc::default(),
             transfers: Arc::new(Semaphore::new(16)),
             quota: c.volume_quota,
-        })
+        };
+        // Start the thread now, where a failure to do so stops the server at once.
+        LazyLock::force(&REAPER);
+        for path in volumes.leftovers()? {
+            let _ = REAPER.send(path);
+        }
+        Ok(volumes)
+    }
+
+    // Only a crash leaves staging and unpublished snapshots behind. Collect them before serving.
+    fn leftovers(&self) -> Result<Vec<PathBuf>> {
+        let mut lost = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if name.starts_with(".tmp") {
+                lost.push(path);
+                continue;
+            }
+            let Ok(Some(volume)) = self.lookup(&name) else {
+                continue;
+            };
+            let (Ok(history), Ok(children)) = (volume.history(), fs::read_dir(&path)) else {
+                continue;
+            };
+            for child in children.flatten() {
+                let name = child.file_name().to_string_lossy().into_owned();
+                let unpublished = name.starts_with("cmt_")
+                    && !history.is_empty()
+                    && history.iter().all(|c| c["id"] != name);
+                if unpublished || name.starts_with(".tmp") {
+                    lost.push(child.path());
+                }
+            }
+        }
+        Ok(lost)
     }
 
     async fn lock(&self, name: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let mut h = DefaultHasher::new();
-        name.hash(&mut h);
-        self.locks[h.finish() as usize % self.locks.len()]
-            .clone()
-            .lock_owned()
-            .await
+        // One lock per name. A long commit must not block volumes of other tenants.
+        let lock = {
+            let mut locks = self.locks.lock().unwrap();
+            let lock = locks.get(name).and_then(Weak::upgrade).unwrap_or_default();
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            locks.insert(name.to_owned(), Arc::downgrade(&lock));
+            lock
+        };
+        lock.lock_owned().await
     }
 
     pub async fn live_path(&self, req: &MountRequest) -> Result<PathBuf> {
@@ -223,9 +326,14 @@ impl Volumes {
         fs::create_dir(&root)?;
         // The guest UID can differ from the service UID. Only the inner directory is mounted.
         fs::set_permissions(&root, Permissions::from_mode(0o777))?;
-        fs::write(temp.path().join("id"), &id)?;
+        let save = |name: &str, data: &[u8]| {
+            let mut file = File::create_new(temp.path().join(name))?;
+            file.write_all(data)?;
+            file.sync_all()
+        };
+        save("id", id.as_bytes())?;
         if block {
-            fs::write(temp.path().join("block"), [])?;
+            save("block", &[])?;
         }
         let mut volume = Volume {
             id,
@@ -236,6 +344,7 @@ impl Volumes {
         volume.record("init", 0, 0, None)?;
         let parent = self.dir.join(name);
         fs::rename(temp.path(), &parent)?;
+        File::open(&self.dir)?.sync_all()?;
         volume.root = parent.join(&volume.id);
         Ok(volume)
     }
@@ -368,10 +477,17 @@ impl Volumes {
         let cursor = more.then(|| names.last().cloned()).flatten();
         let mut rows = Vec::new();
         for name in names.into_iter().skip(offset) {
-            let _guard = self.lock(&name).await;
             let store = self.clone();
+            // Do not lock. One busy volume would hold up the whole list.
             let row = tokio::task::spawn_blocking(move || {
-                store.lookup(&name)?.map(|v| v.summary(&name)).transpose()
+                let Some(volume) = store.lookup(&name)? else {
+                    return Ok(None);
+                };
+                let row = volume.summary(&name);
+                if row.is_err() && store.lookup(&name)?.is_none_or(|v| v.id != volume.id) {
+                    return Ok(None);
+                }
+                row.map(Some)
             })
             .await
             .map_err(|_| storage_error())??;
@@ -476,12 +592,17 @@ impl Volumes {
                         )
                     })?;
             }
-            // Remove the name before asynchronous garbage collection can be interrupted.
-            let trash = tempfile::tempdir_in(&self.dir)?;
-            fs::rename(volume.parent(), trash.path().join("deleted"))?;
-            tokio::task::spawn_blocking(move || trash.close())
-                .await
-                .map_err(|_| storage_error())??;
+            let dir = self.dir.clone();
+            tokio::task::spawn_blocking(move || {
+                let _guard = lock;
+                // Remove the name first. Collecting the files can be interrupted.
+                let trash = Scratch::new(&dir)?;
+                fs::rename(volume.parent(), trash.path().join("deleted"))?;
+                File::open(&dir)?.sync_all()?;
+                trash.close()
+            })
+            .await
+            .map_err(|_| storage_error())??;
             return Ok(StatusCode::NO_CONTENT.into_response());
         }
         let store = self.clone();
@@ -761,13 +882,17 @@ fn listing(
         })
         .unwrap_or_default();
     let mut entries = Vec::new();
-    let mut stack = vec![(
-        dir,
-        path.trim_end_matches('/').to_owned(),
-        cursor,
-        BTreeSet::new(),
-    )];
-    while let Some((parent, prefix, after, mut names)) = stack.pop() {
+    // Names a guest deletes meanwhile still count toward the page, which bounds the names we keep.
+    let (mut used, mut last) = (0, String::new());
+    let base = path.trim_end_matches('/');
+    let mut stack = vec![(base.to_owned(), cursor, BTreeSet::new())];
+    while let Some((prefix, after, mut names)) = stack.pop() {
+        // Reopen each level. A guest can nest more folders than the process may hold open.
+        let level = prefix[base.len()..].trim_start_matches('/');
+        let parent = match directory(&descriptor(&dir), level, false) {
+            Err(e) if e.kind() == ErrorKind::NotFound && !level.is_empty() => continue,
+            parent => parent.map_err(file_error)?,
+        };
         let (start, rest) = after.split_once('/').unwrap_or((after, ""));
         if names.is_empty() {
             // Retain at most one page of sorted names plus a possible cursor directory and lookahead.
@@ -779,7 +904,7 @@ fn listing(
                     .map_err(|_| err(400, "invalid_path", "Invalid UTF-8 filename"))?;
                 if name.as_str() >= start {
                     names.insert(name);
-                    if names.len() > limit + 2 - entries.len() {
+                    if names.len() > limit + 2 - used {
                         names.pop_last();
                     }
                 }
@@ -790,25 +915,25 @@ fn listing(
             if path.len() > 4096 {
                 return Err(err(400, "invalid_path", "Volume path is too long"));
             }
-            let meta = fs::symlink_metadata(descriptor(&parent).join(&name)).map_err(file_error)?;
             if name != start {
-                if entries.len() == limit {
-                    let next = entries.last().and_then(|v: &Value| v.get("path"));
-                    return Ok(json!({"entries": entries, "next_cursor":next}));
+                if used == limit {
+                    return Ok(json!({"entries": entries, "next_cursor":last}));
                 }
+                used += 1;
+                last.clone_from(&path);
+            }
+            let meta = match fs::symlink_metadata(descriptor(&parent).join(&name)) {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                meta => meta.map_err(file_error)?,
+            };
+            if name != start {
                 entries.push(entry(&path, &meta));
             }
             if recursive && meta.is_dir() {
-                let child = child_dir(&parent, name.as_ref()).map_err(file_error)?;
                 if !names.is_empty() {
-                    stack.push((parent, prefix, after, names));
+                    stack.push((prefix, after, names));
                 }
-                stack.push((
-                    child,
-                    path,
-                    if name == start { rest } else { "" },
-                    BTreeSet::new(),
-                ));
+                stack.push((path, if name == start { rest } else { "" }, BTreeSet::new()));
                 break;
             }
         }

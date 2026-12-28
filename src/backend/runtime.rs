@@ -1,4 +1,4 @@
-use super::{http, network, unavailable};
+use super::{create_failed, http, network, unavailable};
 use crate::{Config, Result, Sandbox, err};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -97,11 +97,13 @@ pub(super) async fn transition(b: &Sandbox, action: &str) -> Result<()> {
     }
 }
 
-pub(super) async fn cleanup(b: &Sandbox) -> Result<()> {
+pub(super) async fn cleanup(b: &Sandbox) -> Result<bool> {
+    let mut found = false;
     for kind in ["containers", "networks"] {
         let Some(data) = lookup(b, kind).await? else {
             continue;
         };
+        found |= kind == "containers";
         let id = object_id(&data)?;
         let suffix = if kind == "containers" {
             "?force=true&v=true"
@@ -113,7 +115,7 @@ pub(super) async fn cleanup(b: &Sandbox) -> Result<()> {
             return Err(unavailable());
         }
     }
-    Ok(())
+    Ok(found)
 }
 
 // The existing volume planner emits the same --mount pairs for every container backend.
@@ -169,11 +171,26 @@ pub(super) async fn create(
     } else {
         ""
     };
-    let network = network::create(b, internet).await?;
+    // Inspecting a container repeats its image's config. Past the reply limit it could never be removed.
+    if image != c.image {
+        let name = percent_encoding::utf8_percent_encode(image, percent_encoding::NON_ALPHANUMERIC);
+        http::request_limited("GET", &format!("/images/{name}/json"), None, 256 << 10)
+            .await
+            .map_err(|_| {
+                err(
+                    503,
+                    "image_unavailable",
+                    "Cannot inspect the template image, or its configuration exceeds 256 KiB",
+                )
+            })?;
+    }
+    let network = network::create(b, internet, None).await?;
     let vars: Vec<_> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let profile = b.container_profile(c, entry);
     let mut payload = json!({
         "Image":image, "Labels":{"sandport.id":b.id}, "Env":vars,
+        // The engine starts each health check from the host, outside the sandbox's CPU limit.
+        "Healthcheck":{"Test":["NONE"]},
         "HostConfig":{
             "Init":true, "NetworkMode":network, "CapDrop":["ALL"], "CapAdd":profile.capabilities,
             "NanoCpus":u64::from(b.cpu)*1_000_000_000,"Memory":u64::from(b.ram)<<20,
@@ -215,11 +232,7 @@ pub(super) async fn create(
                 "Docker requires a preloaded sandbox image",
             )
         } else {
-            err(
-                503,
-                "container_create_failed",
-                "Docker rejected sandbox creation",
-            )
+            create_failed()
         });
     }
     b.set_generation(format!("{}@", object_id(&data)?));

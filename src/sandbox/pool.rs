@@ -1,4 +1,4 @@
-use super::{App, Boxes, Sandbox, err, id, now};
+use super::{App, Boxes, Sandbox, err, id, now, occupied};
 use crate::{Config, Result, backend, guest, templates::Reservation};
 use std::{fs, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
@@ -20,7 +20,7 @@ impl App {
     }
 
     fn fits(&self, boxes: &Boxes, cpu: u32, ram: u32) -> bool {
-        boxes.len() < self.config.limits.max_sandboxes as usize
+        occupied(boxes) < self.config.limits.max_sandboxes as usize
             && resources_fit(&self.config, self.reserved(boxes), cpu, ram)
     }
 
@@ -109,19 +109,24 @@ impl App {
     }
 
     pub(super) async fn maintain_spare(&self, sid: &str) -> Result<()> {
-        let _admission = self.admission.lock().await;
-        let Some(mut b) = self
-            .boxes
-            .lock()
-            .await
-            .get(sid)
-            .filter(|b| b.standby)
-            .cloned()
-        else {
+        let admission = self.admission.lock().await;
+        let spare = || async {
+            let boxes = self.boxes.lock().await;
+            boxes.get(sid).filter(|b| b.standby).cloned()
+        };
+        let Some(b) = spare().await else {
             return Ok(());
         };
-        if b.gate.try_lock().is_err() {
+        let Ok(_lease) = b.gate.try_lock_owned() else {
             return Ok(());
+        };
+        // Read it again, as the previous owner of the gate can have finished or removed it.
+        let Some(mut b) = spare().await else {
+            return Ok(());
+        };
+        if b.state == "deleting" {
+            // Nothing can claim it any more, so creates need not wait for a slow engine.
+            drop(admission);
         }
         if b.state == "running" {
             let original = b.generation.clone();
@@ -138,7 +143,7 @@ impl App {
         let admission = self.admission.lock().await;
         {
             let boxes = self.boxes.lock().await;
-            if boxes.values().filter(|b| b.standby).count() >= c.warm_pool as usize
+            if boxes.values().filter(|b| b.standby && !b.lost()).count() >= c.warm_pool as usize
                 || !self.fits(&boxes, 2, 4096)
             {
                 return Ok(false);
@@ -161,7 +166,10 @@ impl App {
         }
         // The durable row remains provisioning until a claim, so startup discards any leftovers.
         let _lease = b.gate.clone().lock_owned().await;
+        b.creating = now();
         self.publish(&b).await?;
+        // The saved row covers a crash. `boot` records a create whose outcome is unknown.
+        b.creating = 0;
         drop(admission);
         let prepare = async {
             fs::create_dir_all(b.path(c).join("workspace"))?;

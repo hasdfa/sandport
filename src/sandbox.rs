@@ -25,10 +25,20 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::PathBuf,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
+
+// How long the engine may still finish a create whose reply was lost.
+const LATE_CREATE_MS: i64 = 120_000;
+// Each lost create costs the engine two lookups per sweep. Past this number, forget the oldest.
+const MAX_LOST: usize = 64;
+// The CLI reads each line of its environment file, with the line break, into a buffer of this size.
+const ENV_LINE: usize = 64 << 10;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -68,6 +78,9 @@ fn valid_name(name: &str) -> bool {
         LazyLock::new(|| Regex::new(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$").unwrap());
     name.is_empty() || NAME.is_match(name)
 }
+fn missing() -> crate::ApiError {
+    err(404, "sandbox_not_found", "No such sandbox")
+}
 fn ttl(seconds: u32) -> bool {
     (60..=86400).contains(&seconds)
 }
@@ -75,7 +88,7 @@ fn valid_variable(name: &str, value: &str, local: bool) -> bool {
     static VAR: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[A-Za-z_][A-Za-z_0-9]*$").unwrap());
     VAR.is_match(name) && !value.contains('\0') && (local || !value.contains(['\n', '\r']))
 }
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     Utc::now().timestamp_millis()
 }
 fn date(t: i64) -> String {
@@ -125,6 +138,9 @@ pub struct Sandbox {
     metrics: Arc<metrics::Metrics>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) standby: bool,
+    // When the outcome of a create last became unknown. Zero once the engine has answered.
+    #[serde(default)]
+    pub(crate) creating: i64,
     #[serde(skip)]
     pub(crate) token: CancellationToken,
     #[serde(skip)]
@@ -132,11 +148,57 @@ pub struct Sandbox {
     #[serde(skip)]
     pub(crate) guest: guest::Sessions,
     #[serde(skip)]
+    helpers: guest::Helpers,
+    #[serde(skip)]
+    pub(crate) previews: preview::Streams,
+    #[serde(skip)]
     gate: Arc<Mutex<()>>,
 }
 type Boxes = HashMap<String, Sandbox>;
 
-pub fn busy(boxes: &Boxes, name: &str, shared: bool) -> bool {
+pub(crate) const PLAN_ATTEMPTS: usize = 3;
+
+// Volumes that are being restored or deleted, and the unfinished mount plans that a new claim outdates.
+#[derive(Default)]
+pub(crate) struct Claims {
+    active: Vec<String>,
+    plans: Vec<Weak<Plan>>,
+}
+
+#[derive(Default)]
+pub(crate) struct Plan {
+    volumes: Vec<String>,
+    stale: AtomicBool,
+}
+
+impl Plan {
+    pub(crate) fn stale(&self) -> bool {
+        self.stale.load(Ordering::Relaxed)
+    }
+}
+
+pub(crate) fn volume_claimed() -> crate::ApiError {
+    err(409, "volume_busy", "Volume is being restored or deleted")
+}
+
+// Keeps new mounts away from a volume that is being restored or deleted.
+pub(crate) struct Claim(Arc<App>, String);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let active = &mut self.0.claims.lock().unwrap().active;
+        if let Some(i) = active.iter().position(|name| *name == self.1) {
+            active.swap_remove(i);
+        }
+    }
+}
+
+// Records of lost creates stay out of every limit, or one tenant could use it up for all.
+pub(crate) fn occupied(boxes: &Boxes) -> usize {
+    boxes.values().filter(|b| !b.lost()).count()
+}
+
+fn busy(boxes: &Boxes, name: &str, shared: bool) -> bool {
     boxes.values().any(|b| {
         b.mounts
             .iter()
@@ -163,9 +225,13 @@ pub async fn load(c: &Config, volumes: &Volumes, require_egress_filter: bool) ->
     let mut boxes = Boxes::new();
     let mut rows = stream::iter(saved)
         .map(|mut b| async move {
+            // The engine may have been down too, so time spent stopped does not count.
+            if b.creating != 0 {
+                b.creating = now();
+            }
             let cleanup = b.standby || matches!(b.state.as_str(), "deleting" | "provisioning");
             if cleanup {
-                if b.cleanup_record(c).await.is_ok() {
+                if matches!(b.cleanup_record(c).await, Ok(true)) {
                     return Ok(None);
                 }
                 b.state = "deleting".into();
@@ -178,7 +244,7 @@ pub async fn load(c: &Config, volumes: &Volumes, require_egress_filter: bool) ->
             }
             if b.backend != "local" {
                 if b.live_mounts {
-                    mounts::recover(c, volumes, &b).await?;
+                    mounts::recover(c, volumes, &mut b).await?;
                 }
                 b.reconcile().await;
             } else if !b.path(c).join("workspace").is_dir() {
@@ -299,30 +365,45 @@ impl Sandbox {
         self.state = "stopped".into();
         self.ip.clear();
     }
+    // Only the ID is left, in case the engine still finishes the create.
+    fn lost(&self) -> bool {
+        self.state == "deleting" && self.creating != 0 && self.ram == 0
+    }
     fn ready(&self) -> Result<()> {
         if self.state != "running" {
             return Err(err(409, "sandbox_not_running", "Sandbox not running"));
         }
         Ok(())
     }
-    async fn cleanup_record(&self, c: &Config) -> Result<()> {
-        self.cleanup().await?;
+    // Returns false while a container could still appear. Only its ID stays reserved.
+    async fn cleanup_record(&mut self, c: &Config) -> Result<bool> {
+        let found = self.cleanup().await.inspect_err(|_| {
+            if self.creating != 0 {
+                self.creating = now();
+            }
+        })?;
         if self.live_mounts {
             mounts::cleanup(c, self)?;
         }
-        match fs::remove_dir_all(self.path(c)) {
-            Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
+        let path = self.path(c);
+        tokio::task::spawn_blocking(move || crate::local::remove_tree(&path))
+            .await
+            .map_err(std::io::Error::other)??;
+        if self.creating != 0 && !found && now() - self.creating < LATE_CREATE_MS {
+            self.key.clear();
+            self.name.clear();
+            self.mounts.clear();
+            (self.cpu, self.ram) = (0, 0);
+            return Ok(false);
         }
-        c.store.delete(&self.id).await
+        c.store.delete(&self.id).await?;
+        Ok(true)
     }
 }
 
 impl App {
     // Operations on one sandbox wait for its owner. List and unrelated requests use the last published value.
     pub(crate) async fn checkout(&self, sid: &str) -> Result<(OwnedMutexGuard<()>, Sandbox)> {
-        let missing = || err(404, "sandbox_not_found", "No such sandbox");
         let gate = self
             .boxes
             .lock()
@@ -341,6 +422,11 @@ impl App {
             .ok_or_else(missing)?
             .clone();
         Ok((lease, b))
+    }
+
+    pub(crate) async fn helpers(&self, sid: &str) -> Result<guest::Helpers> {
+        let boxes = self.boxes.lock().await;
+        Ok(boxes.get(sid).ok_or_else(missing)?.helpers.clone())
     }
 
     pub(crate) async fn publish(&self, b: &Sandbox) -> Result<()> {
@@ -364,16 +450,90 @@ impl App {
         self.publish(b).await
     }
 
+    // A full disk must not block the deletion that frees it. If the server then dies midway, the
+    // sandbox returns with its old record and the client has to delete it again.
+    async fn publish_deletion(&self, b: &Sandbox) {
+        if self.config.store.save(b).await.is_err() {
+            eprintln!("{}", json!({"event":"delete_not_recorded","id":b.id}));
+        }
+        self.boxes.lock().await.insert(b.id.clone(), b.clone());
+    }
+
     async fn remove(&self, b: &mut Sandbox) -> Result<()> {
         b.state = "deleting".into();
-        self.publish(b).await?;
+        self.publish_deletion(b).await;
         b.token.cancel();
-        b.cleanup_record(&self.config).await?;
-        self.boxes.lock().await.remove(&b.id);
+        let cleaned = b.cleanup_record(&self.config).await;
+        if b.creating != 0 && !matches!(cleaned, Ok(true)) {
+            self.publish_deletion(b).await;
+        }
+        if cleaned? {
+            self.boxes.lock().await.remove(&b.id);
+        } else {
+            self.forget_oldest_lost().await;
+        }
         if self.config.warm_pool > 0 {
             self.pool_changed.notify_one();
         }
         Ok(())
+    }
+
+    async fn forget_oldest_lost(&self) {
+        let mut boxes = self.boxes.lock().await;
+        let mut lost: Vec<_> = boxes.values().filter(|b| b.lost()).collect();
+        if lost.len() <= MAX_LOST {
+            return;
+        }
+        lost.sort_by_key(|b| b.creating);
+        // Skip a record that someone is working on, as they would publish it again.
+        let Some((id, _lease)) = lost
+            .iter()
+            .find_map(|b| Some((b.id.clone(), b.gate.clone().try_lock_owned().ok()?)))
+        else {
+            return;
+        };
+        boxes.remove(&id);
+        drop(boxes);
+        eprintln!("{}", json!({"event":"lost_create_forgotten","id":id}));
+        let _ = self.config.store.delete(&id).await;
+    }
+
+    pub(crate) fn volume_free(&self, boxes: &Boxes, name: &str, shared: bool) -> Result<()> {
+        if busy(boxes, name, shared) {
+            return Err(err(409, "volume_busy", "Volume already mounted"));
+        }
+        if self.claims.lock().unwrap().active.iter().any(|v| v == name) {
+            return Err(volume_claimed());
+        }
+        Ok(())
+    }
+
+    // Call this before planning. Check the plan again under admission.
+    pub(crate) fn watch_volumes(&self, volumes: Vec<String>) -> Arc<Plan> {
+        let plan = Arc::new(Plan {
+            volumes,
+            ..Default::default()
+        });
+        let plans = &mut self.claims.lock().unwrap().plans;
+        plans.retain(|p| p.strong_count() > 0);
+        plans.push(Arc::downgrade(&plan));
+        plan
+    }
+
+    // Returns nothing when a sandbox uses the volume. Slow volume work must not hold admission.
+    pub(crate) async fn claim_volume(self: &Arc<Self>, name: &str) -> Option<Claim> {
+        let _admission = self.admission.lock().await;
+        if busy(&*self.boxes.lock().await, name, false) {
+            return None;
+        }
+        let mut claims = self.claims.lock().unwrap();
+        for plan in claims.plans.iter().filter_map(Weak::upgrade) {
+            if plan.volumes.iter().any(|v| v == name) {
+                plan.stale.store(true, Ordering::Relaxed);
+            }
+        }
+        claims.active.push(name.to_owned());
+        Some(Claim(self.clone(), name.to_owned()))
     }
 
     async fn maintain(&self, sid: &str) -> Result<()> {
@@ -510,68 +670,91 @@ impl App {
         if serde_json::to_vec(&env)?.len() > 96 << 10 {
             return Err(err(413, "invalid_env", "Environment too large"));
         }
-        let admission = self.admission.lock().await;
-        let existing = if key.is_empty() {
-            None
-        } else {
-            self.boxes
-                .lock()
-                .await
-                .values()
-                .find(|b| b.key == key)
-                .map(|b| b.id.clone())
-        };
-        if let Some(sid) = existing {
-            drop(admission);
-            let (_lease, old) = self.checkout(&sid).await?;
-            if old.hash != hash {
-                return Err(err(
-                    409,
-                    "idempotency_conflict",
-                    "Same key used with a different request",
-                ));
-            }
-            if matches!(old.state.as_str(), "provisioning" | "deleting") {
-                return Err(err(
-                    409,
-                    "sandbox_busy",
-                    "Previous attempt is being reconciled",
-                ));
-            }
-            let mut view = old.view(c);
-            view["replayed"] = true.into();
-            return Ok(Json(view).into_response());
-        }
-        let tpl = if input.template == c.template {
-            None
-        } else {
-            Some(
-                self.templates
-                    .resolve(&input.template)
-                    .await
-                    .ok_or_else(|| {
-                        err(
-                            404,
-                            "template_not_found",
-                            "No ready template with this ID or name",
-                        )
-                    })?,
-            )
-        };
+        if !local
+            && !crate::backend::http::direct()
+            && env.iter().any(|(k, v)| k.len() + v.len() + 2 > ENV_LINE)
         {
-            let boxes = self.boxes.lock().await;
-            unique(&boxes, &input.name, "")?;
-            if boxes.len() >= c.limits.max_sandboxes as usize && !boxes.values().any(|b| b.standby)
-            {
-                return Err(err(409, "capacity", "Sandbox limit reached"));
+            return Err(err(
+                413,
+                "invalid_env",
+                "NAME=value can have at most 65535 bytes for each variable on this backend",
+            ));
+        }
+        let mut attempts = 0..PLAN_ATTEMPTS;
+        let mut planned: Option<(_, Arc<Plan>)> = input.volumes.is_empty().then(Default::default);
+        let (admission, tpl, mut mounts) = loop {
+            let admission = self.admission.lock().await;
+            let existing = if key.is_empty() {
+                None
+            } else {
+                self.boxes
+                    .lock()
+                    .await
+                    .values()
+                    .find(|b| b.key == key)
+                    .map(|b| b.id.clone())
+            };
+            if let Some(sid) = existing {
+                drop(admission);
+                let (_lease, old) = self.checkout(&sid).await?;
+                if old.hash != hash {
+                    return Err(err(
+                        409,
+                        "idempotency_conflict",
+                        "Same key used with a different request",
+                    ));
+                }
+                if matches!(old.state.as_str(), "provisioning" | "deleting") {
+                    return Err(err(
+                        409,
+                        "sandbox_busy",
+                        "Previous attempt is being reconciled",
+                    ));
+                }
+                let mut view = old.view(c);
+                view["replayed"] = true.into();
+                return Ok(Json(view).into_response());
             }
-            for m in input.volumes.values() {
-                if busy(&boxes, &m.volume, m.share == "node") {
-                    return Err(err(409, "volume_busy", "Volume already mounted"));
+            let tpl = if input.template == c.template {
+                None
+            } else {
+                Some(
+                    self.templates
+                        .resolve(&input.template)
+                        .await
+                        .ok_or_else(|| {
+                            err(
+                                404,
+                                "template_not_found",
+                                "No ready template with this ID or name",
+                            )
+                        })?,
+                )
+            };
+            {
+                let boxes = self.boxes.lock().await;
+                unique(&boxes, &input.name, "")?;
+                if occupied(&boxes) >= c.limits.max_sandboxes as usize
+                    && !boxes.values().any(|b| b.standby)
+                {
+                    return Err(err(409, "capacity", "Sandbox limit reached"));
+                }
+                for m in input.volumes.values() {
+                    self.volume_free(&boxes, &m.volume, m.share == "node")?;
                 }
             }
-        }
-        let mut mounts = self.volumes.mounts(&input.volumes).await?;
+            if let Some((mounts, plan)) = planned.take()
+                && !plan.stale()
+            {
+                break (admission, tpl, mounts);
+            }
+            attempts.next().ok_or_else(volume_claimed)?;
+            let plan =
+                self.watch_volumes(input.volumes.values().map(|m| m.volume.clone()).collect());
+            // Planning can wait for a long commit. Let other requests in, then check again.
+            drop(admission);
+            planned = Some((self.volumes.mounts(&input.volumes).await?, plan));
+        };
         let sid = format!("sbx_{}", id());
         for v in &mut mounts.mounts {
             v["sandbox_id"] = sid.clone().into();
@@ -645,8 +828,13 @@ impl App {
         if c.limits.disk_quota_gb > 0 {
             crate::backend::check_quota_driver().await?;
         }
+        if warm.is_none() && !local {
+            b.creating = now();
+        }
         // Persist intent before creating any external resources.
         self.publish(&b).await?;
+        // That row covers a crash. From here, `boot` records a create whose outcome is unknown.
+        b.creating = 0;
         if warm.is_some() {
             self.pool_changed.notify_one();
         }
@@ -745,7 +933,9 @@ impl App {
         }
         if matches!(rest.first(), Some(&"exec") | Some(&"files")) {
             let resume = rest == ["exec"] && query(&req).get("resume").is_some_and(|s| s == "true");
-            let mut op = guest::operation(req, &rest.join("/")).await?;
+            // Admit before reading the body, which can be a 16 MiB file.
+            let mut held = self.helpers(sid).await?.admit(&self.guest_memory).await?;
+            let mut op = guest::operation(req, &rest.join("/"), &mut held).await?;
             let (cmd, token, session) = {
                 let (_lease, mut b) = self.checkout(sid).await?;
                 self.access(&mut b, resume).await?;
@@ -757,7 +947,7 @@ impl App {
                 };
                 (b.command(c)?, b.token.clone(), session)
             };
-            return guest::run(cmd, token, op, session).await;
+            return guest::run(cmd, token, op, session, held).await;
         }
         if let ["volumes", target] = rest
             && matches!(c.backend.as_str(), "docker" | "gvisor" | "kata" | "podman")
@@ -945,4 +1135,44 @@ fn transient_inspection_failure_preserves_running_commands() {
     assert!(active.is_cancelled());
     b.observed(true);
     assert!(!b.token.is_cancelled());
+}
+
+#[tokio::test]
+async fn a_full_disk_does_not_keep_the_claims_of_a_lost_create() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::test(Config::test(dir.path().to_owned())).await;
+    // The store belongs to Docker, so it rejects this row as a full disk would. Local sandboxes
+    // have no container, so nothing here reaches an engine.
+    let mut b = Sandbox {
+        id: "sbx_lost".into(),
+        backend: "local".into(),
+        name: "mine".into(),
+        cpu: 2,
+        mounts: vec![json!({"volume_name":"demo"})],
+        creating: now(),
+        ..Default::default()
+    };
+    app.remove(&mut b).await.unwrap();
+    let boxes = app.boxes.lock().await;
+    assert!(unique(&boxes, "mine", "").is_ok());
+    assert!(app.volume_free(&boxes, "demo", false).is_ok());
+    assert_eq!(app.reserved(&boxes), (0, 0));
+}
+
+#[tokio::test]
+async fn only_the_newest_lost_creates_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::test(Config::test(dir.path().to_owned())).await;
+    for i in 0..70 {
+        let mut b = Sandbox {
+            id: format!("sbx_{i}"),
+            backend: "local".into(),
+            creating: now() - 1000 + i,
+            ..Default::default()
+        };
+        app.remove(&mut b).await.unwrap();
+    }
+    let boxes = app.boxes.lock().await;
+    assert_eq!(boxes.len(), 64);
+    assert!(!boxes.contains_key("sbx_5") && boxes.contains_key("sbx_6"));
 }

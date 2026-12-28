@@ -43,7 +43,7 @@ This example creates a disposable sandbox, starts a command in its workspace and
 ```
 
 :::note[Process history]
-Each sandbox keeps 16 process records in memory and 256 KiB per output stream. Process handles expire on restart.
+Each sandbox keeps 16 process records in memory and 256 KiB per output stream. Process handles expire on restart. Each sandbox runs up to 32 commands, file operations and file watches at once. Further requests wait up to 30 seconds and then return `429 rate_limited`. The same error appears after five seconds if the requests and replies of one sandbox would need more than 192 MiB of server memory, or those of all sandboxes more than [`--guest-memory-mb`](/sandport/operations/#start-and-monitor). A 16 MiB file takes up to 24 MiB until the client has received it. `502 reply_refused` means that the command ran but its output did not fit.
 :::
 
 See the [developer API examples](/sandport/developer-tools/) to send stdin, resize a terminal, watch a directory, edit multiple files or build an incremental template.

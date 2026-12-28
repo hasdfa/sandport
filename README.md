@@ -129,7 +129,7 @@ The server also accepts the original flag-only syntax. Use `./sandport --help` f
 
 | Capability | Docker | Local |
 | --- | --- | --- |
-| Requirements | Linux host with local Docker Engine and CLI | Linux 5.11+, non-root user, unprivileged user namespaces, merged `/usr` |
+| Requirements | Linux 5.6+ host with local Docker Engine and CLI | Linux 5.11+, non-root user, unprivileged user namespaces, merged `/usr` |
 | Isolation | One container and bridge network per sandbox | New user, mount, PID, network, IPC and UTS namespaces per command |
 | Persistent files | Container filesystem and optional named volumes | Only `/workspace` |
 | Commands, background processes, terminals and file tools | Yes | Yes |
@@ -225,14 +225,16 @@ The [source route checklist](docs/compatibility.csv) covers 154 method and path 
 | Surface | Implemented behavior |
 | --- | --- |
 | Sandboxes | Create, name, get, list, pagination, metadata, idempotency, patch, start, stop, restart, archive, delete, idle timeout and TTL. Docker also supports pause and resume. Creation waits synchronously for the backend. |
-| Execution | Shell strings and argv arrays, exit code, stdout, stderr, 100–300000 ms timeout, 1 MiB per output stream. Docker environment values must be single-line. `PATCH …/env` changes future commands. Existing processes and image entrypoints retain their starting environment. |
-| Processes | WebSocket terminal, background process handles, stdin, signals, resize, logs and SSE. Up to 16 records per sandbox. Handles and logs are temporary. |
+| Execution | Shell strings and argv arrays, exit code, stdout, stderr, 100–300000 ms timeout, 1 MiB per output stream. Docker environment values must be single-line, and all variables together can take up to 96 KiB as JSON. On gVisor, Kata, Podman, remote Docker and with `SANDPORT_DOCKER_CLI=1`, each `NAME=value` can have at most 65,535 bytes. A larger one returns `413 invalid_env`. `PATCH …/env` changes future commands. Existing processes and image entrypoints retain their starting environment. |
+| Processes | WebSocket terminal, background process handles, stdin, signals, resize, logs and SSE. Up to 16 records per sandbox. Handles and logs are temporary. Up to 32 commands, file operations and watches run at once per sandbox. |
 | Observability | Diagnostics and per-sandbox metrics, including live container usage where available. Application log tails on container backends. |
-| Files | Binary read, byte ranges, write, atomic replace, mkdir, list, stat, delete, find, grep, replace and polling watches over SSE. 16 MiB per file transfer. |
-| Previews | Private HTTP, SSE and WebSocket forwarding, expiring tokens, revocation and unexpose. Tokens use `x-pt-preview-token`, `x-pt-token` or `?t=`. Public exposure and raw TCP are disabled. |
-| Templates | Authenticated list and detail. Docker adds signed upload, build, polling, prepare and delete. Build limit is 1 GiB compressed, 4 GiB expanded and 10 minutes. Incremental builds layer up to four uploaded files over an existing ready image. |
+| Files | Binary read, byte ranges, write, atomic replace, mkdir, list, stat, delete, find, grep, replace and polling watches over SSE. 16 MiB per file transfer. Requests and replies of one sandbox can hold up to 192 MiB of server memory, and those of all sandboxes up to `--guest-memory-mb` (default 1024). |
+| Previews | Private HTTP, SSE and WebSocket forwarding, expiring tokens, revocation and unexpose. Tokens use `x-pt-preview-token`, `x-pt-token` or `?t=`. Up to 256 open requests and WebSockets per sandbox. Public exposure and raw TCP are disabled. |
+| Templates | Authenticated list and detail. Docker adds signed upload, build, polling, prepare and delete. Build limit is 1 GiB compressed, 4 GiB expanded and 10 minutes. Incremental builds layer up to four uploaded files over an existing ready image. A template is `building`, `ready`, `failed` or, while its image is removed, `deleting`. |
 | Storage | Private directory-backed workspaces, shared drives, read-only subfolders, usage, conditional writes, 32 retained revisions, restore, 64 MiB direct uploads and 1 GiB block batches. Guest writes enter history at the next API commit. |
 | Unsupported | VM snapshots, durable RAM restore, forks, network policy APIs, raw block devices, guest SSH, Firecracker, hosted browsers, inference, billing and multi-region operation. |
+
+A request over a limit waits for up to 30 seconds where that can help, and then returns 429 with a `Retry-After` header. A request whose body stops arriving for 120 seconds returns `408 request_timeout`. [Limits for commands and files](https://hasdfa.github.io/sandport/tools/)
 
 The default Docker container gets 2 CPUs, 4 GiB RAM and a 512-process limit. Kata does not apply Sandport’s 512-process setting inside the VM. The guest may have its own PID limits. The VM’s memory and CPU bound how much host capacity a runaway process tree can consume. CPU and memory requests are capped at 8 and 16 GiB. Use `--max-cpu` and `--max-memory-mb` for aggregate reservations including stopped sandboxes. Set `--disk-quota-gb` to cap new writable layers on Docker overlay2 with XFS project quotas. Unsupported drivers return 503. With the default zero, disk sizes are metadata only. `--volume-quota` limits live bytes per volume for API writes. Apply filesystem quotas separately to direct guest writes, staging and history. Local commands have no cgroup resource limits. Stop keeps files and reports `memory_saved: false`. Docker pause uses host RAM and cannot survive daemon or host loss. Archive keeps a stopped container on local disk. Workspaces and named volumes need independent backups. Deleting a sandbox removes its writable layer, while explicitly named volumes survive until deleted separately.
 
@@ -255,6 +257,7 @@ On a dedicated Linux 5.12+ Docker host with mount privileges, `--live-mounts` en
 
 - This is a single-operator service for trusted projects. Its bearer key grants full control of all managed workloads. Use a dedicated machine, protect the data directory and Docker daemon, and avoid logging signed URLs. Local environment values and environment patches are stored in the database. Keep backups private. Docker administrators can inspect container environment values.
 - Docker and local mode share the host kernel. With those backends, `--builds` runs supplied Dockerfiles on the host kernel with the builder's own network. Kata and gVisor [build in a disposable guest](https://hasdfa.github.io/sandport/isolation/#build-untrusted-dockerfiles) in v1.3.0 and later. The Docker daemon is highly privileged. Do not expose this service to the public internet.
+- Sandport does not cap connections or identify tenants. Put a proxy that limits connections in front and rate-limit upload URLs for each user in your own service. [Proxy settings](docs/operations.md#start-and-monitor)
 - In v1.2.0 and later, new sandbox containers use no-new-privileges and a restricted capability set. The built-in `default` template keeps zero capabilities. Image templates can use up to eight capabilities for ordinary root operations. Docker retains its default seccomp and AppArmor profiles where supported. These restrictions reduce attack surface. [Sandbox container privileges](docs/operations.md#sandbox-container-privileges)
 - Images that use `sudo`, raw-socket `ping` or runtime `chroot` may need changes. `--allow-setuid` stops Sandport from setting no-new-privileges on new image templates while retaining the capability limits. A Docker daemon that sets it by default still applies it. Enabling it lets eligible executables gain privileges within those limits. [Image compatibility](docs/operations.md#image-compatibility)
 - Existing sandboxes keep their original profile through upgrades and restarts. To apply the new profile, export files from the writable layer and any anonymous volumes, then recreate each sandbox with the same named volumes. [Replacement procedure](docs/operations.md#replace-containers-without-losing-volume-data)
@@ -321,7 +324,7 @@ SANDPORT_TEST_DATABASE_URL="${TEST_MIGRATION_URL:?}" \
 cargo test --locked --no-run
 ```
 
-For each executable printed by the last command, run `unshare --user --map-root-user --mount --propagation private <test-executable> --ignored isolated_mount_lifecycle` for the binary unit tests or replace the filter with `isolated_live_mounts` for the API suite.
+For each executable printed by the last command, run `unshare --user --map-root-user --mount --propagation private <test-executable> --test-threads=1 --ignored isolated_mount` for the binary unit tests or replace the filter with `isolated_live_mounts` for the API suite.
 
 On a dedicated x86-64 test host with the required runtime installed, preload the pinned Python image for the gVisor or Kata API tests. Set `backend=kata` to test Kata.
 

@@ -263,3 +263,60 @@ async fn capacity_retries_and_refill() {
         })
         .await;
 }
+
+#[test]
+fn startup_refuses_a_host_without_openat2() {
+    use std::os::unix::process::CommandExt;
+    let rule = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+    // An older kernel answers ENOSYS. An older container seccomp profile answers EPERM.
+    for (backend, errno) in [("docker", libc::ENOSYS), ("local", libc::EPERM)] {
+        let dir = TempDir::new().unwrap();
+        let mut filter = [
+            // Load the system call number, and fail only openat2.
+            rule((libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16, 0, 0, 0),
+            rule(
+                (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+                0,
+                1,
+                libc::SYS_openat2 as u32,
+            ),
+            rule(
+                (libc::BPF_RET | libc::BPF_K) as u16,
+                0,
+                0,
+                libc::SECCOMP_RET_ERRNO | errno as u32,
+            ),
+            rule(
+                (libc::BPF_RET | libc::BPF_K) as u16,
+                0,
+                0,
+                libc::SECCOMP_RET_ALLOW,
+            ),
+        ];
+        let (mut cmd, _) = command(&dir, "a key of at least 24 characters", backend);
+        // SAFETY: the child only makes two prctl calls between fork and exec. The filter outlives them.
+        unsafe {
+            cmd.pre_exec(move || {
+                let program = libc::sock_fprog {
+                    len: filter.len() as u16,
+                    filter: filter.as_mut_ptr(),
+                };
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                    || libc::prctl(
+                        libc::PR_SET_SECCOMP,
+                        libc::SECCOMP_MODE_FILTER,
+                        &program as *const _,
+                    ) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = cmd.output().unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("requires Linux 5.6 or later"), "{error}");
+        assert!(!dir.path().join("data").exists());
+    }
+}

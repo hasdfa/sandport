@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{Result, err};
 use axum::{
+    body::Bytes,
     extract::ws::{Message, WebSocket},
     response::{
         IntoResponse, Response, Sse,
@@ -20,6 +21,10 @@ use tokio::{
 };
 
 const CHUNK: usize = 64 << 10;
+// A full socket buffer frees space in steps of several MiB, which take a slow client many seconds.
+const SLOW_CLIENT: Duration = Duration::from_secs(30);
+const PING: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 30_000 });
+const PONG: Duration = Duration::from_millis(if cfg!(test) { 2000 } else { 60_000 });
 
 struct Cursor {
     stdout: u64,
@@ -143,10 +148,16 @@ impl Process {
 
     pub(super) async fn terminal(&self, socket: WebSocket) {
         let (mut writer, mut reader) = socket.split();
+        let input = |bytes: &[u8]| Control::Stdin {
+            data: STANDARD.encode(bytes),
+            close: false,
+        };
+        let heard = watch::Sender::new(Instant::now());
         let receive = async {
             while let Some(Ok(msg)) = reader.next().await {
+                heard.send_replace(Instant::now());
                 let action = match msg {
-                    Message::Binary(bytes) => self.stdin(&bytes, false).await,
+                    Message::Binary(bytes) => input(&bytes),
                     Message::Text(text) => {
                         if let Ok(v) = serde_json::from_str::<Value>(&text)
                             && v["type"] == "resize"
@@ -157,15 +168,19 @@ impl Process {
                             if size.valid().is_err() {
                                 break;
                             }
-                            self.control(Control::Resize(size)).await
+                            Control::Resize(size)
                         } else {
-                            self.stdin(text.as_bytes(), false).await
+                            input(text.as_bytes())
                         }
                     }
                     Message::Ping(_) | Message::Pong(_) => continue,
                     Message::Close(_) => break,
                 };
-                if action.is_err() {
+                // The reply arrives behind queued output, which a slow client can hold up.
+                // After an exit only the remaining output matters.
+                if self.deliver(action, SLOW_CLIENT).await.is_err()
+                    && self.record.borrow().running()
+                {
                     break;
                 }
             }
@@ -173,6 +188,7 @@ impl Process {
         let send = async {
             let mut rx = self.record.subscribe();
             let mut offset = 0;
+            let mut pinged = *heard.borrow();
             loop {
                 let ((bytes, dropped), running) = {
                     let r = rx.borrow_and_update();
@@ -181,21 +197,40 @@ impl Process {
                 if dropped != 0 {
                     break;
                 }
-                if bytes.is_empty() {
-                    if !running || rx.changed().await.is_err() {
-                        break;
+                let message = if !bytes.is_empty() {
+                    Message::Binary(bytes.into())
+                } else if !running {
+                    break;
+                } else {
+                    let answered = *heard.borrow() >= pinged;
+                    let wait = if answered { PING } else { PONG };
+                    match timeout_at(pinged + wait, rx.changed()).await {
+                        Ok(Ok(())) => continue,
+                        // A vanished client would otherwise keep its shell for many minutes.
+                        Err(_) if *heard.borrow() >= pinged => {
+                            pinged = Instant::now();
+                            Message::Ping(Bytes::new())
+                        }
+                        _ => break,
                     }
-                    continue;
-                }
-                let send = writer.send(Message::Binary(bytes.into()));
-                if !matches!(timeout(Duration::from_secs(5), send).await, Ok(Ok(()))) {
+                };
+                let send = writer.send(message);
+                if !matches!(timeout(SLOW_CLIENT, send).await, Ok(Ok(()))) {
                     break;
                 }
+                self.sent.send_replace(offset);
                 tokio::task::yield_now().await;
             }
         };
         tokio::select! { _ = send => (), _ = receive => () }
-        let _ = timeout(Duration::from_secs(1), writer.send(Message::Close(None))).await;
+        self.stop.cancel();
+        // Closing with unread input resets the connection, and the client loses its last output.
+        let close = async {
+            if writer.send(Message::Close(None)).await.is_ok() {
+                while let Some(Ok(_)) = reader.next().await {}
+            }
+        };
+        let _ = timeout(SLOW_CLIENT, close).await;
     }
 }
 
@@ -231,4 +266,96 @@ async fn stream_replays_offsets_then_observes_live_exit() {
     assert_eq!(v["exit_code"], 7);
     assert_eq!(v["stdout_offset"], 6);
     assert_eq!(v["stderr_offset"], 1);
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+    use crate::processes::tests::attach;
+    use axum::{Router, extract::WebSocketUpgrade, routing::get};
+    use std::sync::Arc;
+    use tokio::net::{TcpListener, TcpSocket, TcpStream};
+    use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message as Frame};
+
+    async fn connect(proc: Arc<Process>) -> WebSocketStream<TcpStream> {
+        proc.sent.send_replace(0);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/",
+            get(move |ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(move |socket| async move { proc.terminal(socket).await })
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let stream = socket.connect(address).await.unwrap();
+        client_async(format!("ws://{address}/"), stream)
+            .await
+            .unwrap()
+            .0
+    }
+
+    #[tokio::test]
+    async fn output_faster_than_the_client_reaches_it_complete() {
+        // 1000 events of 8 KiB, far more than the retained log and the socket buffers.
+        let data = STANDARD.encode([b'x'; 8192]);
+        let script = format!(
+            r#"yes '{{"Data":{{"stderr":false,"bytes":"{data}"}}}}' | head -n 1000
+            echo '{{"Exit":{{"code":0,"signal":null,"timed_out":false}}}}'"#
+        );
+        let mut socket = connect(attach(&script)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut received = 0;
+        while let Some(Ok(frame)) = socket.next().await {
+            if let Frame::Binary(bytes) = frame {
+                received += bytes.len();
+            }
+        }
+        assert_eq!(received, 1000 * 8192);
+    }
+
+    #[tokio::test]
+    async fn late_input_does_not_cut_off_the_last_output() {
+        let data = STANDARD.encode([b'x'; 8192]);
+        let script = format!(
+            r#"yes '{{"Data":{{"stderr":false,"bytes":"{data}"}}}}' | head -n 12
+            echo '{{"Exit":{{"code":0,"signal":null,"timed_out":false}}}}'"#
+        );
+        let mut socket = connect(attach(&script)).await;
+        // The process has exited, and most of its output still waits for this client.
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            socket.send(Frame::Text("late".into())).await.unwrap();
+        }
+        let (mut received, mut closed) = (0, false);
+        while let Some(Ok(frame)) = socket.next().await {
+            match frame {
+                Frame::Binary(bytes) => received += bytes.len(),
+                Frame::Close(_) => closed = true,
+                _ => {}
+            }
+        }
+        assert_eq!((received, closed), (12 * 8192, true));
+    }
+
+    #[tokio::test]
+    async fn an_idle_terminal_stays_open_only_while_its_client_answers() {
+        let mut live = connect(attach("exec sleep 60")).await;
+        let mut vanished = connect(attach("exec sleep 60")).await;
+        // Reading answers pings. The second client does not read until its time is up.
+        let mut pings = 0;
+        let read = async {
+            while let Some(Ok(frame)) = live.next().await {
+                assert!(matches!(frame, Frame::Ping(_)), "{frame:?}");
+                pings += 1;
+            }
+        };
+        assert!(timeout(Duration::from_secs(4), read).await.is_err());
+        assert!(pings > 1);
+        assert!(matches!(vanished.next().await, Some(Ok(Frame::Ping(_)))));
+        let end = timeout(Duration::from_secs(1), vanished.next()).await;
+        assert!(matches!(end, Ok(Some(Ok(Frame::Close(_))))), "{end:?}");
+    }
 }

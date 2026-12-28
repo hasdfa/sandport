@@ -46,6 +46,12 @@ Check that the guest process is listening on its container interface at the expo
 
 For Docker, gVisor or Kata, check the local daemon, the preloaded image, available Docker bridge subnets and the Sandport executable path. The [custom subnet pool](/sandport/storage/#reserve-docker-capacity) works with all three. In local mode, verify that the user can create unprivileged namespaces and the host has a merged `/usr`.
 
+If the engine stalls or drops the connection during a create, it can still finish the container later. Sandport keeps a `deleting` entry for about two minutes after the engine responds again, so it can remove a late container. The entry has no name and holds no slot, volume, CPU or memory, so you can retry the create right away. Sandport keeps the 64 newest of these entries. If it logs `lost_create_forgotten`, check the host for a container and a network named `sandport-` followed by the logged ID, and remove them.
+
+## Sandport requires Linux 5.6 or later
+
+Sandport uses the `openat2` system call to delete guest files without following links or entering mounts. Check `uname -r` on the host that runs Sandport. On Linux 5.6 or later, the message means that a seccomp filter blocks the call. Update the container engine that runs Sandport, or allow `openat2` in its seccomp profile or in the service's `SystemCallFilter`.
+
 ## gVisor or Kata will not start
 
 | Message | What to check |

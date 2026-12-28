@@ -1,9 +1,19 @@
 use super::*;
 use axum::http::HeaderMap;
-use rustix::fs::{RenameFlags, renameat_with};
+use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::time::{Duration, UNIX_EPOCH};
 
+// A 64 MiB file needs about 300 kbit/s to arrive in time.
+const DEADLINE: Duration = Duration::from_secs(1800);
+
+// An upload holds one of the server's few transfer slots, so a trickle must end too.
 pub(super) async fn stage(req: Request, dir: &Path, limit: u64) -> Result<NamedTempFile> {
+    tokio::time::timeout(DEADLINE, receive(req, dir, limit))
+        .await
+        .unwrap_or_else(|_| Err(err(408, "request_timeout", "Upload deadline exceeded")))
+}
+
+async fn receive(req: Request, dir: &Path, limit: u64) -> Result<NamedTempFile> {
     let too_large = || {
         err(
             413,
@@ -24,7 +34,8 @@ pub(super) async fn stage(req: Request, dir: &Path, limit: u64) -> Result<NamedT
     let mut body = req.into_body().into_data_stream();
     let mut size = 0;
     while let Some(bytes) = body.next().await {
-        let bytes = bytes.map_err(|_| err(400, "upload_error", "Unable to read upload"))?;
+        let bytes =
+            bytes.map_err(|e| body_error(e, err(400, "upload_error", "Unable to read upload")))?;
         size += bytes.len() as u64;
         if size > limit {
             return Err(too_large());
@@ -79,14 +90,14 @@ fn matches_version(headers: &HeaderMap, meta: Option<&Metadata>) -> Result<()> {
                 })
         });
         if !matched {
-            return Err(err(
-                412,
-                "file_changed",
-                "The file version no longer matches",
-            ));
+            return Err(stale());
         }
     }
     Ok(())
+}
+
+fn stale() -> ApiError {
+    err(412, "file_changed", "The file version no longer matches")
 }
 
 fn exists() -> ApiError {
@@ -103,16 +114,94 @@ pub(super) fn check_target(root: &Path, path: &str, overwrite: bool) -> Result<u
     Ok(if meta.is_file() { meta.len() } else { 0 })
 }
 
+// Any change but a rename, which updates only the ctime.
+fn same(a: &Metadata, b: &Metadata) -> bool {
+    (a.dev(), a.ino(), a.len()) == (b.dev(), b.ino(), b.len())
+        && (a.mtime(), a.mtime_nsec()) == (b.mtime(), b.mtime_nsec())
+}
+
+#[cfg(test)]
+thread_local! {
+    // Lets a test act as the guest before and after each rename of a rollback.
+    pub(super) static GUEST: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[cfg(test)]
+fn guest_turn() {
+    GUEST.with_borrow_mut(|act| act.iter_mut().for_each(|act| act()));
+}
+
+fn rename_with(from: &Path, to: &Path, flags: RenameFlags) -> io::Result<()> {
+    #[cfg(test)]
+    guest_turn();
+    let renamed = renameat_with(CWD, from, CWD, to, flags);
+    #[cfg(test)]
+    guest_turn();
+    Ok(renamed?)
+}
+
+// Startup deletes staging, so staging must never hold the only copy of something that a guest
+// saved. Work under a free name in the same folder until it is clear whose file it is.
+fn spare(target: &Path) -> PathBuf {
+    target.with_file_name(format!(".sandport-{}", id()))
+}
+
+// Replace our file with the one it replaced. A guest can save at any moment, so check what came
+// out, and swap again if it is not ours.
+fn swap_back(staged: &Path, target: &Path, published: &Metadata) -> io::Result<()> {
+    let spare = spare(target);
+    let original = fs::symlink_metadata(staged)?;
+    rename_with(staged, &spare, RenameFlags::NOREPLACE)?;
+    let mut expected = published.clone();
+    loop {
+        let current = match fs::symlink_metadata(target) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return rename_with(&spare, target, RenameFlags::NOREPLACE);
+            }
+            current => current?,
+        };
+        if !same(&current, &expected) {
+            break;
+        }
+        let placed = fs::symlink_metadata(&spare)?;
+        rename_with(&spare, target, RenameFlags::EXCHANGE)?;
+        if same(&fs::symlink_metadata(&spare)?, &expected) {
+            break;
+        }
+        expected = placed;
+    }
+    // Keep a save that the guest has already replaced with a newer one. It is not ours to delete.
+    let left = fs::symlink_metadata(&spare)?;
+    if same(&left, published) || same(&left, &original) {
+        rename_with(&spare, staged, RenameFlags::NOREPLACE)?;
+    }
+    Ok(())
+}
+
+// Remove our file, but put back anything that a guest saved in its place.
+fn take_out(staged: &Path, target: &Path, published: &Metadata) -> io::Result<()> {
+    if !same(&fs::symlink_metadata(target)?, published) {
+        return Ok(());
+    }
+    let spare = spare(target);
+    rename_with(target, &spare, RenameFlags::NOREPLACE)?;
+    let ours = same(&fs::symlink_metadata(&spare)?, published);
+    let destination = if ours { staged } else { target };
+    rename_with(&spare, destination, RenameFlags::NOREPLACE)
+}
+
 enum Undo {
     RemoveDir(String),
-    Publish(String, String, bool),
-    Rename(String, String),
+    Publish(String, String, Metadata, bool),
+    Rename(String, String, File),
     Remove(String, String),
 }
 
 pub(super) struct Transaction<'a> {
     volume: &'a Volume,
-    staging: tempfile::TempDir,
+    staging: Scratch,
     undo: Vec<Undo>,
 }
 
@@ -120,7 +209,7 @@ impl<'a> Transaction<'a> {
     pub(super) fn new(volume: &'a Volume) -> Result<Self> {
         Ok(Self {
             volume,
-            staging: tempfile::tempdir_in(volume.parent())?,
+            staging: Scratch::new(volume.parent())?,
             undo: vec![],
         })
     }
@@ -146,7 +235,13 @@ impl<'a> Transaction<'a> {
         Ok(dir)
     }
 
-    pub(super) fn put(&mut self, path: &str, temp: NamedTempFile, overwrite: bool) -> Result<()> {
+    /// Publish a file and return the metadata of the one it replaced.
+    pub(super) fn put(
+        &mut self,
+        path: &str,
+        temp: NamedTempFile,
+        overwrite: bool,
+    ) -> Result<Option<Metadata>> {
         let (parent, name) = split(path);
         let dir = self.mkdir(parent)?;
         let slot = self.undo.len().to_string();
@@ -162,10 +257,13 @@ impl<'a> Transaction<'a> {
         } else {
             RenameFlags::NOREPLACE
         };
-        renameat_with(rustix::fs::CWD, &staged, &dir, name, flags)
-            .map_err(|e| file_error(e.into()))?;
-        self.undo.push(Undo::Publish(path.into(), slot, exchange));
-        Ok(())
+        let published = fs::symlink_metadata(&staged)?;
+        renameat_with(CWD, &staged, &dir, name, flags).map_err(|e| file_error(e.into()))?;
+        self.undo
+            .push(Undo::Publish(path.into(), slot, published, exchange));
+        Ok(exchange
+            .then(|| fs::symlink_metadata(&staged))
+            .transpose()?)
     }
 
     pub(super) fn remove(&mut self, path: &str) -> Result<()> {
@@ -200,22 +298,42 @@ impl<'a> Transaction<'a> {
                 let (target, _pin) = locate(&path)?;
                 fs::remove_dir(target)
             }
-            Undo::Publish(path, slot, exchange) => {
+            Undo::Publish(path, slot, published, exchange) => {
                 let (target, _pin) = locate(&path)?;
+                let staged = self.staging.path().join(slot);
                 if exchange {
-                    fs::rename(self.staging.path().join(slot), target)
+                    swap_back(&staged, &target, &published)
                 } else {
-                    fs::remove_file(target)
+                    take_out(&staged, &target, &published)
                 }
             }
-            Undo::Rename(src, dst) => {
+            Undo::Rename(src, dst, moved) => {
                 let (from, _a) = locate(&dst)?;
                 let (to, _b) = locate(&src)?;
-                fs::rename(from, to)
+                let moved = moved.metadata()?;
+                let current = fs::symlink_metadata(&from)?;
+                if (current.dev(), current.ino()) != (moved.dev(), moved.ino()) {
+                    return Ok(());
+                }
+                // One rename, so that the entry always has a name. If a guest saves here first,
+                // its file gets the old name. If a guest took that name, the entry stays here.
+                rename_with(&from, &to, RenameFlags::NOREPLACE)
             }
             Undo::Remove(path, slot) => {
                 let (target, _pin) = locate(&path)?;
-                fs::rename(self.staging.path().join(slot), target)
+                let staged = self.staging.path().join(slot);
+                let folder = fs::symlink_metadata(&staged)?.is_dir();
+                match rename_with(&staged, &target, RenameFlags::NOREPLACE) {
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                        // A folder can replace only an empty folder.
+                        if folder && fs::rename(&staged, &target).is_ok() {
+                            return Ok(());
+                        }
+                        // A guest uses the name again. Keep both.
+                        rename_with(&staged, &spare(&target), RenameFlags::NOREPLACE)
+                    }
+                    result => result,
+                }
             }
         }
     }
@@ -261,8 +379,16 @@ impl Volume {
         matches_version(headers, old.as_ref())?;
         let replaced = check_target(&self.root, path, overwrite)?;
         self.check_quota(size, replaced)?;
+        // The old contents are gone once this file replaces them.
+        temp.as_file().sync_all()?;
         let mut tx = Transaction::new(self)?;
-        tx.put(path, temp, overwrite)?;
+        let displaced = tx.put(path, temp, overwrite)?;
+        // A guest can save the file after the check above.
+        if headers.get(header::IF_MATCH).is_some_and(|v| v != "*")
+            && !displaced.zip(old).is_some_and(|(a, b)| same(&a, &b))
+        {
+            return Err(stale());
+        }
         let meta = metadata(&self.root, path)?.ok_or_else(storage_error)?;
         let mut answer = tx.commit(1, 0, None)?;
         answer["path"] = format!("/{path}").into();
@@ -339,9 +465,18 @@ impl Volume {
             check_target(&self.root, dst, req.overwrite)?;
             tx.remove(dst)?;
         }
+        // An open file keeps its inode number from being reused.
+        let moved = openat(
+            &from,
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| file_error(e.into()))?;
         renameat_with(&from, name, &to, new_name, RenameFlags::NOREPLACE)
             .map_err(|e| file_error(e.into()))?;
-        tx.undo.push(Undo::Rename(src.into(), dst.into()));
+        tx.undo
+            .push(Undo::Rename(src.into(), dst.into(), moved.into()));
         Ok(self
             .mutation(tx.commit(1, 1, None)?, dst, "moved")
             .into_response())

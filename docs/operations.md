@@ -6,6 +6,8 @@ Use a dedicated Linux host. Run one Sandport process per data directory and data
 
 The service selects `--backend` at startup. Each backend needs its own data directory. Use Docker for the documented Kortix setup and local mode for trusted offline development. Choose gVisor for a userspace kernel without KVM or Kata for a separate Linux guest kernel with KVM. Kata is available in v1.2.0 and later. [Backend setup and verification](https://hasdfa.github.io/sandport/backends/)
 
+Every backend requires Linux 5.6 or later on the host that runs Sandport, because Sandport deletes guest files through the `openat2` system call. A seccomp filter around Sandport must allow that call. Sandport checks it at startup and refuses to run without it. Local mode and live mounts need a newer kernel, as listed below.
+
 | Backend | Status | Requirements and network | Named volumes | Private previews | Template builds |
 | --- | --- | --- | --- | --- | --- |
 | `docker` | Supported | Local Docker Engine and CLI. Internal bridge by default | Whole volumes, subfolders and optional live mounts | Yes | Opt in |
@@ -46,6 +48,8 @@ No-new-privileges is on by default for both template types, so an executable can
 | --- | --- |
 | `sudo` or another setuid or setgid tool | Do privileged setup during the trusted image build, or run the required setup directly as the image's root user if the available capabilities suffice. |
 | `ping` that opens raw sockets | Use an HTTP or TCP check for application reachability. Ping behavior depends on the tool and the kernel's support for unprivileged ping sockets. |
+| `HEALTHCHECK` | Sandport disables it in new sandboxes, because the engine does the work of starting each check outside the sandbox's CPU limit. Run the check with `exec`, or from your own service. |
+| Very large image metadata, such as long labels | On `--backend docker`, creating a sandbox from an image other than the configured `--image` returns `503 image_unavailable` if the image's inspect data exceeds 256 KiB. Shorten the metadata and rebuild. |
 | `chroot` at runtime | Prepare the required filesystem during the image build, or configure the application to use a directory directly if it supports one. |
 
 For an image that must use setuid, an operator can start Sandport with `--allow-setuid`. This omits no-new-privileges for **all new non-default template containers** on that server. A setuid, setgid or file-capability executable can then grant privileges permitted by the runtime, increasing the impact of running untrusted code or a vulnerable helper. The capability list remains in force. The flag is off by default and unavailable through the API. It has no effect if the Docker daemon itself sets `no-new-privileges` by default.
@@ -84,7 +88,7 @@ To restore the archive, stop the replacement through the API and set `NEW_SID` t
 
 ## Start and monitor
 
-Run as the owner of a private persistent directory with mode `0700`. Put the verified binary on the service's PATH. Inject a stable random `SANDPORT_KEY` of at least 24 characters through the service environment. Leave `SANDPORT_DATABASE_URL` unset for SQLite. This example uses the default loopback listener.
+Run as the owner of a private persistent directory with mode `0700`. If guests run as root and use named volumes, [run Sandport as root too](volumes.md#guests-that-run-as-another-user), or it cannot delete their files. Put the verified binary on the service's PATH. Inject a stable random `SANDPORT_KEY` of at least 24 characters through the service environment. Leave `SANDPORT_DATABASE_URL` unset for SQLite. This example uses the default loopback listener.
 
 ```bash
 docker image inspect alpine:3.22 --format '{{.Id}}' &&
@@ -92,6 +96,12 @@ sandport serve --backend docker --data /var/lib/sandport
 ```
 
 For private network access set `--listen` and an absolute HTTPS `--origin` without a path. Terminate TLS at a trusted proxy or use `--tls-cert` and `--tls-key`. Protect service logs, preview tokens and signed upload URLs. Keep previews on an origin without privileged browser cookies.
+
+Put a proxy that limits connections in front of any listener that others can reach. Sandport does not cap connections. It closes a connection after 120 seconds without a request, and answers `408 request_timeout` when the body of an API request stops arriving for 120 seconds.
+
+- Limit concurrent connections per client and in total, including open previews, which can stay open for hours.
+- Set the proxy's idle timeout for unused upstream connections below 120 seconds. Otherwise it can reuse a connection that Sandport is closing, and that request fails. This is separate from the response timeout, which must cover commands of up to 300 seconds and up to a minute more when requests wait for a free slot.
+- Rate-limit `POST /v1/templates/from-build/presign` for each user in your own service. The API has no tenant identity, so its limits of 256 pending upload URLs and four started uploads are shared by everyone.
 
 In an operator shell with the same key, set `SANDPORT_URL` to the service origin. The CLI accepts HTTPS and loopback HTTP. Check the backend, database, reservations and sandbox states.
 
@@ -102,6 +112,8 @@ sandport doctor &&
 sandport list --limit 200 --offset 0
 ```
 
+`--guest-memory-mb` (default 1024, minimum 512) bounds the server memory that requests and replies of commands and file operations can hold. One sandbox can use up to 192 MiB of it. On backends other than `docker`, each running command also has a CLI process outside this limit.
+
 Health reports the selected backend. Kata checks that the configured image can boot in a guest before the server listens. Use the [workspace check](examples/quickstart.sh) with the default template to verify execution and files. For Kortix, also check the agent's `/kortix/health` for `runtimeReady`.
 
 | Symptom | Check |
@@ -109,9 +121,33 @@ Health reports the selected backend. Kata checks that the configured image can b
 | Startup refuses data | Check ownership, mode, competing writers, original backend, database and daemon. Keep `--live-mounts` enabled while any sandbox requires it. Preserve identity files. |
 | 409 capacity | Check `sandport doctor`. The default limit is 64 sandboxes. Stopped and archived entries count toward admission limits, including `--max-cpu` and `--max-memory-mb`. |
 | 503 during creation | Check namespaces or the selected runtime, cached image, bind paths and bridge capacity. `--disk-quota-gb` requires Docker overlay2 on XFS with project quotas. Without it, disk requests are metadata. [Runtime startup and DNS errors](https://hasdfa.github.io/sandport/troubleshooting/#gvisor-or-kata-will-not-start) |
+| Log line `skipped an invalid stored sandbox record` | A database row is corrupt. [Recover the sandbox](#recover-a-skipped-sandbox) |
+| Log event `delete_not_recorded` | The database rejected a write during a deletion, for example on a full disk. The deletion continues. If Sandport stops before it finishes, the sandbox returns with its old record. Container backends report `lost` once the container is gone. **Local mode reports the old state even if part of the workspace is already deleted.** Free disk space and delete the sandbox again. |
 | 502 preview or failed command | Use `sandport inspect "$SID"`, `sandport metrics "$SID"` and, for containers, `sandport logs "$SID" --tail 100`. Check the guest listens on its container interface. Missing counters appear as null. |
 
 Internal bridges can reach host services unless filtered. Podman uses pasta for egress. With Docker or Podman, enable `--builds` only for trusted inputs: Dockerfiles run on the host kernel with the builder's own network. In v1.3.0 and later, Kata and gVisor [build untrusted Dockerfiles in a disposable guest](https://hasdfa.github.io/sandport/isolation/#build-untrusted-dockerfiles). Monitor disk space independently. [Volume quotas](volumes.md) cover API writes and exclude guest writes, staging and history.
+
+### Recover a skipped sandbox
+
+Sandport starts without a sandbox whose database row is corrupt, logs its ID and keeps the row. The API no longer lists that sandbox. Its container keeps running without idle or expiry limits, and Sandport no longer reserves its CPU, memory or volumes. **Another sandbox can then mount a private volume that this one still writes to.** Local mode has no container, only the workspace.
+
+1. Set `SID` to the logged ID and stop the container on the host that runs it. Use `podman` for the Podman backend.
+
+   ```bash
+   docker stop "sandport-$SID"
+   ```
+
+2. Check the disk for errors. The same fault can affect other data.
+3. To get the sandbox back, stop Sandport and [restore a backup](#back-up-and-restore-offline) made before the corruption. This returns all metadata, workspaces and volumes to the time of the backup.
+4. To give the sandbox up, first copy the files you need from the container and from `boxes/$SID` in the data directory. Then remove the container and its network. **This deletes the writable layer and anonymous volumes.** Podman has no network to remove.
+
+   ```bash
+   docker rm -v "sandport-$SID" && docker network rm "sandport-$SID"
+   ```
+
+   Sandport logs the line at every start until you stop it and delete the row with this `id` from the `sandboxes` table in `sandport.sqlite3`, or from `public.sandport_sandboxes` in PostgreSQL.
+
+If the logged ID is `unknown`, compare the `sandport-sbx_` containers on the host with `sandport list`.
 
 ## Tune local Docker
 
@@ -140,7 +176,7 @@ sandport verify-backup ./snapshot.tar &&
 sandport restore ./snapshot.tar --data ./restore-drill
 ```
 
-Store the unencrypted archive privately off-host. It includes portable SQLite metadata, workspaces under the data directory, volume contents and history, and template records. It can contain secrets. Verification detects corruption. Restore only trusted archives. Symlinks and special files block backup. Review numeric ownership after a non-root restore.
+Store the unencrypted archive privately off-host. It includes portable SQLite metadata, workspaces under the data directory, volume contents and history, and template records. It can contain secrets. Verification detects corruption. Restore only trusted archives. Symlinks and special files block backup. So does a path of 4096 bytes or more, or more than 256 levels deep, counted from the data directory. Guests can create such paths in volumes. The error names the path. Shorten or remove it and retry. Review numeric ownership after a non-root restore.
 
 **Container images, writable layers and live mounts are excluded.** Keep independent copies of images and durable guest data. After host loss, reload images and provision replacement containers on restored volumes. Never run two copies against the same resources.
 

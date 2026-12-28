@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 const MAX_RECORDS: usize = 16;
 const LOG_BYTES: usize = 256 << 10;
 const MAX_INPUT: usize = 64 << 10;
+const TERMINAL_BACKLOG: u64 = 128 << 10;
 static SHUTDOWN: LazyLock<CancellationToken> = LazyLock::new(CancellationToken::new);
 
 pub fn shutdown() {
@@ -145,6 +146,8 @@ struct Process {
     pty: bool,
     started_at: i64,
     record: watch::Sender<Record>,
+    // Stdout bytes the terminal socket has taken, or u64::MAX without one.
+    sent: watch::Sender<u64>,
     commands: mpsc::Sender<(Control, oneshot::Sender<Ack>)>,
     stop: CancellationToken,
 }
@@ -162,6 +165,10 @@ impl Process {
     }
 
     async fn control(&self, action: Control) -> Result<()> {
+        self.deliver(action, Duration::from_secs(5)).await
+    }
+
+    async fn deliver(&self, action: Control, limit: Duration) -> Result<()> {
         let activity = matches!(&action, Control::Stdin { data, .. } if !data.is_empty());
         let (tx, rx) = oneshot::channel();
         let unavailable = || {
@@ -174,7 +181,7 @@ impl Process {
         self.commands
             .try_send((action, tx))
             .map_err(|_| unavailable())?;
-        match timeout(Duration::from_secs(5), rx).await {
+        match timeout(limit, rx).await {
             Ok(Ok(Ack::Ok)) => (),
             Ok(Ok(Ack::UnsupportedEof)) => {
                 return Err(err(
@@ -194,7 +201,11 @@ impl Process {
 }
 
 #[derive(Clone, Default)]
-pub struct Processes(Arc<Mutex<VecDeque<Arc<Process>>>>, Arc<AtomicI64>);
+pub struct Processes(
+    Arc<Mutex<VecDeque<Arc<Process>>>>,
+    Arc<AtomicI64>,
+    Arc<tokio::sync::Mutex<()>>,
+);
 
 impl Processes {
     pub fn last_input(&self) -> i64 {
@@ -230,7 +241,13 @@ impl Helper {
         mut commands: mpsc::Receiver<(Control, oneshot::Sender<Ack>)>,
     ) {
         let mut pending = None;
+        let mut sent = proc.sent.subscribe();
         let (code, signal, timed_out) = loop {
+            // Buffered events spend no budget, so a flood of them could hold this thread.
+            tokio::task::consume_budget().await;
+            // A terminal waits for its client, so output cannot outrun the retained log.
+            let end = proc.record.borrow().stdout.end;
+            let behind = end.saturating_sub(*sent.borrow_and_update()) > TERMINAL_BACKLOG;
             tokio::select! {
                 _ = proc.stop.cancelled() => break (137, Some(9), false),
                 _ = SHUTDOWN.cancelled() => break (137, Some(9), false),
@@ -244,7 +261,8 @@ impl Helper {
                     }
                     pending = Some(ack);
                 }
-                event = self.read() => match event {
+                _ = sent.changed(), if behind => {}
+                event = self.read(), if !behind => match event {
                     Ok(Event::Data { stderr, bytes }) => {
                         let Ok(bytes) = STANDARD.decode(bytes) else { break (125, None, false); };
                         proc.record.send_modify(|r| {
@@ -260,23 +278,28 @@ impl Helper {
                 }
             }
         };
-        drop(self.input);
-        drop(self.output);
-        drop(commands);
-        drop(pending);
+        // Record the exit before refusing input, so that a refusal can be told from a failure.
         proc.record.send_modify(|r| {
             r.exited_at = Utc::now().timestamp();
             r.exit_code = code;
             r.signal = signal;
             r.timed_out = timed_out;
         });
+        drop(self.input);
+        drop(self.output);
+        drop(commands);
+        drop(pending);
         let _ = timeout(Duration::from_secs(3), self.child.wait()).await;
     }
 }
 
 impl App {
-    // The sandbox lease serializes admission and registration, never streaming or waiting.
+    // Launches queue here, not on the sandbox lease: a stalled guest would block maintenance.
     async fn launch(&self, b: &Sandbox, mut launch: Launch) -> Result<Arc<Process>> {
+        let _launching = b.processes.2.lock().await;
+        if b.token.is_cancelled() {
+            return Err(err(409, "sandbox_not_running", "Sandbox not running"));
+        }
         let evict = {
             let rows = b.processes.0.lock().unwrap();
             if rows.len() >= MAX_RECORDS {
@@ -335,6 +358,7 @@ impl App {
             started_at: Utc::now().timestamp(),
             commands,
             record: watch::Sender::default(),
+            sent: watch::Sender::new(u64::MAX),
             stop: b.token.child_token(),
         });
         {
@@ -363,4 +387,55 @@ fn log_cursor_reports_only_the_missing_prefix() {
     assert_eq!(log.read(&mut offset, 2), (Vec::new(), 0));
     assert_eq!(offset, log.end);
     assert_eq!(log.data.len(), LOG_BYTES);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A shell script stands in for the guest helper.
+    pub(super) fn attach(script: &str) -> Arc<Process> {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", script])
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let helper = Helper {
+            input: child.stdin.take().unwrap(),
+            output: BufReader::new(child.stdout.take().unwrap()),
+            child,
+            frame: Vec::new(),
+        };
+        let (commands, rx) = mpsc::channel(4);
+        let proc = Arc::new(Process {
+            last_input: Default::default(),
+            handle: "p_test".into(),
+            pid: 2,
+            cmd: Vec::new(),
+            pty: true,
+            started_at: 1,
+            record: Default::default(),
+            sent: watch::Sender::new(u64::MAX),
+            commands,
+            stop: CancellationToken::new(),
+        });
+        tokio::spawn(helper.monitor(proc.clone(), rx));
+        proc
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_tiny_events_yields_to_other_tasks() {
+        let proc = attach(r#"exec yes '{"Data":{"stderr":false,"bytes":"AA=="}}'"#);
+        let (mut seen, mut longest) = (0, 0);
+        while seen < 200_000 {
+            tokio::task::yield_now().await;
+            let end = proc.record.borrow().stdout.end;
+            longest = longest.max(end - seen);
+            seen = end;
+        }
+        proc.stop.cancel();
+        assert!(longest <= 1000, "handled {longest} events in one turn");
+    }
 }

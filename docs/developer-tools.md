@@ -103,7 +103,7 @@ ws.onmessage = ({ data }) => process.stdout.write(new Uint8Array(data))
 JS
 ```
 
-The socket accepts text or binary input up to 64 KiB per message. Send resize commands as JSON text. Output arrives as binary frames. Disconnecting cancels the terminal.
+The socket accepts text or binary input up to 64 KiB per message. Send resize commands as JSON text. Output arrives as binary frames. A program that prints faster than the client reads waits for it. Sandport pings the client about every 30 seconds while no output is waiting, and cancels the terminal if nothing arrives from the client within 60 seconds of a ping. Standard WebSocket clients answer pings automatically. Disconnecting cancels the terminal, and so does a client that accepts no data for 30 seconds.
 
 For a pseudo-terminal controlled over HTTP, launch a process with `"pty":true`. Output merges into stdout. Set `cols` and `rows` at launch or send `{"cols":100,"rows":40}` to `POST …/resize`. Both terminal APIs default to 80×24 and accept 1–1,000 per dimension. On a canonical PTY, `"close":true` sends the configured EOF character twice to flush a partial line and deliver EOF. Raw mode or disabled EOF returns 409 `pty_eof_unsupported` before writing.
 
@@ -141,4 +141,4 @@ Repeat the final GET until `state` is `ready` or `failed`. Use the new ID when c
 
 - Request a separate single-use URL for each of 1–4 files. Upload each file as raw gzip, without a tar wrapper or bearer header. Keep signed URLs private. Uploads expire 15 minutes after signing.
 - Use distinct absolute destinations with path components made of ASCII letters, digits, dots, underscores, plus signs and hyphens. Empty components, `.`, `..` and the `/.sandport` prefix are reserved. JSON modes are decimal. Use 420 for 0644 (default) or 493 for 0755.
-- Allow up to 1 GiB compressed per upload and 4 GiB expanded across the patch. Builds have a 10-minute deadline. The server admits four pending uploads and two concurrent builds. Local namespaces and remote Docker do not support builds.
+- Allow up to 1 GiB compressed per upload and 4 GiB expanded across the patch. Builds have a 10-minute deadline. The server admits 256 pending upload URLs, four uploads that have started and not yet been used by a build, and two concurrent builds. A `PUT` refused with 429 leaves its URL valid, so retry it later. Local namespaces and remote Docker do not support builds.

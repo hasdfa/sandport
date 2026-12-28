@@ -1,4 +1,4 @@
-use super::{Sandbox, check_backend, valid_id};
+use super::{Sandbox, check_backend, skipped, valid_id};
 use futures_util::{TryStreamExt, pin_mut};
 use std::{
     io::{self, Error},
@@ -92,12 +92,17 @@ impl Postgres {
     }
 
     async fn initialize(&mut self, identity: &str, init: Option<&[Sandbox]>) -> io::Result<()> {
+        // After a host failure the database keeps this session, and its lock, until TCP gives up.
+        // The default is two hours. Stay above the 25 seconds `disconnected` can take to notice.
         self.client
             .batch_execute(
                 "SET search_path = pg_catalog;
              SET statement_timeout = '15s';
              SET lock_timeout = '3s';
-             SET synchronous_commit = on;",
+             SET synchronous_commit = on;
+             SET tcp_keepalives_idle = 30;
+             SET tcp_keepalives_interval = 10;
+             SET tcp_keepalives_count = 3;",
             )
             .await
             .map_err(database_error)?;
@@ -231,13 +236,12 @@ impl Postgres {
             let id: &str = row.try_get(0).map_err(database_error)?;
             let data: &str = row.try_get(1).map_err(database_error)?;
             let sandbox = serde_json::from_str::<Sandbox>(data).ok();
-            let Some(b) = sandbox.filter(|b| valid_id(id) && b.id == id) else {
-                eprintln!(
-                    "Sandport skipped an invalid stored sandbox record. Database row retained"
-                );
+            let Some(b) =
+                sandbox.filter(|b| valid_id(id) && b.id == id && b.backend == self.backend)
+            else {
+                skipped(id);
                 continue;
             };
-            check_backend(&b.backend, &self.backend)?;
             boxes.push(b);
         }
         Ok(boxes)
@@ -309,6 +313,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dead_sessions_release_the_lock_quickly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let size = socket.read_u32().await.unwrap() as usize;
+            socket.read_exact(&mut vec![0; size - 4]).await.unwrap();
+            // AuthenticationOk, then ReadyForQuery.
+            let ready = b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I";
+            socket.write_all(ready).await.unwrap();
+            assert_eq!(socket.read_u8().await.unwrap(), b'Q');
+            let size = socket.read_u32().await.unwrap() as usize;
+            let mut sql = vec![0; size - 4];
+            socket.read_exact(&mut sql).await.unwrap();
+            String::from_utf8(sql).unwrap()
+        });
+        let url = format!("postgresql://test@{addr}/test?sslmode=disable");
+        assert!(
+            Postgres::open(&url, "local", &crate::id(), None)
+                .await
+                .is_err()
+        );
+        let sql = server.await.unwrap();
+        for setting in ["idle = 30", "interval = 10", "count = 3"] {
+            assert!(sql.contains(&format!("SET tcp_keepalives_{setting};")));
+        }
+    }
+
+    #[tokio::test]
     #[ignore = "requires SANDPORT_TEST_POSTGRES_EMPTY_URL for a disposable empty database"]
     async fn exclusive_postgres_session() {
         let Ok(url) = std::env::var("SANDPORT_TEST_POSTGRES_EMPTY_URL") else {
@@ -344,6 +378,8 @@ mod tests {
             .expect("expected an exclusive session");
         assert!(err.to_string().contains("locked by another"));
         assert_eq!(pg.load().await.unwrap()[0].env, b.env);
+        let row = pg.client.query_one("SHOW tcp_keepalives_idle", &[]);
+        assert_eq!(row.await.unwrap().get::<_, &str>(0), "30");
         let mut invalid = b.clone();
         invalid.backend = "docker".into();
         assert!(pg.save(&invalid).await.is_err());

@@ -17,19 +17,27 @@ mod volumes;
 
 use axum::{
     Json, Router,
-    body::to_bytes,
+    body::{Body, Bytes, to_bytes},
     extract::Request,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use axum_server::tls_rustls::{RustlsConfig, bind_rustls};
+use axum_server::tls_rustls::{RustlsConfig, from_tcp_rustls};
 use backend::docker;
 use clap::Parser;
 use config::{Args, Config};
+use hyper_util::rt::TokioTimer;
 use sandbox::Sandbox;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
-use std::{collections::HashMap, io, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    net::{SocketAddr, TcpListener},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 use subtle::ConstantTimeEq;
 use templates::Templates;
 use tokio::{
@@ -39,16 +47,44 @@ use tokio::{
 use tokio_util::task::TaskTracker;
 use volumes::Volumes;
 
+// Longer than common client keep-alive pools, so an idle client closes its connection first.
+const IDLE: Duration = Duration::from_secs(120);
+
 struct App {
     config: Config,
     boxes: Mutex<HashMap<String, Sandbox>>,
     // Reserve unique names and volume claims before doing slow backend work.
     admission: Mutex<()>,
+    claims: std::sync::Mutex<sandbox::Claims>,
     events: std::sync::atomic::AtomicU64,
     pool_changed: tokio::sync::Notify,
+    guest_memory: Arc<tokio::sync::Semaphore>,
     lifecycle: TaskTracker,
     templates: Templates,
     volumes: Volumes,
+}
+
+#[cfg(test)]
+impl App {
+    async fn test(config: Config) -> Arc<Self> {
+        // Isolated backends look for leftover builders at startup. Unit tests must not reach an engine.
+        let offline = Config {
+            backend: "docker".into(),
+            ..config.clone()
+        };
+        Arc::new(Self {
+            templates: Templates::new(&offline).await.unwrap(),
+            volumes: Volumes::new(&config).unwrap(),
+            config,
+            boxes: Default::default(),
+            admission: Default::default(),
+            claims: Default::default(),
+            events: Default::default(),
+            pool_changed: Default::default(),
+            guest_memory: guest::budget(1024),
+            lifecycle: TaskTracker::new(),
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -91,11 +127,16 @@ impl From<serde_json::Error> for ApiError {
 }
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
+        let mut res = (
             StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             Json(json!({"code":self.code,"error":self.message})),
         )
-            .into_response()
+            .into_response();
+        if self.status == 429 {
+            res.headers_mut()
+                .insert("retry-after", HeaderValue::from_static("5"));
+        }
+        res
     }
 }
 
@@ -120,10 +161,27 @@ fn header<'a>(req: &'a Request, name: &str) -> &'a str {
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
 }
-async fn read_json<T: DeserializeOwned>(req: Request, optional: bool) -> Result<T> {
-    let buf = to_bytes(req.into_body(), 2 << 20)
+// `other` says what any failure except a stalled body means to the caller.
+fn body_error(e: axum::Error, other: ApiError) -> ApiError {
+    let mut causes = std::iter::successors(Some(&e as &dyn std::error::Error), |e| e.source());
+    if causes.any(|e| e.is::<tokio::time::error::Elapsed>()) {
+        return err(408, "request_timeout", "The request body stopped arriving");
+    }
+    other
+}
+async fn receive(body: Body) -> Result<Bytes> {
+    let large = err(413, "payload_too_large", "Maximum JSON size is 2 MiB");
+    to_bytes(body, 2 << 20)
         .await
-        .map_err(|_| err(413, "payload_too_large", "Maximum JSON size is 2 MiB"))?;
+        .map_err(|e| body_error(e, large))
+}
+// A slow client can take minutes to send its body. Receive it before taking a claim or reservation.
+async fn buffered(req: Request) -> Result<Request> {
+    let (parts, body) = req.into_parts();
+    Ok(Request::from_parts(parts, receive(body).await?.into()))
+}
+async fn read_json<T: DeserializeOwned>(req: Request, optional: bool) -> Result<T> {
+    let buf = receive(req.into_body()).await?;
     Ok(serde_json::from_slice(if optional && buf.is_empty() {
         b"{}"
     } else {
@@ -137,6 +195,27 @@ fn save_json(path: &Path, data: &impl Serialize) -> Result<()> {
     file.persist(path).map_err(|e| e.error)?;
     std::fs::File::open(path.parent().unwrap())?.sync_all()?;
     Ok(())
+}
+
+// Accepted connections inherit the probes, which end a response to a client that vanished.
+fn listen(address: SocketAddr) -> io::Result<TcpListener> {
+    let listener = TcpListener::bind(address)?;
+    // The standard library queues only 128 connections in musl builds.
+    rustix::net::listen(&listener, 1024)?;
+    listener.set_nonblocking(true)?;
+    preview::probe(&listener)?;
+    Ok(listener)
+}
+
+// Hyper ignores its idle limits without a timer, so silent peers would hold descriptors forever.
+fn tune<A: axum_server::Address, T>(server: &mut axum_server::Server<A, T>) {
+    let http = server.http_builder();
+    http.http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(IDLE);
+    http.http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(IDLE);
 }
 
 fn main() -> io::Result<()> {
@@ -258,15 +337,11 @@ fn main() -> io::Result<()> {
 }
 
 async fn serve(args: Args, key: String, database: String) -> io::Result<()> {
+    local::check_kernel()?;
     let (config, _lock) = config::init(&args, key, &database).await?;
     drop(database);
     if args.require_egress_filter {
         backend::network::probe(&config, args.docker_subnet.unwrap()).await?;
-    }
-    if backend::container_runtime(&config.backend).is_some() {
-        backend::builder::cleanup_all(&config)
-            .await
-            .map_err(|_| io::Error::other("Cannot remove interrupted isolated builds"))?;
     }
     let templates = Templates::new(&config)
         .await
@@ -281,8 +356,10 @@ async fn serve(args: Args, key: String, database: String) -> io::Result<()> {
         volumes,
         boxes: Mutex::new(boxes),
         admission: Mutex::new(()),
+        claims: Default::default(),
         events: Default::default(),
         pool_changed: Default::default(),
+        guest_memory: guest::budget(args.guest_memory_mb),
         lifecycle: TaskTracker::new(),
     });
     let events = tokio::spawn(app.clone().watch_events());
@@ -314,15 +391,13 @@ async fn serve(args: Args, key: String, database: String) -> io::Result<()> {
     let serving = async {
         if let (Some(cert), Some(key)) = (args.tls_cert, args.tls_key) {
             let tls = RustlsConfig::from_pem_file(cert, key).await?;
-            bind_rustls(args.listen, tls)
-                .handle(handle)
-                .serve(router.into_make_service())
-                .await
+            let mut server = from_tcp_rustls(listen(args.listen)?, tls)?.handle(handle);
+            tune(&mut server);
+            server.serve(router.into_make_service()).await
         } else {
-            axum_server::bind(args.listen)
-                .handle(handle)
-                .serve(router.into_make_service())
-                .await
+            let mut server = axum_server::from_tcp(listen(args.listen)?)?.handle(handle);
+            tune(&mut server);
+            server.serve(router.into_make_service()).await
         }
     };
     let result = tokio::select! {

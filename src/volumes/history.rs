@@ -1,9 +1,41 @@
 use super::*;
-use rustix::fs::{CWD, RenameFlags, renameat_with};
-use std::os::unix::fs::symlink;
+use rustix::{
+    fs::{CWD, RenameFlags, SeekFrom as SeekPoint, renameat_with, seek, syncfs},
+    io::Errno,
+    time::{ClockId, Timespec, clock_gettime},
+};
+use std::{
+    io::{BufRead, BufReader, Read},
+    os::unix::fs::{OpenOptionsExt, symlink},
+    time::SystemTime,
+};
 
 const ENTRY_LIMIT: usize = 200_000;
+// Commits keep every path in memory. A guest can make each one 4 KiB long.
+const PATH_LIMIT: usize = 64 << 20;
 const KEEP_COMMITS: usize = 32;
+const FLUSH_EACH: usize = 32;
+
+// Save new files before anything refers to them. Flushing a few files one by one avoids waiting
+// for other tenants' data. A large batch is much faster with one flush of the file system.
+#[derive(Default)]
+pub(super) struct Flush(usize);
+
+impl Flush {
+    pub(super) fn add(&mut self, file: &File) -> io::Result<()> {
+        self.0 += 1;
+        if self.0 <= FLUSH_EACH {
+            file.sync_all()?;
+        }
+        Ok(())
+    }
+    pub(super) fn finish(self, dir: &Path) -> io::Result<()> {
+        if self.0 > FLUSH_EACH {
+            syncfs(File::open(dir)?)?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 struct Usage {
@@ -11,7 +43,7 @@ struct Usage {
     files: usize,
     dirs: usize,
     entries: usize,
-    newest: Option<std::time::SystemTime>,
+    newest: Option<SystemTime>,
     stopped: bool,
 }
 
@@ -35,11 +67,16 @@ fn walk(
     mut visit: impl FnMut(&File, &str, &str, &Metadata) -> Result<()>,
 ) -> Result<Usage> {
     let mut usage = Usage::default();
+    let mut path_bytes = 0;
     let mut pending = vec![String::new()];
     while let Some(path) = pending.pop() {
-        let dir = directory(root, &path, false).map_err(file_error)?;
+        let dir = match directory(root, &path, false) {
+            // The guest deleted this folder after we listed its parent.
+            Err(e) if e.kind() == ErrorKind::NotFound && !path.is_empty() => continue,
+            dir => dir.map_err(file_error)?,
+        };
         for item in fs::read_dir(descriptor(&dir)).map_err(file_error)? {
-            if usage.entries == ENTRY_LIMIT {
+            if usage.entries == ENTRY_LIMIT || path_bytes > PATH_LIMIT {
                 usage.stopped = true;
                 return Ok(usage);
             }
@@ -56,7 +93,11 @@ fn walk(
             if sub.len() >= 4096 {
                 return Err(invalid_path());
             }
-            let meta = fs::symlink_metadata(descriptor(&dir).join(&name)).map_err(file_error)?;
+            path_bytes += sub.len();
+            let meta = match fs::symlink_metadata(descriptor(&dir).join(&name)) {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                meta => meta.map_err(file_error)?,
+            };
             usage.add(&meta);
             visit(&dir, &name, &sub, &meta)?;
             if meta.is_dir() {
@@ -154,7 +195,7 @@ impl Volume {
         Ok(info)
     }
 
-    fn history(&self) -> Result<Vec<Value>> {
+    pub(super) fn history(&self) -> Result<Vec<Value>> {
         match fs::read(self.parent().join("history.json")) {
             Ok(bytes) => {
                 let commits: Vec<Value> =
@@ -222,6 +263,13 @@ impl Volume {
         ))
     }
 
+    // Files whose copies the next commit cannot trust. Without a list, as in snapshots from v1.4.0
+    // and earlier, it can trust none.
+    fn unsealed(&self, commit: &Value) -> Option<Vec<String>> {
+        let dir = self.parent().join(commit["id"].as_str()?);
+        serde_json::from_slice(&fs::read(dir.join("unsealed.json")).ok()?).ok()
+    }
+
     pub(super) fn record(
         &self,
         kind: &str,
@@ -234,11 +282,23 @@ impl Volume {
         let base = if head.is_null() {
             None
         } else {
-            Some(self.snapshot(&head)?)
+            let (files, mut versions) = self.snapshot(&head)?;
+            // An empty version matches no file.
+            if let Some(unsealed) = self.unsealed(&head) {
+                for path in unsealed {
+                    if let Some(version) = versions.get_mut(&path) {
+                        version.clear();
+                    }
+                }
+            } else {
+                versions.values_mut().for_each(String::clear);
+            }
+            Some((files, versions))
         };
-        let temp = tempfile::tempdir_in(self.parent())?;
-        let (totals, versions) =
+        let temp = Scratch::new(self.parent())?;
+        let (totals, versions, unsealed) =
             copy_tree(&self.root, &temp.path().join("files"), base, self.quota)?;
+        save_json(&temp.path().join("unsealed.json"), &unsealed)?;
         save_json(&temp.path().join("versions.json"), &versions)?;
         let id = format!("cmt_{}", id());
         let mut commit = json!({
@@ -259,11 +319,11 @@ impl Volume {
         let dest = self.parent().join(&id);
         fs::rename(temp.path(), &dest)?;
         if let Err(e) = save_json(&self.parent().join("history.json"), &history) {
-            let _ = fs::remove_dir_all(dest);
+            let _ = remove_tree(&dest);
             return Err(e);
         }
         if let Some(retired) = retired.and_then(|v| v["id"].as_str().map(str::to_owned)) {
-            let _ = fs::remove_dir_all(self.parent().join(retired));
+            let _ = remove_tree(&self.parent().join(retired));
         }
         Ok(commit)
     }
@@ -276,9 +336,9 @@ impl Volume {
         }
         let request: Restore = serde_json::from_value(body)?;
         let (from, _) = self.snapshot(&self.commit_info(&request.to)?)?;
-        let temp = tempfile::tempdir_in(self.parent())?;
+        let temp = Scratch::new(self.parent())?;
         let staged = temp.path().join("files");
-        let (totals, _) = copy_tree(&from, &staged, None, self.quota)?;
+        let (totals, ..) = copy_tree(&from, &staged, None, self.quota)?;
         fs::set_permissions(&staged, Permissions::from_mode(0o777))?;
         let exchange = || {
             renameat_with(CWD, &staged, CWD, &self.root, RenameFlags::EXCHANGE)
@@ -302,17 +362,90 @@ impl Volume {
     }
 }
 
+// File times come from a coarse clock, so another write in the same tick keeps the version.
+fn settled(meta: &Metadata, now: Timespec) -> bool {
+    let age =
+        (now.tv_sec - meta.ctime()).saturating_mul(1_000_000_000) + now.tv_nsec - meta.ctime_nsec();
+    age >= 20_000_000
+}
+
+// Decides whether the next commit may reuse a copy. That is safe only if every write that the copy
+// misses will change the file version. Never wait for a guest here. Copy the file again instead.
+#[derive(Default)]
+struct Seal {
+    files: usize,
+    synced: Option<Option<Timespec>>,
+}
+
+impl Seal {
+    fn holds(&mut self, src: &File, meta: &Metadata) -> bool {
+        let now = clock_gettime(ClockId::RealtimeCoarse);
+        if !settled(meta, now) {
+            return false;
+        }
+        // Writeback protects mapped pages again, so the next mapped write updates the version.
+        self.files += 1;
+        let protected = if self.files <= FLUSH_EACH {
+            let flags = libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                | libc::SYNC_FILE_RANGE_WRITE
+                | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+            // SAFETY: src is an open file and the call takes no pointers.
+            unsafe { libc::sync_file_range(src.as_raw_fd(), 0, 0, flags) == 0 }
+        } else {
+            self.synced
+                .get_or_insert_with(|| syncfs(src).is_ok().then_some(now))
+                .is_some_and(|before| settled(meta, before))
+        };
+        // A write sets the version before its data. This seek waits for one in progress. It finds
+        // no data in an empty file.
+        protected && matches!(seek(src, SeekPoint::Data(0)), Ok(_) | Err(Errno::NXIO))
+    }
+}
+
+// Compare a live file with our copy of an earlier version. The caller checks afterwards that the
+// live file did not change meanwhile.
+fn identical(live: &File, meta: &Metadata, copy: &File) -> io::Result<bool> {
+    let old = copy.metadata()?;
+    if (old.len(), old.mode() & 0o777, old.modified()?)
+        != (meta.len(), meta.mode() & 0o777, meta.modified()?)
+    {
+        return Ok(false);
+    }
+    let mut live = BufReader::with_capacity(1 << 17, live.take(meta.len()));
+    let mut copy = BufReader::with_capacity(1 << 17, copy);
+    loop {
+        let (a, b) = (live.fill_buf()?, copy.fill_buf()?);
+        let len = a.len().min(b.len());
+        if len == 0 {
+            return Ok(a.is_empty() && b.is_empty());
+        }
+        if a[..len] != b[..len] {
+            return Ok(false);
+        }
+        live.consume(len);
+        copy.consume(len);
+    }
+}
+
 // Only private snapshots share unchanged inodes. Never hard-link mutable guest data into history.
 fn copy_tree(
     root: &Path,
     dest: &Path,
     base: Option<(PathBuf, Versions)>,
     quota: u64,
-) -> Result<(Usage, Versions)> {
+) -> Result<(Usage, Versions, Vec<String>)> {
     fs::create_dir(dest)?;
     let mut versions = Versions::new();
     let mut dirs = Vec::new();
     let mut size = 0u64;
+    let mut flush = Flush::default();
+    let mut seal = Seal::default();
+    let mut unsealed = Vec::new();
+    let changed = || err(409, "file_changed", "Volume changed during commit");
+    let vanished = |e: io::Error| match e.kind() {
+        ErrorKind::NotFound => changed(),
+        _ => file_error(e),
+    };
     let totals = walk(root, |dir, name, sub, meta| {
         let target = dest.join(sub);
         if meta.is_dir() {
@@ -320,7 +453,7 @@ fn copy_tree(
             dirs.push((target, meta.mode() & 0o777, meta.modified()?));
         } else if meta.is_symlink() {
             symlink(
-                fs::read_link(descriptor(dir).join(name)).map_err(file_error)?,
+                fs::read_link(descriptor(dir).join(name)).map_err(vanished)?,
                 target,
             )?;
         } else if meta.is_file() {
@@ -342,21 +475,51 @@ fn copy_tree(
                         OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                         Mode::empty(),
                     )
-                    .map_err(|e| file_error(e.into()))?,
+                    .map_err(|e| vanished(e.into()))?,
                 );
-                let changed = || err(409, "file_changed", "Volume changed during commit");
                 if !pin.metadata()?.is_file() || version(&pin.metadata()?) != stamp {
                     return Err(changed());
                 }
-                let src = File::open(descriptor(&pin)).map_err(file_error)?;
-                let mut dst = File::create_new(&target)?;
-                if io::copy(&mut std::io::Read::take(src, meta.len()), &mut dst)? != meta.len()
-                    || version(&pin.metadata()?) != stamp
+                // A guest can hold a lease on the file, which would block a plain open for 45 seconds.
+                let mut src = File::options()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(descriptor(&pin))
+                    .map_err(|e| match e.kind() {
+                        ErrorKind::WouldBlock => changed(),
+                        _ => file_error(e),
+                    })?;
+                if !seal.holds(&src, meta) {
+                    unsealed.push(path.clone());
+                }
+                src.rewind()?;
+                // Look up only files that were recorded. Any other path can lead through a guest's
+                // link to a file of the host.
+                let twin = base
+                    .as_ref()
+                    .filter(|(_, prior_versions)| prior_versions.contains_key(&path))
+                    .map(|(prior, _)| prior.join(sub));
+                let saved = if let Some(twin) = twin
+                    && let Ok(copy) = File::open(&twin)
+                    && identical(&src, meta, &copy)?
                 {
+                    fs::hard_link(twin, &target)?;
+                    copy
+                } else {
+                    src.rewind()?;
+                    let mut dst = File::create_new(&target)?;
+                    if io::copy(&mut src.take(meta.len()), &mut dst)? != meta.len() {
+                        return Err(changed());
+                    }
+                    dst.set_permissions(Permissions::from_mode(meta.mode() & 0o777))?;
+                    dst.set_modified(meta.modified()?)?;
+                    dst
+                };
+                // Check before the slow flush, which would give a busy guest time to interfere.
+                if version(&pin.metadata()?) != stamp {
                     return Err(changed());
                 }
-                dst.set_permissions(Permissions::from_mode(meta.mode() & 0o777))?;
-                dst.set_modified(meta.modified()?)?;
+                flush.add(&saved)?;
             }
             versions.insert(path, stamp);
         } else {
@@ -372,7 +535,7 @@ fn copy_tree(
         return Err(err(
             413,
             "volume_too_large",
-            "Volume history supports at most 200000 entries",
+            "Volume history supports at most 200000 entries and 64 MiB of paths",
         ));
     }
     for (path, mode, modified) in dirs.into_iter().rev() {
@@ -380,7 +543,8 @@ fn copy_tree(
         dir.set_permissions(Permissions::from_mode(mode))?;
         dir.set_modified(modified)?;
     }
-    Ok((totals, versions))
+    flush.finish(dest)?;
+    Ok((totals, versions, unsealed))
 }
 
 impl Volume {
@@ -394,5 +558,33 @@ impl Volume {
             return Err(err(403, "quota_exceeded", "Volume byte limit exceeded"));
         }
         Ok(())
+    }
+}
+
+#[test]
+fn a_copy_is_reusable_only_if_later_writes_must_change_the_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    fs::write(&path, "x").unwrap();
+    let file = File::open(&path).unwrap();
+    let meta = file.metadata().unwrap();
+    let mut now = clock_gettime(ClockId::RealtimeCoarse);
+    (now.tv_sec, now.tv_nsec) = (meta.ctime(), meta.ctime_nsec());
+    assert!(!settled(&meta, now));
+    now.tv_sec -= 1;
+    assert!(!settled(&meta, now), "the clock was set back");
+    now.tv_sec += 2;
+    assert!(settled(&meta, now));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    // Neither call works on a path descriptor, as on a file system that lacks them.
+    let flags = OFlags::PATH | OFlags::CLOEXEC;
+    let path = File::from(openat(CWD, &path, flags, Mode::empty()).unwrap());
+    for files in [0, FLUSH_EACH] {
+        let seal = || Seal {
+            files,
+            synced: None,
+        };
+        assert!(seal().holds(&file, &meta));
+        assert!(!seal().holds(&path, &meta));
     }
 }

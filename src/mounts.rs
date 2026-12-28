@@ -1,6 +1,8 @@
 use crate::{
-    App, Config, Result, Sandbox, err, read_json,
-    sandbox::busy,
+    App, Config, Result, Sandbox,
+    backend::engine_command,
+    err, read_json,
+    sandbox::{PLAN_ATTEMPTS, volume_claimed},
     unsupported,
     volumes::{self, MOUNT_LIMIT, MountRequest, Volumes},
 };
@@ -24,7 +26,10 @@ use std::{
     fs::{self, File},
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
 };
+use tokio::{io::AsyncReadExt, sync::MutexGuard, time::timeout};
 
 fn unavailable() -> crate::ApiError {
     err(
@@ -96,9 +101,20 @@ async fn confirm(b: &Sandbox, path: &str, expected: Option<(&Path, bool)>) -> Re
         }
         None => "absent".to_owned(),
     };
-    let actual =
-        crate::docker(&["exec", &b.container(), "/.sandport", "--mount-status", path]).await?;
-    if actual != wanted {
+    let mut child = engine_command()
+        .args(["exec", &b.container(), "/.sandport", "--mount-status", path])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    // Guest processes can write to the helper's stdout, so never read it to the end.
+    let mut output = child.stdout.take().ok_or_else(unavailable)?.take(128);
+    let mut actual = Vec::new();
+    timeout(Duration::from_secs(20), output.read_to_end(&mut actual))
+        .await
+        .map_err(|_| unavailable())??;
+    if actual.trim_ascii() != wanted.as_bytes() {
         return Err(unavailable());
     }
     Ok(())
@@ -205,14 +221,27 @@ fn detach(target: &Path) -> Result<()> {
     Ok(())
 }
 
-pub async fn recover(c: &Config, volumes: &Volumes, b: &Sandbox) -> Result<()> {
+fn live(m: &Value) -> bool {
+    m["mount_path"]
+        .as_str()
+        .is_some_and(|s| s == "/drives" || s.starts_with("/drives/"))
+}
+
+pub async fn recover(c: &Config, volumes: &Volumes, b: &mut Sandbox) -> Result<()> {
     let base = root(c, b);
     stage(&base)?;
-    for m in &b.mounts {
-        let path = m["mount_path"].as_str().ok_or_else(invalid)?;
-        if path == "/drives" || path.starts_with("/drives/") {
-            attach(volumes, &base, m).await?;
-        }
+    // Another guest can delete a shared folder. Report that mount instead of refusing to start.
+    for m in b.mounts.iter_mut().filter(|m| live(m)) {
+        let state = if attach(volumes, &base, m).await.is_ok() {
+            "mounted"
+        } else {
+            eprintln!(
+                "{}",
+                json!({"event":"live_mount_failed","id":b.id,"path":m["mount_path"]})
+            );
+            "failed"
+        };
+        m["state"] = state.into();
     }
     Ok(())
 }
@@ -223,7 +252,11 @@ pub async fn prepare(
     b: &Sandbox,
     args: &mut Vec<String>,
 ) -> Result<()> {
-    recover(c, volumes, b).await?;
+    let base = root(c, b);
+    stage(&base)?;
+    for m in b.mounts.iter().filter(|m| live(m)) {
+        attach(volumes, &base, m).await?;
+    }
     let original = std::mem::take(args);
     for (m, pair) in b.mounts.iter().zip(original.as_chunks::<2>().0) {
         if !m["mount_path"]
@@ -233,7 +266,7 @@ pub async fn prepare(
             args.extend_from_slice(pair);
         }
     }
-    args.extend(["--mount".into(),format!("type=bind,src={},target=/drives,readonly,bind-recursive=writable,bind-propagation=rslave",root(c,b).display())]);
+    args.extend(["--mount".into(),format!("type=bind,src={},target=/drives,readonly,bind-recursive=writable,bind-propagation=rslave",base.display())]);
     Ok(())
 }
 
@@ -251,8 +284,8 @@ pub fn cleanup(c: &Config, b: &Sandbox) -> Result<()> {
 impl App {
     pub async fn volume_mounts(&self, name: &str) -> Result<Response> {
         let req = serde_json::from_value(json!({"volume":name}))?;
-        let _admission = self.admission.lock().await;
         self.volumes.live_path(&req).await?;
+        let _admission = self.admission.lock().await;
         let boxes = self.boxes.lock().await;
         let mut mounts = Vec::new();
         for b in boxes.values() {
@@ -266,6 +299,26 @@ impl App {
             }
         }
         Ok(Json(json!({"mounts":mounts})).into_response())
+    }
+
+    pub(crate) async fn plan_mount(
+        &self,
+        path: &str,
+        m: MountRequest,
+    ) -> Result<(MutexGuard<'_, ()>, Value)> {
+        let (volume, shared) = (m.volume.clone(), m.share == "node");
+        let request = BTreeMap::from([(path.to_owned(), m)]);
+        for _ in 0..PLAN_ATTEMPTS {
+            let plan = self.watch_volumes(vec![volume.clone()]);
+            self.volume_free(&*self.boxes.lock().await, &volume, shared)?;
+            let mut planned = self.volumes.mounts(&request).await?;
+            let admission = self.admission.lock().await;
+            self.volume_free(&*self.boxes.lock().await, &volume, shared)?;
+            if !plan.stale() {
+                return Ok((admission, planned.mounts.pop().ok_or_else(missing)?));
+            }
+        }
+        Err(volume_claimed())
     }
 
     pub async fn mount_route(&self, req: Request, sid: &str, encoded: &str) -> Result<Response> {
@@ -321,19 +374,13 @@ impl App {
         if b.state != "running" {
             return Err(err(409, "sandbox_not_running", "Sandbox not running"));
         }
-        let _admission = self.admission.lock().await;
-        if busy(&*self.boxes.lock().await, &m.volume, m.share == "node") {
-            return Err(err(409, "volume_busy", "Volume already mounted"));
-        }
-        let mut planned = self
-            .volumes
-            .mounts(&BTreeMap::from([(path.to_string(), m)]))
-            .await?;
-        let mut record = planned.mounts.pop().ok_or_else(missing)?;
+        let (admission, mut record) = self.plan_mount(&path, m).await?;
         record["sandbox_id"] = sid.into();
         // Keep the reservation durable so a restart can finish an interrupted mount.
         b.mounts.push(record.clone());
         self.publish(&b).await?;
+        // The published claim protects the volume. A guest can stall the steps below.
+        drop(admission);
         if let Err(e) = attach(&self.volumes, &base, &record).await {
             b.mounts.pop();
             self.publish(&b).await?;

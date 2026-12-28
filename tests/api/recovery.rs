@@ -25,11 +25,14 @@ id=${last#sandport-}
 case "$1" in
     exec)
         test "$4" = --mount-status
+        if [ -f flood ]; then exec /usr/bin/head -c 67108864 /dev/zero; fi
+        while [ -f exec.hold ]; do echo "$2" > exec.waiting; /bin/sleep 0.02; done
         path="data/live/${2#sandport-}/${5#/drives/}"
         if [ ! -e "$path" ]; then echo absent; exit 0; fi
         if [ "${5##*/}" = view ]; then mode=true; else mode=false; fi
         /usr/bin/stat -c "%d %i $mode" "$path" ;;
     inspect)
+        if [ -f absent ]; then echo "No such object" >&2; exit 1; fi
         case "$5" in
             *State.Status*)
                 read -r state < "$id.state"
@@ -52,7 +55,9 @@ case "$1" in
             echo "$1" >> "$id.dropped"
             exit 1
         fi ;;
-    rm) echo "$last" >> removed ;;
+    rm)
+        echo "$last" >> removed
+        if [ -d data/sandport.sqlite3-journal ]; then /bin/rmdir data/sandport.sqlite3-journal; fi ;;
     network) if [ "$2" = rm ]; then echo "$last" >> network-removed; fi ;;
     image|create) : ;;
     *) exit 2 ;;
@@ -93,10 +98,18 @@ async fn inventory(server: &Server, id: &str, state: &str) {
     }
 }
 
-#[tokio::test]
-#[ignore = "run in unshare --user --map-root-user --mount --propagation private"]
-async fn isolated_live_mounts_survive_restart_and_guard_attached_volumes() {
-    use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
+// On panic, detach the fixture as one tree. Never recursively walk mount points.
+struct Scratch(TempDir);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        use rustix::mount::{UnmountFlags, unmount};
+        let _ = unmount(self.0.path(), UnmountFlags::DETACH | UnmountFlags::NOFOLLOW);
+        let _ = fs::remove_dir(self.0.path());
+    }
+}
+
+fn scratch() -> Scratch {
+    use rustix::mount::{MountFlags, mount};
 
     let map = fs::read_to_string("/proc/self/uid_map").unwrap();
     let fields = map.split_whitespace().collect::<Vec<_>>();
@@ -109,30 +122,30 @@ async fn isolated_live_mounts_survive_restart_and_guard_attached_volumes() {
             .unwrap()
             .contains(" shared:")
     );
-
-    // On panic, detach the fixture as one tree. Never recursively walk mount points.
-    struct Scratch(TempDir);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = unmount(self.0.path(), UnmountFlags::DETACH | UnmountFlags::NOFOLLOW);
-            let _ = fs::remove_dir(self.0.path());
-        }
-    }
     let tmp = Scratch(
         tempfile::Builder::new()
             .disable_cleanup(true)
             .tempdir()
             .unwrap(),
     );
-    let dir = &tmp.0;
     mount(
         "tmpfs",
-        dir.path(),
+        tmp.0.path(),
         "tmpfs",
         MountFlags::NODEV | MountFlags::NOSUID,
         c"mode=0700,size=16m",
     )
     .unwrap();
+    tmp
+}
+
+#[tokio::test]
+#[ignore = "run in unshare --user --map-root-user --mount --propagation private"]
+async fn isolated_live_mounts_survive_restart_and_guard_attached_volumes() {
+    use rustix::mount::{UnmountFlags, unmount};
+
+    let tmp = scratch();
+    let dir = &tmp.0;
     let server = start_backend(dir, true).await;
     let drive = volume(&server, "PUT", "", r#"{"type":"sharedfs"}"#, 201).await;
     let restore = json!({"to":drive["head_commit_id"]}).to_string();
@@ -177,6 +190,17 @@ async fn isolated_live_mounts_survive_restart_and_guard_attached_volumes() {
     server.api("POST", &format!("/{id}/resume"), "", 200).await;
     inventory(&server, id, "mounted").await;
     assert_eq!(fs::read(edit.join("file")).unwrap(), b"through mount");
+    // A guest with the whole volume can move a folder that another sandbox mounts.
+    let users = dir.path().join("data/volumes/demo");
+    let users = users.join(drive["id"].as_str().unwrap()).join("users");
+    fs::rename(users.join("alex"), users.join("moved")).unwrap();
+    drop(server);
+    let server = start_backend(dir, true).await;
+    inventory(&server, id, "failed").await;
+    fs::rename(users.join("moved"), users.join("alex")).unwrap();
+    drop(server);
+    let server = start_backend(dir, true).await;
+    inventory(&server, id, "mounted").await;
     for name in ["edit", "view"] {
         let res = server.send(server.request("DELETE", &path(name)), "").await;
         assert_eq!(res.status(), 204);
@@ -189,6 +213,85 @@ async fn isolated_live_mounts_survive_restart_and_guard_attached_volumes() {
     volume(&server, "POST", "/restore", &restore, 200).await;
     server.api("DELETE", &format!("/{id}"), "", 200).await;
     assert!(!base.exists());
+}
+
+#[tokio::test]
+#[ignore = "run in unshare --user --map-root-user --mount --propagation private"]
+async fn isolated_live_mounts_with_a_removed_folder_do_not_block_startup() {
+    use rustix::mount::{UnmountFlags, unmount};
+
+    let tmp = scratch();
+    let dir = &tmp.0;
+    let server = start_backend(dir, true).await;
+    volume(&server, "PUT", "", r#"{"type":"sharedfs"}"#, 201).await;
+    let row = server.api("POST", "", "{}", 201).await;
+    let id = row["id"].as_str().unwrap();
+    let base = dir.path().join("data/live").join(id);
+    let path = |name| format!("/{id}/volumes/%2Fdrives%2F{name}");
+    for name in ["gone", "kept"] {
+        let body = json!({"volume":"demo","share":"node","subdir":format!("/{name}")});
+        server
+            .api("POST", &path(name), &body.to_string(), 201)
+            .await;
+    }
+    fs::write(base.join("kept/file"), b"kept").unwrap();
+    volume(&server, "DELETE", "/files?path=/gone", "", 200).await;
+    drop(server);
+    for name in ["gone", "kept"] {
+        unmount(base.join(name), UnmountFlags::NOFOLLOW).unwrap();
+    }
+    let server = start_backend(dir, true).await;
+    assert_eq!(fs::read(base.join("kept/file")).unwrap(), b"kept");
+    let res = server
+        .send(server.request("DELETE", &path("gone")), "")
+        .await;
+    assert_eq!(res.status(), 204);
+    server.api("DELETE", &format!("/{id}"), "", 200).await;
+}
+
+#[tokio::test]
+#[ignore = "run in unshare --user --map-root-user --mount --propagation private"]
+async fn isolated_live_mounts_bound_guest_status_output() {
+    let tmp = scratch();
+    let dir = &tmp.0;
+    let server = start_backend(dir, true).await;
+    volume(&server, "PUT", "", r#"{"type":"sharedfs"}"#, 201).await;
+    let row = server.api("POST", "", "{}", 201).await;
+    let path = format!("/{}/volumes/%2Fdrives%2Fa", row["id"].as_str().unwrap());
+    let body = r#"{"volume":"demo","share":"node"}"#;
+
+    let peak = || {
+        let status = fs::read_to_string(format!("/proc/{}/status", server.child.id())).unwrap();
+        let line = status.lines().find(|s| s.starts_with("VmHWM")).unwrap();
+        let kib = line.split_whitespace().nth(1).unwrap();
+        kib.parse::<u64>().unwrap()
+    };
+    let before = peak();
+    fs::write(dir.path().join("flood"), b"").unwrap();
+    server.api("POST", &path, body, 503).await;
+    assert!(peak() - before < 32 << 10, "guest output was buffered");
+}
+
+#[tokio::test]
+#[ignore = "run in unshare --user --map-root-user --mount --propagation private"]
+async fn isolated_live_mounts_do_not_block_other_tenants_on_a_stalled_guest() {
+    let tmp = scratch();
+    let dir = &tmp.0;
+    let server = start_backend(dir, true).await;
+    volume(&server, "PUT", "", r#"{"type":"sharedfs"}"#, 201).await;
+    let row = server.api("POST", "", "{}", 201).await;
+    let path = format!("/{}/volumes/%2Fdrives%2Fa", row["id"].as_str().unwrap());
+    let body = r#"{"volume":"demo","share":"node"}"#;
+    let hold = dir.path().join("exec.hold");
+    fs::write(&hold, b"").unwrap();
+    let unrelated = async {
+        wait_for(&dir.path().join("exec.waiting")).await;
+        timeout(Duration::from_secs(5), server.api("POST", "", "{}", 201))
+            .await
+            .expect("unrelated creation blocked");
+        fs::remove_file(&hold).unwrap();
+    };
+    tokio::join!(server.api("POST", &path, body, 201), unrelated);
 }
 
 async fn wait_for(path: &Path) {
@@ -399,6 +502,49 @@ async fn restart_retries_unfinished_deletion_only_after_ownership_is_confirmed()
 }
 
 #[tokio::test]
+async fn deletion_removes_folders_the_guest_made_read_only() {
+    let dir = TempDir::new().unwrap();
+    let server = start(&dir).await;
+    let sandbox = server.api("POST", "", "{}", 201).await;
+    let id = sandbox["id"].as_str().unwrap();
+    let path = dir.path().join("data/boxes").join(id);
+    // Go writes its module cache with read-only folders.
+    let module = path.join("workspace/go/pkg/mod/example");
+    fs::create_dir_all(&module).unwrap();
+    fs::write(module.join("go.mod"), b"module example").unwrap();
+    for (folder, mode) in [(module.as_path(), 0o555), (module.parent().unwrap(), 0)] {
+        fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    server.api("DELETE", &format!("/{id}"), "", 200).await;
+    assert!(!path.exists());
+    assert_eq!(server.api("GET", "", "", 200).await, json!([]));
+}
+
+#[tokio::test]
+async fn deletion_survives_deeply_nested_guest_folders() {
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+    // TempDir also deletes recursively, which would abort every test here if this one fails.
+    let dir = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let server = start(&dir).await;
+    let sandbox = server.api("POST", "", "{}", 201).await;
+    let id = sandbox["id"].as_str().unwrap();
+    let path = dir.path().join("data/boxes").join(id);
+    let mut parent = std::os::fd::OwnedFd::from(fs::File::open(path.join("workspace")).unwrap());
+    // Recursive deletion at this depth overflows the 2 MiB stack of a server thread.
+    for _ in 0..12_000 {
+        mkdirat(&parent, "d", Mode::RWXU).unwrap();
+        parent = openat(&parent, "d", OFlags::DIRECTORY, Mode::empty()).unwrap();
+    }
+    server.api("DELETE", &format!("/{id}"), "", 200).await;
+    assert!(!path.exists());
+    drop(server);
+    fs::remove_dir_all(dir.path()).unwrap();
+}
+
+#[tokio::test]
 async fn dropped_backend_replies_are_reconciled_and_failed_retries_are_bounded() {
     let dir = TempDir::new().unwrap();
     let server = start(&dir).await;
@@ -428,4 +574,122 @@ async fn dropped_backend_replies_are_reconciled_and_failed_retries_are_bounded()
         server.api("GET", &format!("/{id}"), "", 200).await["state"],
         "stopped"
     );
+}
+
+#[tokio::test]
+async fn startup_names_the_sandbox_whose_record_is_corrupt() {
+    let dir = TempDir::new().unwrap();
+    let server = start(&dir).await;
+    let broken = server.api("POST", "", "{}", 201).await;
+    let kept = server.api("POST", "", "{}", 201).await;
+    drop(server);
+    let db = rusqlite::Connection::open(dir.path().join("data/sandport.sqlite3")).unwrap();
+    let id = broken["id"].as_str().unwrap();
+    db.execute("UPDATE sandboxes SET data = '{' WHERE id = ?1", [id])
+        .unwrap();
+    drop(db);
+    let log = dir.path().join("log");
+    let server = Server::start_with(&dir, "docker", |cmd| {
+        cmd.env("SANDPORT_DOCKER_CLI", "1")
+            .env("PATH", dir.path())
+            .stderr(fs::File::create(&log).unwrap());
+    })
+    .await;
+    let list = server.api("GET", "", "", 200).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], kept["id"]);
+    let log = fs::read_to_string(log).unwrap();
+    assert!(log.contains(&format!("retained. Sandbox ID: {id}\n")));
+}
+
+#[tokio::test]
+async fn deletion_frees_a_full_disk_that_rejects_new_records() {
+    let dir = TempDir::new().unwrap();
+    let server = start(&dir).await;
+    let sandbox = server.api("POST", "", "{}", 201).await;
+    let path = format!("/{}", sandbox["id"].as_str().unwrap());
+    // SQLite cannot open its journal, as on a full disk. Removing the container makes room.
+    fs::create_dir(dir.path().join("data/sandport.sqlite3-journal")).unwrap();
+    server.api("PATCH", &path, "{}", 500).await;
+    server.api("DELETE", &path, "", 200).await;
+    assert!(dir.path().join("removed").is_file());
+    drop(server);
+    let reopened = start(&dir).await;
+    assert_eq!(reopened.api("GET", "", "", 200).await, json!([]));
+}
+
+#[tokio::test]
+async fn stalled_volume_request_does_not_block_other_sandboxes() {
+    use tokio::io::AsyncWriteExt;
+    let dir = TempDir::new().unwrap();
+    let server = start(&dir).await;
+    volume(&server, "PUT", "", r#"{"type":"sharedfs"}"#, 201).await;
+    let row = server.api("POST", "", "{}", 201).await;
+    let uri = server.base.parse::<axum::http::Uri>().unwrap();
+    let address = uri.authority().unwrap().as_str();
+    let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "POST /v1/volumes/demo/restore HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Length: 64\r\n\r\n{{",
+        server.key
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    sleep(Duration::from_millis(200)).await;
+    let id = row["id"].as_str().unwrap();
+    let others = async {
+        server.api("POST", "", "{}", 201).await;
+        server
+            .api("PATCH", &format!("/{id}"), r#"{"name":"renamed"}"#, 200)
+            .await;
+    };
+    timeout(Duration::from_secs(5), others)
+        .await
+        .expect("one stalled request blocked unrelated sandboxes");
+    drop(client);
+}
+
+#[tokio::test]
+async fn deletion_removes_read_only_guest_directories() {
+    let dir = TempDir::new().unwrap();
+    let server = start(&dir).await;
+    let sandbox = server.api("POST", "", "{}", 201).await;
+    let id = sandbox["id"].as_str().unwrap();
+    let workspace = dir.path().join(format!("data/boxes/{id}/workspace"));
+    let outside = dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let cache = workspace.join("go/pkg/mod");
+    let locked = workspace.join("locked");
+    for path in [&cache, &locked] {
+        fs::create_dir_all(path.join("nested")).unwrap();
+        fs::write(path.join("nested/file"), b"data").unwrap();
+    }
+    std::os::unix::fs::symlink(&outside, cache.join("link")).unwrap();
+    for (path, mode) in [
+        (cache.join("nested"), 0o555),
+        (cache, 0o555),
+        (locked, 0),
+        (outside.clone(), 0o555),
+    ] {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    server.api("DELETE", &format!("/{id}"), "", 200).await;
+    assert_eq!(server.api("GET", "", "", 200).await, json!([]));
+    assert!(!workspace.parent().unwrap().exists());
+    assert_eq!(
+        outside.metadata().unwrap().permissions().mode() & 0o777,
+        0o555
+    );
+}
+
+#[tokio::test]
+async fn a_create_that_never_asked_the_engine_frees_its_slot() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("absent"), "").unwrap();
+    // Staging live mounts fails without mount privileges, before any request to the engine.
+    let server = start_backend(&dir, true).await;
+    let reply = server.api("POST", "", "{}", 503).await;
+    assert_eq!(reply["code"], "mount_unavailable");
+    assert_eq!(server.api("GET", "", "", 200).await, json!([]));
 }

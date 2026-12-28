@@ -1,4 +1,9 @@
-use super::{Server, command};
+use super::{
+    Server, command,
+    isolation::{failed, start_build},
+    operator::{template, upload},
+};
+use axum::http::Request;
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
@@ -10,7 +15,7 @@ use std::{
     time::Duration,
 };
 use tempfile::TempDir;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
 fn fixture(dir: &TempDir, backend: &str) {
@@ -37,6 +42,12 @@ esac
 echo "$*" >> calls
 for last do :; done
 id=${last#sandport-}
+if [ -e "$1-error" ] && [ "$2" != rm ]; then
+    /bin/cat "$1-error" >&2
+    if [ -e killed ]; then kill -9 $$; fi
+    exit 1
+fi
+if [ "$1" = inspect ] && [ -e absent ]; then echo "No such container: $last" >&2; exit 1; fi
 case "$1" in
     info)
         if [ -e info ]; then /bin/cat info; exit 0; fi
@@ -46,12 +57,41 @@ case "$1" in
             kata) echo '{}' ;;
             docker-remote) /bin/cat daemon ;;
         esac ;;
-    image|network|ps) : ;;
+    image)
+        if [ "$2" = rm ] && [ -e slow_image ]; then
+            : > removing
+            while [ -e slow_image ]; do /bin/sleep 0.1; done
+        fi
+        if [ -e no_image ] && [ "$2" = rm ]; then echo "No such image: $last" >&2; exit 1; fi
+        if [ -e image_in_use ]; then
+            test "$2" != rm
+            echo 0123456789ab
+        fi ;;
+    network)
+        if [ -e leftover_network ]; then
+            case "$2" in
+                ls) /bin/cat leftover_network ;;
+                rm) /bin/rm leftover_network ;;
+            esac
+        fi ;;
+    ps)
+        case "$*" in
+            *ancestor=*)
+                if [ -e used ]; then
+                    : > checking
+                    while [ -e slow_check ]; do /bin/sleep 0.1; done
+                    echo 0123456789ab
+                fi ;;
+            *) if [ -e leftover ]; then /bin/cat leftover; fi ;;
+        esac ;;
     rm)
+        test ! -e stuck
+        if [ "$MODE" = gvisor ]; then /bin/rm -f leftover; fi
         if [ "$MODE" = kata ] && [ "$last" = 0000000000000000000000000000000000000000000000000000000000000002 ]; then
             /bin/rm probe
         fi ;;
     create)
+        test ! -e late
         if [ "$MODE" = kata ] && [ "$last" = --kernel-release ]; then
             test "$2" = --name && test "$4" = --label
             case " $* " in *' --cap-drop=ALL --security-opt=no-new-privileges '*) : ;; *) exit 1 ;; esac
@@ -65,9 +105,14 @@ case "$1" in
             printf '%064d\n' 2
         else
             /bin/cat > env
+            if [ "$(/usr/bin/wc -L < env)" -gt 65535 ]; then
+                echo "docker: --env-file: invalid env file (/dev/stdin): bufio.Scanner: token too long" >&2
+                exit 125
+            fi
             echo created > state
         fi ;;
     inspect)
+        if [ -e late ]; then echo "No such object: $last" >&2; exit 1; fi
         case "$5" in
             *sandport.probe*)
                 if [ ! -e probe ]; then echo "No such container: $last" >&2; exit 1; fi
@@ -106,6 +151,8 @@ case "$1" in
         test "$4" = /.sandport
         test "$5" = --guest
         /bin/cat > input
+        while [ -e hold ]; do /bin/sleep 0.2; done
+        if [ -e reply ]; then /bin/cat reply; exit 0; fi
         echo '{"Status":200,"Body":{"result":{"stdout":"ok"}},"Total":0}' ;;
     *) exit 1 ;;
 esac
@@ -228,6 +275,183 @@ async fn volume_inventory_is_authenticated_and_backend_specific() {
     }
 }
 
+async fn server_with_template(dir: &TempDir, state: &str) -> (Server, String) {
+    fixture(dir, "gvisor");
+    let hex = Uuid::new_v4().simple().to_string();
+    let row = json!({"id":format!("tpl_{hex}"),"name":"saved","state":state,
+        "created_at":"2026-01-01T00:00:00Z"});
+    let data = dir.path().join("data");
+    fs::create_dir_all(data.join("templates")).unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        data.join(format!("templates/tpl_{hex}.json")),
+        row.to_string(),
+    )
+    .unwrap();
+    let server = Server::start_with(dir, "gvisor", |cmd| {
+        configure(cmd, dir, "gvisor");
+        cmd.args(["--builds", "--internet", "--sandbox-dns", "1.1.1.1"]);
+    })
+    .await;
+    (server, hex)
+}
+
+async fn wait_until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    timeout(Duration::from_secs(20), async {
+        while !done().await {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting: {what}"));
+}
+
+#[tokio::test]
+async fn an_interrupted_build_that_cannot_be_removed_does_not_stop_startup() {
+    let dir = TempDir::new().unwrap();
+    let leftover = dir.path().join("leftover");
+    let stuck = dir.path().join("stuck");
+    fs::write(&leftover, "build-0123456789abcdef0123456789abcdef\n").unwrap();
+    fs::write(&stuck, "").unwrap();
+    let (server, _) = server_with_template(&dir, "building").await;
+    let url = server.base.replace("/sandboxes", "/diagnostics");
+    let reserved = async || {
+        let key = format!("Bearer {}", server.key);
+        let request = axum::http::Request::get(&url).header("authorization", key);
+        let reply = super::decode(&server.send(request, "").await);
+        reply["reserved"]["cpu"].as_u64().unwrap()
+    };
+    // Both guests may still run, so their capacity stays reserved.
+    assert_eq!(reserved().await, 4);
+    fs::remove_file(stuck).unwrap();
+    wait_until("builders removed", async || reserved().await == 0).await;
+    assert!(!leftover.exists());
+}
+
+#[tokio::test]
+async fn a_builder_created_after_a_lost_reply_is_removed() {
+    let dir = TempDir::new().unwrap();
+    let (server, _) = server_with_template(&dir, "ready").await;
+    let late = dir.path().join("late");
+    fs::write(&late, "").unwrap();
+    let build = start_build(&server, "late", "FROM scratch\n", 200).await;
+    failed(&server, &build).await;
+    let calls = || fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert!(!calls().contains("rm -fv "), "{}", calls());
+    // Docker finishes the create after the build has already failed.
+    fs::remove_file(late).unwrap();
+    wait_until("late builder removed", async || calls().contains("rm -fv ")).await;
+}
+
+#[tokio::test]
+async fn a_build_network_created_late_is_removed_at_the_next_start() {
+    let dir = TempDir::new().unwrap();
+    let network = dir.path().join("leftover_network");
+    fs::write(&network, "build-0123456789abcdef0123456789abcdef\n").unwrap();
+    let (server, _) = server_with_template(&dir, "failed").await;
+    assert!(!network.exists());
+    let build = start_build(&server, "labels", "FROM scratch\n", 200).await;
+    failed(&server, &build).await;
+    let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+    let owner = |prefix: &str| {
+        let line = calls.lines().find(|line| line.starts_with(prefix)).unwrap();
+        let (_, label) = line.split_once("sandport.build=").unwrap();
+        label.split_whitespace().next().unwrap().to_owned()
+    };
+    assert_eq!(owner("network create "), owner("network ls "));
+}
+
+#[tokio::test]
+async fn a_build_that_never_started_needs_no_cleanup() {
+    let dir = TempDir::new().unwrap();
+    let (server, _) = server_with_template(&dir, "ready").await;
+    let context = upload(&server, vec![0x1f, 0x8b]).await;
+    let body = json!({"name":"broken","context_s3_key":context});
+    let build = template(&server, "POST", "/from-build", &body, 200).await;
+    failed(&server, &build).await;
+    let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert!(!calls.contains("sandport-build-"), "{calls}");
+}
+
+#[tokio::test]
+async fn a_refused_delete_leaves_the_template_usable() {
+    let dir = TempDir::new().unwrap();
+    let (server, hex) = server_with_template(&dir, "ready").await;
+    let path = format!("/tpl_{hex}");
+    let slow = dir.path().join("slow_check");
+    fs::write(&slow, "").unwrap();
+    fs::write(dir.path().join("used"), "").unwrap();
+    let delete = template(&server, "DELETE", &path, &Value::Null, 409);
+    let create = async {
+        wait_until("usage check started", async || {
+            dir.path().join("checking").exists()
+        })
+        .await;
+        let from_template = json!({"template":format!("tpl_{hex}")}).to_string();
+        let reply = server.create("during-the-check", &from_template).await;
+        fs::remove_file(&slow).unwrap();
+        assert_eq!(reply.0, 201, "{}", reply.1);
+    };
+    let (refusal, ()) = tokio::join!(delete, create);
+    assert_eq!(refusal["in_use"], 1);
+}
+
+#[tokio::test]
+async fn deleting_a_template_does_not_block_other_requests() {
+    let dir = TempDir::new().unwrap();
+    let (server, hex) = server_with_template(&dir, "ready").await;
+    let path = format!("/tpl_{hex}");
+    let slow = dir.path().join("slow_image");
+    fs::write(&slow, "").unwrap();
+    let delete = template(&server, "DELETE", &path, &Value::Null, 200);
+    let others = async {
+        wait_until("removal started", async || {
+            dir.path().join("removing").exists()
+        })
+        .await;
+        let from_template = json!({"template":format!("tpl_{hex}")}).to_string();
+        let result = timeout(Duration::from_secs(5), async {
+            server.api("POST", "", "{}", 201).await;
+            server.api("POST", "", &from_template, 404).await;
+            template(&server, "DELETE", &path, &Value::Null, 409).await;
+        })
+        .await;
+        fs::remove_file(&slow).unwrap();
+        result.expect("other requests waited for the delete");
+    };
+    tokio::join!(delete, others);
+    template(&server, "GET", &path, &Value::Null, 404).await;
+}
+
+#[tokio::test]
+async fn a_template_without_its_image_can_be_deleted() {
+    let dir = TempDir::new().unwrap();
+    let (server, hex) = server_with_template(&dir, "ready").await;
+    let path = format!("/tpl_{hex}");
+    let in_use = dir.path().join("image_in_use");
+    fs::write(&in_use, "").unwrap();
+    template(&server, "DELETE", &path, &Value::Null, 502).await;
+    template(&server, "GET", &path, &Value::Null, 200).await;
+    fs::remove_file(in_use).unwrap();
+    // An earlier delete removed the image, then timed out or lost its client.
+    fs::write(dir.path().join("no_image"), "").unwrap();
+    template(&server, "DELETE", &path, &Value::Null, 200).await;
+    template(&server, "GET", &path, &Value::Null, 404).await;
+}
+
+#[tokio::test]
+async fn deleting_an_interrupted_build_removes_an_image_it_already_loaded() {
+    let dir = TempDir::new().unwrap();
+    let (server, hex) = server_with_template(&dir, "building").await;
+    let path = format!("/tpl_{hex}");
+    let row = template(&server, "GET", &path, &Value::Null, 200).await;
+    assert_eq!(row["state"], "failed");
+    template(&server, "DELETE", &path, &Value::Null, 200).await;
+    let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+    let removal = format!("image rm --no-prune sandport-template:{hex}");
+    assert!(calls.lines().any(|line| line == removal), "{calls}");
+}
+
 #[tokio::test]
 async fn isolated_backends_refuse_a_mismatched_runtime_before_start() {
     for (backend, runtime) in [("gvisor", "runsc"), ("kata", "io.containerd.kata.v2")] {
@@ -245,6 +469,92 @@ async fn isolated_backends_refuse_a_mismatched_runtime_before_start() {
         );
         assert!(calls.contains("rm -fv ") && calls.contains("network rm "));
     }
+}
+
+#[tokio::test]
+async fn only_an_engine_answer_settles_a_failed_create() {
+    const LOST: &str = "error during connect: Post \"http://%2Fvar%2Frun%2Fdocker.sock/v1.48/containers/create\": EOF";
+    const REFUSED: &str = "Error response from daemon: No such image: alpine:3.22";
+    for (backend, step, message, killed, code) in [
+        ("gvisor", "create", LOST, false, "unavailable"),
+        ("gvisor", "network", LOST, false, "unavailable"),
+        ("gvisor", "create", "", true, "unavailable"),
+        (
+            "gvisor",
+            "create",
+            "docker: error during connect: EOF",
+            false,
+            "unavailable",
+        ),
+        (
+            "gvisor",
+            "create",
+            "docker: Error response from daemon: No such image: alpine:3.22",
+            false,
+            "container_create_failed",
+        ),
+        (
+            "gvisor",
+            "create",
+            REFUSED,
+            false,
+            "container_create_failed",
+        ),
+        ("gvisor", "network", REFUSED, false, "network_create_failed"),
+        ("podman", "create", "unexpected EOF", false, "unavailable"),
+        (
+            "podman",
+            "create",
+            "Error: alpine:3.22: image not known",
+            false,
+            "container_create_failed",
+        ),
+    ] {
+        if backend == "podman" && rustix::process::geteuid().is_root() {
+            continue;
+        }
+        let dir = TempDir::new().unwrap();
+        fixture(&dir, backend);
+        let server = Server::start_with(&dir, backend, |cmd| configure(cmd, &dir, backend)).await;
+        fs::write(dir.path().join("absent"), "").unwrap();
+        fs::write(dir.path().join(format!("{step}-error")), message).unwrap();
+        if killed {
+            fs::write(dir.path().join("killed"), "").unwrap();
+        }
+        let reply = server.api("POST", "", "{}", 503).await;
+        assert_eq!(reply["code"], code, "{backend} {step}: {message}");
+        let kept = server.api("GET", "", "", 200).await;
+        let kept = kept.as_array().unwrap().len();
+        assert_eq!(kept, usize::from(code == "unavailable"), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn a_create_that_finishes_after_the_cli_lost_the_daemon_is_removed() {
+    let dir = TempDir::new().unwrap();
+    fixture(&dir, "gvisor");
+    let server = Server::start_with(&dir, "gvisor", |cmd| configure(cmd, &dir, "gvisor")).await;
+    let absent = dir.path().join("absent");
+    fs::write(&absent, "").unwrap();
+    fs::write(
+        dir.path().join("create-error"),
+        "error during connect: EOF\n",
+    )
+    .unwrap();
+    server.api("POST", "", "{}", 503).await;
+    // The daemon finishes the create, so the container and its network now exist.
+    fs::remove_file(absent).unwrap();
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+            if calls.contains("rm -fv ") && calls.contains("network rm ") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("late container leaked");
 }
 
 #[tokio::test]
@@ -501,6 +811,7 @@ async fn cli_backends_apply_the_image_template_profile() {
             .unwrap();
         assert!(create.contains("--security-opt no-new-privileges"));
         assert!(!create.contains("unconfined"));
+        assert!(create.contains("--no-healthcheck"));
         let args: Vec<_> = create.split_whitespace().collect();
         let caps = |flag| {
             args.windows(2)
@@ -927,4 +1238,312 @@ async fn verify_workspace(server: &Server) {
             assert_eq!(result["result"]["stdout"], "saved\n");
         })
         .await;
+}
+
+async fn sandbox() -> (TempDir, Server, String) {
+    let dir = TempDir::new().unwrap();
+    fixture(&dir, "gvisor");
+    let server = Server::start_with(&dir, "gvisor", |cmd| configure(cmd, &dir, "gvisor")).await;
+    let row = server.api("POST", "", "{}", 201).await;
+    let path = format!("/{}", row["id"].as_str().unwrap());
+    (dir, server, path)
+}
+
+// The fixture's guest reads its input to the end. A process launch keeps that input open, so it stalls.
+#[tokio::test]
+async fn a_stalled_launch_does_not_hold_the_sandbox() {
+    let (dir, server, path) = sandbox().await;
+    let processes = format!("{path}/processes");
+    let inspect = async {
+        timeout(Duration::from_secs(5), async {
+            while !dir.path().join("input").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(2), server.api("GET", &path, "", 200))
+            .await
+            .expect("a stalled guest blocked its sandbox")
+    };
+    let launch = server.api("POST", &processes, r#"{"cmd":"true"}"#, 502);
+    let (error, _) = tokio::join!(launch, inspect);
+    assert_eq!(error["code"], "guest_failed");
+}
+
+#[tokio::test]
+async fn a_hostile_guest_reply_does_not_multiply_in_server_memory() {
+    let (dir, server, path) = sandbox().await;
+    let exec = format!("{path}/exec");
+    let body = format!("[{}0]", r#"{"":0},"#.repeat(200_000));
+    let reply = format!(r#"{{"Status":200,"Body":{body},"Data":null,"Total":0}}"#);
+    fs::write(dir.path().join("reply"), reply).unwrap();
+    let peak = || {
+        let status = fs::read_to_string(format!("/proc/{}/status", server.child.id())).unwrap();
+        let line = status.lines().find(|s| s.starts_with("VmHWM:")).unwrap();
+        line.split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            >> 10
+    };
+    let before = peak();
+    let res = server
+        .send(server.request("POST", &exec), r#"{"cmd":"true"}"#)
+        .await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.body(), body.as_bytes());
+    let used = peak() - before;
+    assert!(used < 32, "a 1.4 MB reply took {used} MiB");
+}
+
+#[tokio::test]
+async fn one_sandbox_cannot_fill_the_host_with_helper_processes() {
+    let (dir, server, path) = sandbox().await;
+    let exec = format!("{path}/exec");
+    let hold = dir.path().join("hold");
+    fs::write(&hold, "").unwrap();
+    let requests = (0..40).map(|_| server.api("POST", &exec, r#"{"cmd":"true"}"#, 200));
+    let count = async {
+        let started = || {
+            let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+            calls.lines().filter(|s| s.starts_with("exec ")).count()
+        };
+        timeout(Duration::from_secs(10), async {
+            while started() < 32 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the sandbox never reached its limit");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let helpers = started();
+        fs::remove_file(hold).unwrap();
+        helpers
+    };
+    // The remaining requests wait for a free helper and then succeed.
+    let (_, helpers) = tokio::join!(futures_util::future::join_all(requests), count);
+    assert_eq!(helpers, 32);
+}
+
+#[tokio::test]
+async fn a_deeply_nested_guest_reply_is_refused() {
+    let (dir, server, path) = sandbox().await;
+    let exec = format!("{path}/exec");
+    // The reply object adds one level to its body.
+    for (depth, status) in [(126, 200), (127, 502)] {
+        let body = format!("{}\"]\\\"[\"{}", "[".repeat(depth), "]".repeat(depth));
+        let reply = format!(r#"{{"Status":200,"Body":{body},"Data":null,"Total":0}}"#);
+        fs::write(dir.path().join("reply"), reply).unwrap();
+        server.api("POST", &exec, r#"{"cmd":"true"}"#, status).await;
+    }
+}
+
+#[tokio::test]
+async fn one_sandbox_cannot_reserve_the_memory_of_others() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_dir, server, path) = sandbox().await;
+    let uri = server.base.parse::<axum::http::Uri>().unwrap();
+    let address = uri.authority().unwrap().as_str();
+    // Announce twelve 16 MiB uploads and send none of the data.
+    let uploads = (0..12).map(|_| async {
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        let head = format!(
+            "PUT /v1/sandboxes{path}/files?path=/a HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Length: 16777216\r\n\r\n",
+            server.key
+        );
+        socket.write_all(head.as_bytes()).await.unwrap();
+        let mut reply = vec![0; 1024];
+        let read = timeout(Duration::from_secs(8), socket.read(&mut reply)).await;
+        read.ok().map(|n| String::from_utf8_lossy(&reply[..n.unwrap()]).to_lowercase())
+    });
+    let other = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let row = server.api("POST", "", "{}", 201).await;
+        let exec = format!("/{}/exec", row["id"].as_str().unwrap());
+        server.api("POST", &exec, r#"{"cmd":"true"}"#, 200).await;
+    };
+    let (replies, ()) = tokio::join!(futures_util::future::join_all(uploads), other);
+    let refused: Vec<_> = replies.into_iter().flatten().collect();
+    assert_eq!(refused.len(), 4, "{refused:?}");
+    for reply in refused {
+        assert!(reply.starts_with("http/1.1 429"), "{reply}");
+        assert!(reply.contains("\r\nretry-after: 5\r\n"), "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn small_requests_reserve_only_the_size_they_announce() {
+    use tokio::io::AsyncWriteExt;
+    let (_dir, server, path) = sandbox().await;
+    let uri = server.base.parse::<axum::http::Uri>().unwrap();
+    let address = uri.authority().unwrap().as_str();
+    let mut stalled = Vec::new();
+    for _ in 0..8 {
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        let head = format!(
+            "POST /v1/sandboxes{path}/exec HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Length: 20\r\n\r\n{{",
+            server.key
+        );
+        socket.write_all(head.as_bytes()).await.unwrap();
+        stalled.push(socket);
+    }
+    sleep(Duration::from_millis(300)).await;
+    server
+        .api("POST", &format!("{path}/exec"), r#"{"cmd":"true"}"#, 200)
+        .await;
+}
+
+#[tokio::test]
+async fn a_lost_create_keeps_neither_its_volume_nor_its_key() {
+    let dir = TempDir::new().unwrap();
+    fixture(&dir, "gvisor");
+    let server = Server::start_with(&dir, "gvisor", |cmd| configure(cmd, &dir, "gvisor")).await;
+    let volume = Request::put(server.base.replace("/sandboxes", "/volumes/demo"))
+        .header("authorization", format!("Bearer {}", server.key));
+    assert_eq!(server.send(volume, "{}").await.status(), 201);
+    let lost = dir.path().join("create-error");
+    fs::write(&lost, "error during connect: EOF\n").unwrap();
+    let absent = dir.path().join("absent");
+    fs::write(&absent, "").unwrap();
+    let body = r#"{"name":"mine","volumes":{"/data":{"volume":"demo"}}}"#;
+    assert_eq!(server.create("same-request", body).await.0, 503);
+    fs::remove_file(lost).unwrap();
+    fs::remove_file(absent).unwrap();
+    let (status, row) = server.create("same-request", body).await;
+    assert_eq!(status, 201, "{row}");
+    assert_eq!(row["name"], "mine");
+}
+
+async fn two_slots(dir: &TempDir) -> Server {
+    fixture(dir, "gvisor");
+    Server::start_with(dir, "gvisor", |cmd| {
+        configure(cmd, dir, "gvisor");
+        cmd.args(["--max-sandboxes", "2"]);
+    })
+    .await
+}
+
+fn large_variable() -> String {
+    json!({"env":{"LARGE":"x".repeat(70 << 10)}}).to_string()
+}
+
+#[tokio::test]
+async fn a_variable_the_cli_cannot_read_takes_no_slot() {
+    let dir = TempDir::new().unwrap();
+    let server = two_slots(&dir).await;
+    let absent = dir.path().join("absent");
+    fs::write(&absent, "").unwrap();
+    let mut refusals = Vec::new();
+    for _ in 0..2 {
+        let request = server.request("POST", "");
+        refusals.push(server.send(request, large_variable()).await.status());
+    }
+    fs::remove_file(absent).unwrap();
+    server.api("POST", "", "{}", 201).await;
+    assert_eq!(refusals, [413, 413]);
+    // The longest line that fits the CLI's buffer together with its line break.
+    let longest = json!({"env":{"A":"x".repeat(65_533)}}).to_string();
+    server.api("POST", "", &longest, 201).await;
+}
+
+#[tokio::test]
+async fn lost_creates_do_not_use_up_the_sandbox_limit() {
+    let dir = TempDir::new().unwrap();
+    let server = two_slots(&dir).await;
+    let (lost, absent) = (dir.path().join("create-error"), dir.path().join("absent"));
+    fs::write(&lost, "error during connect: EOF\n").unwrap();
+    fs::write(&absent, "").unwrap();
+    for _ in 0..3 {
+        let reply = server.api("POST", "", "{}", 503).await;
+        assert_eq!(reply["code"], "unavailable");
+    }
+    fs::remove_file(lost).unwrap();
+    fs::remove_file(absent).unwrap();
+    let key = format!("Bearer {}", server.key);
+    let request = Request::get(server.base.replace("/sandboxes", "/diagnostics"));
+    let status = server.send(request.header("authorization", key), "").await;
+    assert_eq!(super::decode(&status)["reserved"]["sandboxes"], 0);
+    server.api("POST", "", "{}", 201).await;
+    server.api("POST", "", "{}", 201).await;
+    server.api("POST", "", "{}", 409).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a static binary, Docker and alpine:3.22"]
+async fn docker_reads_or_refuses_a_large_variable() {
+    // The Engine API has no line limit. The CLI does.
+    for (cli, status) in [("0", 201), ("1", 413)] {
+        let dir = TempDir::new().unwrap();
+        let server = Server::start_with(&dir, "docker", |cmd| {
+            cmd.env("SANDPORT_DOCKER_CLI", cli);
+        })
+        .await;
+        let row = server.api("POST", "", &large_variable(), status).await;
+        if status == 413 {
+            assert_eq!(row["code"], "invalid_env");
+            // One byte less than the limit, on the real CLI.
+            let fits = json!({"env":{"A":"x".repeat(65_533)}}).to_string();
+            let row = server.api("POST", "", &fits, 201).await;
+            server
+                .api(
+                    "DELETE",
+                    &format!("/{}", row["id"].as_str().unwrap()),
+                    "",
+                    200,
+                )
+                .await;
+            continue;
+        }
+        let path = format!("/{}", row["id"].as_str().unwrap());
+        let body = r#"{"cmd":"printenv LARGE | wc -c"}"#;
+        let output = server.api("POST", &format!("{path}/exec"), body, 200).await;
+        server.api("DELETE", &path, "", 200).await;
+        assert_eq!(output["result"]["stdout"], "71681\n", "{output}");
+    }
+}
+
+// Sandport tells a refusal from a lost daemon by the engine's own words, so check them on a real one.
+async fn verify_refusal(backend: &str, configure: impl FnOnce(&mut Command)) {
+    let dir = TempDir::new().unwrap();
+    let server = Server::start_with(&dir, backend, |cmd| {
+        configure(cmd);
+        cmd.args(["--image", "localhost/sandport-missing:none"]);
+    })
+    .await;
+    let reply = server.api("POST", "", "{}", 503).await;
+    assert_eq!(reply["code"], "container_create_failed", "{reply}");
+    assert_eq!(server.api("GET", "", "", 200).await, json!([]));
+}
+
+#[tokio::test]
+#[ignore = "requires a static binary and Docker"]
+async fn docker_refusals_leave_no_record() {
+    verify_refusal("docker", |cmd| {
+        cmd.env("SANDPORT_DOCKER_CLI", "1");
+    })
+    .await;
+    let name = format!("sandport-test-{}", Uuid::new_v4().simple());
+    let network = |action| {
+        let args = ["network", action, &name];
+        Command::new("docker").args(args).output().unwrap()
+    };
+    assert!(network("create").status.success());
+    let repeated = network("create");
+    assert!(network("rm").status.success());
+    let error = String::from_utf8_lossy(&repeated.stderr);
+    assert!(!repeated.status.success());
+    assert!(
+        error
+            .lines()
+            .any(|line| line.starts_with("Error response from daemon: ")),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a static binary and rootless Podman with delegated cgroups"]
+async fn optional_runtime_podman_refusals_leave_no_record() {
+    verify_refusal("podman", podman_environment).await;
 }
