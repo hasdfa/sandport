@@ -4,7 +4,7 @@ pub(crate) mod http;
 pub(crate) mod network;
 mod runtime;
 
-use crate::{Config, Result, Sandbox, err};
+use crate::{Config, Result, Sandbox, err, sandbox::now};
 pub(crate) use engine::usable_resolver;
 pub use engine::{check_kata, configure, engine, engine_command};
 use std::{
@@ -471,9 +471,11 @@ impl Sandbox {
                 .await
         };
         // Only a missing reply leaves the outcome open. Every refusal has its own code.
-        if !matches!(&created, Err(e) if e.code == "unavailable") {
-            self.creating = 0;
-        }
+        self.creating = if matches!(&created, Err(e) if e.code == "unavailable") {
+            now()
+        } else {
+            0
+        };
         created?;
         self.start_container().await
     }

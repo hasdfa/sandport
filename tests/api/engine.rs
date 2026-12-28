@@ -28,6 +28,10 @@ fn image_reply(image: &str) -> String {
     reply(&"x".repeat(size - reply("").len()))
 }
 
+fn database(dir: &TempDir) -> rusqlite::Connection {
+    rusqlite::Connection::open(dir.path().join("data/sandport.sqlite3")).unwrap()
+}
+
 #[derive(Default)]
 struct Engine {
     objects: Mutex<HashMap<(String, String), Value>>,
@@ -163,6 +167,15 @@ async fn a_create_that_finishes_after_the_timeout_is_removed() {
     // Sandport gives up on the engine after 20 seconds.
     let reply = server.client.request(request).await.unwrap();
     assert_eq!(reply.status(), 503);
+    // The window for a late create starts when Sandport gives up, not when it asked.
+    let waited: i64 = database(&dir)
+        .query_row(
+            "SELECT data ->> 'creating' - data ->> 'created' FROM sandboxes",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(waited >= 19_000, "{waited}");
     assert_eq!(engine.names("containers"), Vec::<String>::new());
 
     // Waiting for the lost create must not block a retry.
@@ -196,6 +209,13 @@ async fn a_create_that_finishes_after_a_crash_is_removed() {
         reply = server.create("crashed-create", "{}") => panic!("create returned early: {reply:?}"),
     }
     drop(server);
+    // The server stayed down for longer than the window for a late create.
+    database(&dir)
+        .execute(
+            "UPDATE sandboxes SET data = json_set(data, '$.creating', 1)",
+            [],
+        )
+        .unwrap();
     let server = start(&dir).await;
     engine.release.notify_one();
     engine

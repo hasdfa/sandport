@@ -81,7 +81,7 @@ fn valid_variable(name: &str, value: &str, local: bool) -> bool {
     static VAR: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[A-Za-z_][A-Za-z_0-9]*$").unwrap());
     VAR.is_match(name) && !value.contains('\0') && (local || !value.contains(['\n', '\r']))
 }
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     Utc::now().timestamp_millis()
 }
 fn date(t: i64) -> String {
@@ -131,7 +131,7 @@ pub struct Sandbox {
     metrics: Arc<metrics::Metrics>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) standby: bool,
-    // When the engine was asked to create this container, until it answers.
+    // When the outcome of a create last became unknown. Zero once the engine has answered.
     #[serde(default)]
     pub(crate) creating: i64,
     #[serde(skip)]
@@ -209,6 +209,10 @@ pub async fn load(c: &Config, volumes: &Volumes, require_egress_filter: bool) ->
     let mut boxes = Boxes::new();
     let mut rows = stream::iter(saved)
         .map(|mut b| async move {
+            // The engine may have been down too, so time spent stopped does not count.
+            if b.creating != 0 {
+                b.creating = now();
+            }
             let cleanup = b.standby || matches!(b.state.as_str(), "deleting" | "provisioning");
             if cleanup {
                 if matches!(b.cleanup_record(c).await, Ok(true)) {
