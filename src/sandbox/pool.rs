@@ -109,19 +109,24 @@ impl App {
     }
 
     pub(super) async fn maintain_spare(&self, sid: &str) -> Result<()> {
-        let _admission = self.admission.lock().await;
-        let Some(mut b) = self
-            .boxes
-            .lock()
-            .await
-            .get(sid)
-            .filter(|b| b.standby)
-            .cloned()
-        else {
+        let admission = self.admission.lock().await;
+        let spare = || async {
+            let boxes = self.boxes.lock().await;
+            boxes.get(sid).filter(|b| b.standby).cloned()
+        };
+        let Some(b) = spare().await else {
             return Ok(());
         };
-        if b.gate.try_lock().is_err() {
+        let Ok(_lease) = b.gate.try_lock_owned() else {
             return Ok(());
+        };
+        // Read it again, as the previous owner of the gate can have finished or removed it.
+        let Some(mut b) = spare().await else {
+            return Ok(());
+        };
+        if b.state == "deleting" {
+            // Nothing can claim it any more, so creates need not wait for a slow engine.
+            drop(admission);
         }
         if b.state == "running" {
             let original = b.generation.clone();

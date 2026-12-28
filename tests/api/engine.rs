@@ -16,7 +16,11 @@ use std::{
     time::Duration,
 };
 use tempfile::TempDir;
-use tokio::{net::UnixListener, sync::Notify, time::sleep};
+use tokio::{
+    net::UnixListener,
+    sync::Notify,
+    time::{sleep, timeout},
+};
 
 fn oversized(image: &str) -> bool {
     image.ends_with("bad1")
@@ -36,6 +40,9 @@ fn database(dir: &TempDir) -> rusqlite::Connection {
 struct Engine {
     objects: Mutex<HashMap<(String, String), Value>>,
     requests: Mutex<Vec<Value>>,
+    // A container whose inspection never answers, and whether one was tried.
+    stalled: Mutex<Option<String>>,
+    stall_seen: Mutex<bool>,
     // Names whose create stays unanswered until `release`.
     held: Mutex<HashSet<String>>,
     hold_next: Mutex<bool>,
@@ -118,6 +125,12 @@ async fn answer(State(engine): State<Arc<Engine>>, req: Request) -> Response {
             });
             Json(task.await.unwrap()).into_response()
         }
+        (Method::GET, ["containers", name, "json"])
+            if engine.stalled.lock().unwrap().as_deref() == Some(*name) =>
+        {
+            *engine.stall_seen.lock().unwrap() = true;
+            std::future::pending().await
+        }
         (method, [kind @ ("containers" | "networks"), target, rest @ ..]) => {
             let mut objects = engine.objects.lock().unwrap();
             let key = objects
@@ -145,9 +158,13 @@ async fn answer(State(engine): State<Arc<Engine>>, req: Request) -> Response {
 }
 
 async fn start(dir: &TempDir) -> Server {
+    start_with(dir, &[]).await
+}
+
+async fn start_with(dir: &TempDir, args: &[&str]) -> Server {
     let socket = format!("unix://{}", dir.path().join("engine.sock").display());
     Server::start_with(dir, "docker", |cmd| {
-        cmd.env("DOCKER_HOST", socket);
+        cmd.env("DOCKER_HOST", socket).args(args);
     })
     .await
 }
@@ -257,6 +274,29 @@ async fn unusable_templates_leave_no_container_or_reservation() {
     assert_eq!(server.api("GET", "", "", 200).await, json!([]));
     // A config of exactly 256 KiB is still accepted.
     server.api("POST", "", r#"{"template":"f00d"}"#, 201).await;
+}
+
+#[tokio::test]
+async fn retrying_a_lost_spare_does_not_block_creates() {
+    let dir = TempDir::new().unwrap();
+    let engine = Engine::serve(&dir);
+    *engine.hold_next.lock().unwrap() = true;
+    let server = start_with(&dir, &["--warm-pool", "1"]).await;
+    engine
+        .wait("spare not sent", 5, |e| !e.held.lock().unwrap().is_empty())
+        .await;
+    drop(server);
+    let server = start_with(&dir, &["--warm-pool", "1"]).await;
+    *engine.stalled.lock().unwrap() = engine.held.lock().unwrap().iter().next().cloned();
+    engine
+        .wait("spare not retried", 30, |e| *e.stall_seen.lock().unwrap())
+        .await;
+    timeout(
+        Duration::from_secs(5),
+        server.api("POST", "", r#"{"env":{"A":"b"}}"#, 201),
+    )
+    .await
+    .expect("create waited for the spare");
 }
 
 #[tokio::test]
