@@ -19,7 +19,7 @@ docker run --rm ghcr.io/hasdfa/sandport:1.4.0 --version
 Access to the Docker socket grants the equivalent of root privileges on the host. Sandport uses the socket to create sibling containers and host networking to reach private preview ports. The API listens on loopback.
 :::
 
-Use a local Docker Engine and make sure port 8787 is free. Start in a private directory on a filesystem that allows execution. Choose a path without spaces or commas. Run these commands once and save the generated key privately for upgrades.
+Use a Linux 5.6 or later host with a local Docker Engine and make sure port 8787 is free. The seccomp profile of the server's container must allow `openat2`. Start in a private directory on a filesystem that allows execution. Choose a path without spaces or commas. Run these commands once and save the generated key privately for upgrades.
 
 ```bash
 image=ghcr.io/hasdfa/sandport:1.4.0

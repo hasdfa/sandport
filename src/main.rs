@@ -335,6 +335,7 @@ fn main() -> io::Result<()> {
 }
 
 async fn serve(args: Args, key: String, database: String) -> io::Result<()> {
+    local::check_kernel()?;
     let (config, _lock) = config::init(&args, key, &database).await?;
     drop(database);
     if args.require_egress_filter {

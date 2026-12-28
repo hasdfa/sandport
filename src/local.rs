@@ -170,16 +170,31 @@ fn setup_root() -> io::Result<()> {
 const DEPTH: usize = 32;
 const PASSES: usize = 4;
 
-// Pin a folder without following links or entering a mount, then restore the owner access that a
-// guest can remove.
-fn unlock(parent: impl AsFd, name: &OsStr) -> rustix::io::Result<File> {
-    let dir = File::from(openat2(
+// Pin a folder without following links or entering a mount.
+fn pin(parent: impl AsFd, name: &OsStr) -> rustix::io::Result<File> {
+    let dir = openat2(
         parent,
         name,
         OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
         ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS | ResolveFlags::BENEATH,
-    )?);
+    )?;
+    Ok(dir.into())
+}
+
+/// Every backend deletes guest files through `openat2`. Without it, deletions would fail later.
+pub fn check_kernel() -> io::Result<()> {
+    pin(File::open("/")?, ".".as_ref()).map(drop).map_err(|e| {
+        let release = rustix::system::uname().release().to_string_lossy().into_owned();
+        io::Error::other(format!(
+            "Sandport requires Linux 5.6 or later. The openat2 system call failed on Linux {release}: {e}. If the kernel is new enough, allow openat2 in the seccomp filter of the container or service that runs Sandport"
+        ))
+    })
+}
+
+// Pin a folder, then restore the owner access that a guest can remove.
+fn unlock(parent: impl AsFd, name: &OsStr) -> rustix::io::Result<File> {
+    let dir = pin(parent, name)?;
     let mode = Mode::from_raw_mode(fstat(&dir)?.st_mode);
     if !mode.contains(Mode::RWXU) {
         chmod(descriptor(&dir), mode | Mode::RWXU)?;

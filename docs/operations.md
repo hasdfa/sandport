@@ -6,6 +6,8 @@ Use a dedicated Linux host. Run one Sandport process per data directory and data
 
 The service selects `--backend` at startup. Each backend needs its own data directory. Use Docker for the documented Kortix setup and local mode for trusted offline development. Choose gVisor for a userspace kernel without KVM or Kata for a separate Linux guest kernel with KVM. Kata is available in v1.2.0 and later. [Backend setup and verification](https://hasdfa.github.io/sandport/backends/)
 
+Every backend requires Linux 5.6 or later on the host that runs Sandport, because Sandport deletes guest files through the `openat2` system call. A seccomp filter around Sandport must allow that call. Sandport checks it at startup and refuses to run without it. Local mode and live mounts need a newer kernel, as listed below.
+
 | Backend | Status | Requirements and network | Named volumes | Private previews | Template builds |
 | --- | --- | --- | --- | --- | --- |
 | `docker` | Supported | Local Docker Engine and CLI. Internal bridge by default | Whole volumes, subfolders and optional live mounts | Yes | Opt in |

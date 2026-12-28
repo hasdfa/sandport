@@ -13,12 +13,14 @@ The service key grants control over all managed sandboxes. Docker and local sand
 
 | Feature | Docker | Local |
 | --- | --- | --- |
-| Host | Linux with a local Docker Engine and CLI | Linux 5.11+, non-root user, unprivileged user namespaces and merged `/usr` |
+| Host | Linux 5.6+ with a local Docker Engine and CLI | Linux 5.11+, non-root user, unprivileged user namespaces and merged `/usr` |
 | Isolation | One container and bridge per sandbox | New Linux namespaces for each command |
 | Files | Container filesystem and optional named volumes | Only `/workspace` persists |
 | Network | Internal bridge by default. Enable egress with `--internet`. | Offline |
 | Services | Image entrypoint, template builds, private previews and drives | Terminal, processes and file tools |
 | Limits | Defaults to 2 CPUs, 4 GiB RAM and 512 processes. Up to 8 CPUs and 16 GiB RAM. | No cgroup resource limits |
+
+gVisor, Kata, Podman and remote Docker also need Linux 5.6 or later on the host that runs Sandport. Sandport refuses to start on an older kernel.
 
 ## How Sandport talks to Docker
 

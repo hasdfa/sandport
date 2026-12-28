@@ -129,7 +129,7 @@ The server also accepts the original flag-only syntax. Use `./sandport --help` f
 
 | Capability | Docker | Local |
 | --- | --- | --- |
-| Requirements | Linux host with local Docker Engine and CLI | Linux 5.11+, non-root user, unprivileged user namespaces, merged `/usr` |
+| Requirements | Linux 5.6+ host with local Docker Engine and CLI | Linux 5.11+, non-root user, unprivileged user namespaces, merged `/usr` |
 | Isolation | One container and bridge network per sandbox | New user, mount, PID, network, IPC and UTS namespaces per command |
 | Persistent files | Container filesystem and optional named volumes | Only `/workspace` |
 | Commands, background processes, terminals and file tools | Yes | Yes |

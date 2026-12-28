@@ -48,6 +48,10 @@ For Docker, gVisor or Kata, check the local daemon, the preloaded image, availab
 
 If the engine stalls or drops the connection during a create, it can still finish the container later. Sandport keeps a `deleting` entry for about two minutes after the engine responds again, so it can remove a late container. The entry counts toward `--max-sandboxes`, and creation can return `409 capacity` until it clears. It holds no name, volume, CPU or memory, so you can retry the create right away if a slot is free.
 
+## Sandport requires Linux 5.6 or later
+
+Sandport uses the `openat2` system call to delete guest files without following links or entering mounts. Check `uname -r` on the host that runs Sandport. On Linux 5.6 or later, the message means that a seccomp filter blocks the call. Update the container engine that runs Sandport, or allow `openat2` in its seccomp profile or in the service's `SystemCallFilter`.
+
 ## gVisor or Kata will not start
 
 | Message | What to check |

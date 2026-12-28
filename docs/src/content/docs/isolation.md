@@ -21,6 +21,8 @@ CI runs both on x86-64 with Docker Engine 28. ARM64 is unverified, and no indepe
 | Podman | The same mechanisms, run by an unprivileged host user | Rootless Podman | Trusted code without a root daemon |
 | Local | Linux namespaces on the host kernel, with no resource limits | Linux 5.11+ | Offline development |
 
+Every backend needs Linux 5.6 or later on the host that runs Sandport.
+
 Remote Docker has the isolation of the Docker daemon it connects to. The network filter covers only Docker, gVisor and Kata on a local rootful Docker Engine. It does not cover Podman, local mode, rootless Docker or remote Docker.
 
 ### Kata
