@@ -1315,3 +1315,42 @@ fn a_guest_lease_cannot_stall_a_commit() {
         409
     );
 }
+
+#[test]
+fn a_file_deleted_during_a_commit_is_a_conflict() {
+    let (_temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let codes = std::thread::scope(|s| {
+        for id in 0..2 {
+            let (root, stop) = (&v.root, &stop);
+            s.spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for i in 0..40 {
+                        fs::write(root.join(format!("{id}-{i}")), "x").unwrap();
+                        symlink("x", root.join(format!("{id}-{i}-link"))).unwrap();
+                    }
+                    for i in 0..40 {
+                        fs::remove_file(root.join(format!("{id}-{i}"))).unwrap();
+                        fs::remove_file(root.join(format!("{id}-{i}-link"))).unwrap();
+                    }
+                }
+            });
+        }
+        let start = std::time::Instant::now();
+        let mut codes = BTreeSet::new();
+        while start.elapsed().as_secs() < 3 {
+            codes.extend(
+                v.record("api", 0, 0, None)
+                    .err()
+                    .map(|e| (e.status, e.code)),
+            );
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        codes
+    });
+    assert!(
+        codes.iter().all(|c| *c == (409, "file_changed")),
+        "{codes:?}"
+    );
+}

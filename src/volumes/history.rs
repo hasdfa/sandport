@@ -412,6 +412,11 @@ fn copy_tree(
     let mut flush = Flush::default();
     let mut seal = Seal::default();
     let mut unsealed = Vec::new();
+    let changed = || err(409, "file_changed", "Volume changed during commit");
+    let vanished = |e: io::Error| match e.kind() {
+        ErrorKind::NotFound => changed(),
+        _ => file_error(e),
+    };
     let totals = walk(root, |dir, name, sub, meta| {
         let target = dest.join(sub);
         if meta.is_dir() {
@@ -419,7 +424,7 @@ fn copy_tree(
             dirs.push((target, meta.mode() & 0o777, meta.modified()?));
         } else if meta.is_symlink() {
             symlink(
-                fs::read_link(descriptor(dir).join(name)).map_err(file_error)?,
+                fs::read_link(descriptor(dir).join(name)).map_err(vanished)?,
                 target,
             )?;
         } else if meta.is_file() {
@@ -441,9 +446,8 @@ fn copy_tree(
                         OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                         Mode::empty(),
                     )
-                    .map_err(|e| file_error(e.into()))?,
+                    .map_err(|e| vanished(e.into()))?,
                 );
-                let changed = || err(409, "file_changed", "Volume changed during commit");
                 if !pin.metadata()?.is_file() || version(&pin.metadata()?) != stamp {
                     return Err(changed());
                 }
