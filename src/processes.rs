@@ -231,6 +231,8 @@ impl Helper {
     ) {
         let mut pending = None;
         let (code, signal, timed_out) = loop {
+            // Buffered events spend no budget, so a flood of them could hold this thread.
+            tokio::task::consume_budget().await;
             tokio::select! {
                 _ = proc.stop.cancelled() => break (137, Some(9), false),
                 _ = SHUTDOWN.cancelled() => break (137, Some(9), false),
@@ -363,4 +365,54 @@ fn log_cursor_reports_only_the_missing_prefix() {
     assert_eq!(log.read(&mut offset, 2), (Vec::new(), 0));
     assert_eq!(offset, log.end);
     assert_eq!(log.data.len(), LOG_BYTES);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A shell script stands in for the guest helper.
+    fn attach(script: &str) -> Arc<Process> {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", script])
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let helper = Helper {
+            input: child.stdin.take().unwrap(),
+            output: BufReader::new(child.stdout.take().unwrap()),
+            child,
+            frame: Vec::new(),
+        };
+        let (commands, rx) = mpsc::channel(4);
+        let proc = Arc::new(Process {
+            last_input: Default::default(),
+            handle: "p_test".into(),
+            pid: 2,
+            cmd: Vec::new(),
+            pty: true,
+            started_at: 1,
+            record: Default::default(),
+            commands,
+            stop: CancellationToken::new(),
+        });
+        tokio::spawn(helper.monitor(proc.clone(), rx));
+        proc
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_tiny_events_yields_to_other_tasks() {
+        let proc = attach(r#"exec yes '{"Data":{"stderr":false,"bytes":"AA=="}}'"#);
+        let (mut seen, mut longest) = (0, 0);
+        while seen < 200_000 {
+            tokio::task::yield_now().await;
+            let end = proc.record.borrow().stdout.end;
+            longest = longest.max(end - seen);
+            seen = end;
+        }
+        proc.stop.cancel();
+        assert!(longest <= 1000, "handled {longest} events in one turn");
+    }
 }
