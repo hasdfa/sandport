@@ -34,7 +34,8 @@ async fn receive(req: Request, dir: &Path, limit: u64) -> Result<NamedTempFile> 
     let mut body = req.into_body().into_data_stream();
     let mut size = 0;
     while let Some(bytes) = body.next().await {
-        let bytes = bytes.map_err(|_| err(400, "upload_error", "Unable to read upload"))?;
+        let bytes =
+            bytes.map_err(|e| body_error(e, err(400, "upload_error", "Unable to read upload")))?;
         size += bytes.len() as u64;
         if size > limit {
             return Err(too_large());

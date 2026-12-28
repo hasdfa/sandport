@@ -1,5 +1,6 @@
 use crate::{
-    Config, Result, docker, equal, err, header, id, query, read_json, save_json, unsupported,
+    Config, Result, body_error, docker, equal, err, header, id, query, read_json, save_json,
+    unsupported,
 };
 use axum::{
     Json,
@@ -759,7 +760,8 @@ async fn receive(req: Request, dir: &Path) -> Result<File> {
     let mut file = tokio::fs::File::from_std(tempfile::tempfile_in(dir)?);
     let mut size = 0u64;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| err(400, "upload_error", "Could not read upload"))?;
+        let chunk =
+            chunk.map_err(|e| body_error(e, err(400, "upload_error", "Could not read upload")))?;
         size += chunk.len() as u64;
         if size > MAX_UPLOAD {
             return Err(large());

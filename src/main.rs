@@ -154,15 +154,19 @@ fn header<'a>(req: &'a Request, name: &str) -> &'a str {
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
 }
-fn body_error(e: axum::Error) -> ApiError {
+// `other` says what any failure except a stalled body means to the caller.
+fn body_error(e: axum::Error, other: ApiError) -> ApiError {
     let mut causes = std::iter::successors(Some(&e as &dyn std::error::Error), |e| e.source());
     if causes.any(|e| e.is::<tokio::time::error::Elapsed>()) {
         return err(408, "request_timeout", "The request body stopped arriving");
     }
-    err(413, "payload_too_large", "Maximum JSON size is 2 MiB")
+    other
 }
 async fn receive(body: Body) -> Result<Bytes> {
-    to_bytes(body, 2 << 20).await.map_err(body_error)
+    let large = err(413, "payload_too_large", "Maximum JSON size is 2 MiB");
+    to_bytes(body, 2 << 20)
+        .await
+        .map_err(|e| body_error(e, large))
 }
 // A slow client can take minutes to send its body. Receive it before taking a claim or reservation.
 async fn buffered(req: Request) -> Result<Request> {

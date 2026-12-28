@@ -2,7 +2,9 @@ mod history;
 mod upload;
 mod writes;
 
-use crate::{ApiError, Config, Result, docker, err, id, query, read_json, save_json, unsupported};
+use crate::{
+    ApiError, Config, Result, body_error, docker, err, id, query, read_json, save_json, unsupported,
+};
 use axum::{
     Json,
     body::Body,

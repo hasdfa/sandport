@@ -7,7 +7,7 @@ mod watch;
 pub(crate) use exec::is_helper;
 pub(crate) use session::{Sessions, serve_session};
 
-use crate::{ApiError, Result, err, query, read_json, unsupported};
+use crate::{ApiError, Result, body_error, err, query, read_json, unsupported};
 use axum::{
     body::{Bytes, HttpBody},
     extract::Request,
@@ -328,7 +328,7 @@ async fn encode(req: Request, held: &mut Held) -> Result<String> {
     let mut body = req.into_body().into_data_stream();
     let mut len = 0;
     while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|_| too_large())?;
+        let chunk = chunk.map_err(|e| body_error(e, too_large()))?;
         len += chunk.len();
         if len > FILE_LIMIT {
             return Err(too_large());

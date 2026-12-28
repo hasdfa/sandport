@@ -1353,3 +1353,25 @@ async fn one_sandbox_cannot_reserve_the_memory_of_others() {
         assert!(reply.contains("\r\nretry-after: 5\r\n"), "{reply}");
     }
 }
+
+#[tokio::test]
+async fn small_requests_reserve_only_the_size_they_announce() {
+    use tokio::io::AsyncWriteExt;
+    let (_dir, server, path) = sandbox().await;
+    let uri = server.base.parse::<axum::http::Uri>().unwrap();
+    let address = uri.authority().unwrap().as_str();
+    let mut stalled = Vec::new();
+    for _ in 0..8 {
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        let head = format!(
+            "POST /v1/sandboxes{path}/exec HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Length: 20\r\n\r\n{{",
+            server.key
+        );
+        socket.write_all(head.as_bytes()).await.unwrap();
+        stalled.push(socket);
+    }
+    sleep(Duration::from_millis(300)).await;
+    server
+        .api("POST", &format!("{path}/exec"), r#"{"cmd":"true"}"#, 200)
+        .await;
+}

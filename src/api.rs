@@ -1,26 +1,57 @@
 use crate::{App, IDLE, Result, buffered, equal, err, header, preview, unsupported};
 use axum::{
     Json,
-    body::Body,
+    body::{Body, Bytes, HttpBody},
     extract::{Request, State},
     http::HeaderValue,
     response::{IntoResponse, Response},
 };
-use futures_util::{StreamExt, stream};
+use hyper::body::{Frame, SizeHint};
 use serde_json::json;
-use std::sync::Arc;
-use tokio::time::timeout;
+use std::{
+    convert::Infallible,
+    future::{Future, Pending, pending},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, ready},
+};
+use tokio::time::{Timeout, timeout};
 
-// A client that stops sending must not keep an upload slot or task until the server restarts.
-fn expire_stalled(body: Body) -> Body {
-    let chunks = stream::unfold(Some(body.into_data_stream()), |body| async {
-        let mut body = body?;
-        match timeout(IDLE, body.next()).await {
-            Ok(chunk) => chunk.map(|chunk| (chunk, Some(body))),
-            Err(e) => Some((Err(axum::Error::new(e)), None)),
+// A client that stops sending must not keep memory, an upload slot or a task until the server
+// restarts. This keeps the announced size, which the memory budget of guest operations needs.
+struct Expiring {
+    body: Body,
+    timer: Option<Pin<Box<Timeout<Pending<Infallible>>>>>,
+}
+
+impl HttpBody for Expiring {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Bytes>, axum::Error>>> {
+        if let Poll::Ready(frame) = Pin::new(&mut self.body).poll_frame(cx) {
+            self.timer = None;
+            return Poll::Ready(frame);
         }
-    });
-    Body::from_stream(chunks)
+        let timer = self
+            .timer
+            .get_or_insert_with(|| Box::pin(timeout(IDLE, pending())));
+        let Err(e) = ready!(timer.as_mut().poll(cx));
+        Poll::Ready(Some(Err(axum::Error::new(e))))
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+fn expire_stalled(body: Body) -> Body {
+    Body::new(Expiring { body, timer: None })
 }
 
 pub async fn route(State(app): State<Arc<App>>, req: Request) -> Response {
@@ -199,7 +230,8 @@ mod tests {
     use super::*;
     use crate::{Config, config::Builder, tune};
     use axum::{Router, body::to_bytes};
-    use std::io;
+    use futures_util::stream;
+    use std::{io, pin::pin};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn app(dir: &std::path::Path) -> Arc<App> {
@@ -239,13 +271,33 @@ mod tests {
         let path = "/v1/volumes/data/files/content?path=note";
         let slow = (0..16).map(|_| app.dispatch(request(&app, "PUT", path, stalled())));
         let slow = timeout(IDLE * 2, futures_util::future::join_all(slow)).await;
-        assert!(
-            slow.expect("stalled uploads never ended")
-                .iter()
-                .all(Result::is_err)
-        );
+        for result in slow.expect("stalled uploads never ended") {
+            assert_eq!(result.unwrap_err().status, 408);
+        }
         let res = app.dispatch(request(&app, "PUT", path, "ok".into())).await;
         assert_eq!(res.unwrap().status(), 201);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_guest_uploads_release_their_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path()).await;
+        app.boxes
+            .lock()
+            .await
+            .insert("sbx".into(), Default::default());
+        let free = app.guest_memory.available_permits();
+        for (method, path) in [
+            ("PUT", "/v1/sandboxes/sbx/files?path=/a"),
+            ("POST", "/v1/sandboxes/sbx/exec"),
+            ("POST", "/v1/sandboxes/sbx/processes"),
+        ] {
+            let mut slow = pin!(app.dispatch(request(&app, method, path, stalled())));
+            assert!(timeout(IDLE / 2, &mut slow).await.is_err());
+            assert!(app.guest_memory.available_permits() < free, "{path}");
+            assert_eq!(slow.await.unwrap_err().status, 408, "{path}");
+            assert_eq!(app.guest_memory.available_permits(), free, "{path}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -272,7 +324,12 @@ mod tests {
         let url = grant["upload_url"].as_str().unwrap();
         let slow = app.dispatch(request(&app, "PUT", url, stalled()));
         let slow = timeout(IDLE * 2, slow).await;
-        assert!(slow.expect("stalled upload never ended").is_err());
+        assert_eq!(
+            slow.expect("stalled upload never ended")
+                .unwrap_err()
+                .status,
+            408
+        );
     }
 
     #[tokio::test(start_paused = true)]
