@@ -1404,12 +1404,16 @@ async fn folders_a_guest_kept_writing_to_are_removed_later() {
     let v = store.create("demo", false).unwrap();
     fs::create_dir(v.root.join("busy")).unwrap();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Reuse a few names, or a slow removal leaves more folders than the test can wait for.
     let writers: Vec<_> = (0..4)
-        .map(|_| {
+        .map(|writer| {
             let (held, stop) = (File::open(v.root.join("busy")).unwrap(), stop.clone());
             std::thread::spawn(move || {
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    let _ = mkdirat(&held, id(), Mode::RWXU);
+                for i in 0.. {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let _ = mkdirat(&held, format!("{writer}-{}", i % 64), Mode::RWXU);
                 }
             })
         })
