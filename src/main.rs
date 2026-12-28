@@ -39,6 +39,9 @@ use tokio::{
 use tokio_util::task::TaskTracker;
 use volumes::Volumes;
 
+// Longer than common client keep-alive pools, so an idle client closes its connection first.
+const IDLE: Duration = Duration::from_secs(120);
+
 struct App {
     config: Config,
     boxes: Mutex<HashMap<String, Sandbox>>,

@@ -1,12 +1,27 @@
-use crate::{App, Result, buffered, equal, err, header, preview, query, unsupported};
+use crate::{App, IDLE, Result, buffered, equal, err, header, preview, query, unsupported};
 use axum::{
     Json,
+    body::Body,
     extract::{Request, State},
     http::HeaderValue,
     response::{IntoResponse, Response},
 };
+use futures_util::{StreamExt, stream};
 use serde_json::json;
 use std::sync::Arc;
+use tokio::time::timeout;
+
+// A client that stops sending must not keep an upload slot or task until the server restarts.
+fn expire_stalled(body: Body) -> Body {
+    let chunks = stream::unfold(Some(body.into_data_stream()), |body| async {
+        let mut body = body?;
+        match timeout(IDLE, body.next()).await {
+            Ok(chunk) => chunk.map(|chunk| (chunk, Some(body))),
+            Err(e) => Some((Err(axum::Error::new(e)), None)),
+        }
+    });
+    Body::from_stream(chunks)
+}
 
 pub async fn route(State(app): State<Arc<App>>, req: Request) -> Response {
     let method = req.method().clone();
@@ -28,7 +43,8 @@ pub async fn route(State(app): State<Arc<App>>, req: Request) -> Response {
 impl App {
     async fn dispatch(self: &Arc<Self>, req: Request) -> Result<Response> {
         let c = &self.config;
-        let method = req.method().as_str();
+        let method = req.method().clone();
+        let method = method.as_str();
         let path = req.uri().path().to_owned();
         if method == "GET" && path == "/healthz" {
             return Ok(Json(json!({"status":"ok","backend":c.backend})).into_response());
@@ -73,6 +89,7 @@ impl App {
         if !equal(header(&req, "authorization"), &format!("Bearer {}", c.key)) {
             return Err(err(401, "unauthorized", "A valid bearer token is required"));
         }
+        let req = req.map(expire_stalled);
         match (method, parts.as_slice()) {
             ("GET", ["v1", "runtimes"]) => Ok(Json(json!([c.backend])).into_response()),
             ("GET", ["v1", "regions"]) => Ok(Json(
@@ -167,4 +184,57 @@ async fn unfinished_build_requests_reserve_nothing() {
     let wait = std::time::Duration::from_millis(200);
     assert!(tokio::time::timeout(wait, &mut pending).await.is_err());
     assert_eq!(app.reserved(&*app.boxes.lock().await), (0, 0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, config::Builder};
+    use std::io;
+
+    async fn app(dir: &std::path::Path) -> Arc<App> {
+        let mut config = Config::test(dir.to_owned());
+        config.limits.max_cpu = 2;
+        config.builder = Some(Builder {
+            image: "builder".into(),
+            cpu: 2,
+            ram: 2048,
+        });
+        App::test(config).await
+    }
+
+    fn request(app: &App, method: &str, path: &str, body: Body) -> Request {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {}", app.config.key))
+            .body(body)
+            .unwrap()
+    }
+
+    fn stalled() -> Body {
+        Body::from_stream(stream::pending::<io::Result<Vec<u8>>>())
+    }
+
+    async fn volume(app: &Arc<App>) {
+        let req = request(app, "PUT", "/v1/volumes/data", "{}".into());
+        assert_eq!(app.dispatch(req).await.unwrap().status(), 201);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_uploads_release_their_transfer_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path()).await;
+        volume(&app).await;
+        let path = "/v1/volumes/data/files/content?path=note";
+        let slow = (0..16).map(|_| app.dispatch(request(&app, "PUT", path, stalled())));
+        let slow = timeout(IDLE * 2, futures_util::future::join_all(slow)).await;
+        assert!(
+            slow.expect("stalled uploads never ended")
+                .iter()
+                .all(Result::is_err)
+        );
+        let res = app.dispatch(request(&app, "PUT", path, "ok".into())).await;
+        assert_eq!(res.unwrap().status(), 201);
+    }
 }
