@@ -194,7 +194,11 @@ impl Process {
 }
 
 #[derive(Clone, Default)]
-pub struct Processes(Arc<Mutex<VecDeque<Arc<Process>>>>, Arc<AtomicI64>);
+pub struct Processes(
+    Arc<Mutex<VecDeque<Arc<Process>>>>,
+    Arc<AtomicI64>,
+    Arc<tokio::sync::Mutex<()>>,
+);
 
 impl Processes {
     pub fn last_input(&self) -> i64 {
@@ -277,8 +281,12 @@ impl Helper {
 }
 
 impl App {
-    // The sandbox lease serializes admission and registration, never streaming or waiting.
+    // Launches queue here, not on the sandbox lease: a stalled guest would block maintenance.
     async fn launch(&self, b: &Sandbox, mut launch: Launch) -> Result<Arc<Process>> {
+        let _launching = b.processes.2.lock().await;
+        if b.token.is_cancelled() {
+            return Err(err(409, "sandbox_not_running", "Sandbox not running"));
+        }
         let evict = {
             let rows = b.processes.0.lock().unwrap();
             if rows.len() >= MAX_RECORDS {

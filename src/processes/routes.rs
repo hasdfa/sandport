@@ -265,8 +265,11 @@ impl App {
             _ => return Err(unsupported()),
         };
         let launch = start.launch()?;
-        let (_lease, mut b) = self.checkout(sid).await?;
-        self.access(&mut b, false).await?;
+        let b = {
+            let (_lease, mut b) = self.checkout(sid).await?;
+            self.access(&mut b, false).await?;
+            b
+        };
         let p = self.launch(&b, launch).await?;
         if let Some(ws) = socket {
             let guard = p.stop.clone().drop_guard();

@@ -1229,6 +1229,28 @@ async fn sandbox() -> (TempDir, Server, String) {
     (dir, server, path)
 }
 
+// The fixture's guest reads its input to the end. A process launch keeps that input open, so it stalls.
+#[tokio::test]
+async fn a_stalled_launch_does_not_hold_the_sandbox() {
+    let (dir, server, path) = sandbox().await;
+    let processes = format!("{path}/processes");
+    let inspect = async {
+        timeout(Duration::from_secs(5), async {
+            while !dir.path().join("input").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(2), server.api("GET", &path, "", 200))
+            .await
+            .expect("a stalled guest blocked its sandbox")
+    };
+    let launch = server.api("POST", &processes, r#"{"cmd":"true"}"#, 502);
+    let (error, _) = tokio::join!(launch, inspect);
+    assert_eq!(error["code"], "guest_failed");
+}
+
 #[tokio::test]
 async fn a_hostile_guest_reply_does_not_multiply_in_server_memory() {
     let (dir, server, path) = sandbox().await;
