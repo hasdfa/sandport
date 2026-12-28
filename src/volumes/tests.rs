@@ -1285,3 +1285,33 @@ fn a_busy_guest_file_does_not_block_commits() {
     let failed = conflicts_with_a_busy_file(&v, 20);
     assert!(failed < 10, "{failed} of 20 commits failed");
 }
+
+#[test]
+fn a_guest_lease_cannot_stall_a_commit() {
+    let (_temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    fs::write(v.root.join("note"), "x").unwrap();
+    let note = File::options()
+        .write(true)
+        .open(v.root.join("note"))
+        .unwrap();
+    // SAFETY: plain fcntl calls on an open file. 10 is F_SETSIG, and SIGURG is ignored by default.
+    unsafe {
+        assert_eq!(libc::fcntl(note.as_raw_fd(), 10, libc::SIGURG), 0);
+        assert_eq!(
+            libc::fcntl(note.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK),
+            0
+        );
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let store = store.clone();
+    std::thread::spawn(move || {
+        let v = store.lookup("demo").unwrap().unwrap();
+        tx.send(v.record("api", 0, 0, None).map_err(|e| e.status))
+    });
+    let commit = rx.recv_timeout(std::time::Duration::from_secs(5));
+    assert_eq!(
+        commit.expect("the commit waits for the lease").unwrap_err(),
+        409
+    );
+}

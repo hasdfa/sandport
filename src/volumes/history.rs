@@ -4,7 +4,10 @@ use rustix::{
     io::Errno,
     time::{ClockId, Timespec, clock_gettime},
 };
-use std::{os::unix::fs::symlink, time::SystemTime};
+use std::{
+    os::unix::fs::{OpenOptionsExt, symlink},
+    time::SystemTime,
+};
 
 const ENTRY_LIMIT: usize = 200_000;
 // Commits keep every path in memory. A guest can make each one 4 KiB long.
@@ -444,7 +447,15 @@ fn copy_tree(
                 if !pin.metadata()?.is_file() || version(&pin.metadata()?) != stamp {
                     return Err(changed());
                 }
-                let mut src = File::open(descriptor(&pin)).map_err(file_error)?;
+                // A guest can hold a lease on the file, which would block a plain open for 45 seconds.
+                let mut src = File::options()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(descriptor(&pin))
+                    .map_err(|e| match e.kind() {
+                        ErrorKind::WouldBlock => changed(),
+                        _ => file_error(e),
+                    })?;
                 if !seal.holds(&src, meta) {
                     unsealed.push(path.clone());
                 }
