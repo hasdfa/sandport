@@ -83,7 +83,7 @@ impl App {
                 && matches!(parts.as_slice(), ["upload", _])
                 && path.starts_with("/upload/")
             {
-                return self.templates.handle(req).await;
+                return self.templates.handle(req.map(expire_stalled)).await;
             }
         }
         if !equal(header(&req, "authorization"), &format!("Bearer {}", c.key)) {
@@ -190,7 +190,7 @@ async fn unfinished_build_requests_reserve_nothing() {
 mod tests {
     use super::*;
     use crate::{Config, config::Builder, tune};
-    use axum::Router;
+    use axum::{Router, body::to_bytes};
     use std::io;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -249,6 +249,22 @@ mod tests {
         let large = Body::from(vec![b' '; (2 << 20) + 1]);
         let large = app.dispatch(request(&app, "PUT", "/v1/volumes/data", large));
         assert_eq!(large.await.unwrap_err().status, 413);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_build_context_releases_its_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path()).await;
+        let path = "/v1/templates/from-build/presign";
+        let res = app
+            .dispatch(request(&app, "POST", path, Body::empty()))
+            .await;
+        let bytes = to_bytes(res.unwrap().into_body(), 4096).await.unwrap();
+        let grant: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let url = grant["upload_url"].as_str().unwrap();
+        let slow = app.dispatch(request(&app, "PUT", url, stalled()));
+        let slow = timeout(IDLE * 2, slow).await;
+        assert!(slow.expect("stalled upload never ended").is_err());
     }
 
     #[tokio::test(start_paused = true)]
