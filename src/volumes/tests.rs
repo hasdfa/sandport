@@ -1212,3 +1212,76 @@ async fn rollback_keeps_what_a_guest_saved_meanwhile() {
     }
     assert!(wrong.is_empty(), "{wrong:?}");
 }
+
+// Time a commit while a guest changes each file just before the commit reaches it.
+fn chased_commit(files: usize) -> std::time::Duration {
+    use rustix::fs::inotify::WatchFlags;
+    loop {
+        let (_temp, store) = fixture();
+        let v = store.create("demo", false).unwrap();
+        for i in 0..files {
+            fs::write(v.root.join(format!("f{i}")), "x").unwrap();
+        }
+        let order: Vec<_> = fs::read_dir(&v.root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        let (root, last) = (v.root.clone(), v.root.join(order.last().unwrap()));
+        let mut next = on_event(&v.root, WatchFlags::OPEN);
+        let guest = std::thread::spawn(move || {
+            loop {
+                let name = next();
+                let i = order.iter().position(|n| *n == name).unwrap();
+                let Some(ahead) = order.get(i + 2) else {
+                    return;
+                };
+                fs::set_permissions(root.join(ahead), Permissions::from_mode(0o644)).unwrap();
+            }
+        });
+        let start = std::time::Instant::now();
+        let commit = v.record("api", 0, 0, None);
+        let elapsed = start.elapsed();
+        File::open(last).unwrap();
+        guest.join().unwrap();
+        // The guest was too late for a file and caused a conflict. Try again.
+        if commit.is_ok() {
+            return elapsed;
+        }
+    }
+}
+
+#[test]
+fn a_guest_cannot_stretch_a_commit() {
+    let elapsed = chased_commit(300);
+    assert!(
+        elapsed < std::time::Duration::from_millis(1500),
+        "{elapsed:?}"
+    );
+}
+
+fn conflicts_with_a_busy_file(v: &Volume, commits: usize) -> usize {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let note = v.root.join("note");
+    fs::write(&note, "0").unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let file = File::options().write(true).open(&note).unwrap();
+                std::os::unix::fs::FileExt::write_all_at(&file, b"1", 0).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        let failed = (0..commits).filter(|_| v.record("api", 0, 0, None).is_err());
+        let failed = failed.count();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        failed
+    })
+}
+
+#[test]
+fn a_busy_guest_file_does_not_block_commits() {
+    let (_temp, store) = fixture();
+    let v = store.create("demo", false).unwrap();
+    let failed = conflicts_with_a_busy_file(&v, 20);
+    assert!(failed < 10, "{failed} of 20 commits failed");
+}

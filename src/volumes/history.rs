@@ -1,12 +1,10 @@
 use super::*;
 use rustix::{
     fs::{CWD, RenameFlags, SeekFrom as SeekPoint, renameat_with, seek, syncfs},
-    time::{ClockId, clock_gettime},
+    io::Errno,
+    time::{ClockId, Timespec, clock_gettime},
 };
-use std::{
-    os::unix::fs::symlink,
-    time::{Duration, SystemTime},
-};
+use std::{os::unix::fs::symlink, time::SystemTime};
 
 const ENTRY_LIMIT: usize = 200_000;
 // Commits keep every path in memory. A guest can make each one 4 KiB long.
@@ -261,6 +259,17 @@ impl Volume {
         ))
     }
 
+    // Files that the next commit must copy again. Snapshots from v1.4.0 and earlier have no list.
+    fn unsealed(&self, commit: &Value) -> Result<Vec<String>> {
+        let dir = self
+            .parent()
+            .join(commit["id"].as_str().unwrap_or_default());
+        match fs::read(dir.join("unsealed.json")) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(vec![]),
+            bytes => serde_json::from_slice(&bytes?).map_err(|_| storage_error()),
+        }
+    }
+
     pub(super) fn record(
         &self,
         kind: &str,
@@ -273,11 +282,16 @@ impl Volume {
         let base = if head.is_null() {
             None
         } else {
-            Some(self.snapshot(&head)?)
+            let (files, mut versions) = self.snapshot(&head)?;
+            for path in self.unsealed(&head)? {
+                versions.remove(&path);
+            }
+            Some((files, versions))
         };
         let temp = Scratch::new(self.parent())?;
-        let (totals, versions) =
+        let (totals, versions, unsealed) =
             copy_tree(&self.root, &temp.path().join("files"), base, self.quota)?;
+        save_json(&temp.path().join("unsealed.json"), &unsealed)?;
         save_json(&temp.path().join("versions.json"), &versions)?;
         let id = format!("cmt_{}", id());
         let mut commit = json!({
@@ -317,7 +331,7 @@ impl Volume {
         let (from, _) = self.snapshot(&self.commit_info(&request.to)?)?;
         let temp = Scratch::new(self.parent())?;
         let staged = temp.path().join("files");
-        let (totals, _) = copy_tree(&from, &staged, None, self.quota)?;
+        let (totals, ..) = copy_tree(&from, &staged, None, self.quota)?;
         fs::set_permissions(&staged, Permissions::from_mode(0o777))?;
         let exchange = || {
             renameat_with(CWD, &staged, CWD, &self.root, RenameFlags::EXCHANGE)
@@ -341,15 +355,43 @@ impl Volume {
     }
 }
 
-// File times come from a coarse clock, so a write right after a copy could keep the same version.
-// Wait until that clock moves on.
-fn settle(meta: &Metadata) {
-    let age = || {
+// File times come from a coarse clock, so another write in the same tick keeps the version.
+fn settled(meta: &Metadata, now: Timespec) -> bool {
+    let age =
+        (now.tv_sec - meta.ctime()).saturating_mul(1_000_000_000) + now.tv_nsec - meta.ctime_nsec();
+    age >= 20_000_000
+}
+
+// Decides whether the next commit may reuse a copy. That is safe only if every write that the copy
+// misses will change the file version. Never wait for a guest here. Copy the file again instead.
+#[derive(Default)]
+struct Seal {
+    files: usize,
+    synced: Option<Option<Timespec>>,
+}
+
+impl Seal {
+    fn holds(&mut self, src: &File, meta: &Metadata) -> bool {
         let now = clock_gettime(ClockId::RealtimeCoarse);
-        (now.tv_sec - meta.ctime()).saturating_mul(1_000_000_000) + now.tv_nsec - meta.ctime_nsec()
-    };
-    while (0..20_000_000).contains(&age()) {
-        std::thread::sleep(Duration::from_millis(5));
+        if !settled(meta, now) {
+            return false;
+        }
+        // Writeback protects mapped pages again, so the next mapped write updates the version.
+        self.files += 1;
+        let protected = if self.files <= FLUSH_EACH {
+            let flags = libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                | libc::SYNC_FILE_RANGE_WRITE
+                | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+            // SAFETY: src is an open file and the call takes no pointers.
+            unsafe { libc::sync_file_range(src.as_raw_fd(), 0, 0, flags) == 0 }
+        } else {
+            self.synced
+                .get_or_insert_with(|| syncfs(src).is_ok().then_some(now))
+                .is_some_and(|before| settled(meta, before))
+        };
+        // A write sets the version before its data. This seek waits for one in progress. It finds
+        // no data in an empty file.
+        protected && matches!(seek(src, SeekPoint::Data(0)), Ok(_) | Err(Errno::NXIO))
     }
 }
 
@@ -359,12 +401,14 @@ fn copy_tree(
     dest: &Path,
     base: Option<(PathBuf, Versions)>,
     quota: u64,
-) -> Result<(Usage, Versions)> {
+) -> Result<(Usage, Versions, Vec<String>)> {
     fs::create_dir(dest)?;
     let mut versions = Versions::new();
     let mut dirs = Vec::new();
     let mut size = 0u64;
     let mut flush = Flush::default();
+    let mut seal = Seal::default();
+    let mut unsealed = Vec::new();
     let totals = walk(root, |dir, name, sub, meta| {
         let target = dest.join(sub);
         if meta.is_dir() {
@@ -387,7 +431,6 @@ fn copy_tree(
             {
                 fs::hard_link(prior.join(sub), &target)?;
             } else {
-                settle(meta);
                 let pin = File::from(
                     openat(
                         dir,
@@ -402,21 +445,10 @@ fn copy_tree(
                     return Err(changed());
                 }
                 let mut src = File::open(descriptor(&pin)).map_err(file_error)?;
-                // A write sets the version before its data. This seek waits for one in progress.
-                let _ = seek(&src, SeekPoint::Data(0));
+                if !seal.holds(&src, meta) {
+                    unsealed.push(path.clone());
+                }
                 src.rewind()?;
-                // Writeback protects mapped pages again, so a later mapped write updates the version.
-                // SAFETY: src is an open file and the call takes no pointers.
-                unsafe {
-                    libc::sync_file_range(
-                        src.as_raw_fd(),
-                        0,
-                        0,
-                        libc::SYNC_FILE_RANGE_WAIT_BEFORE
-                            | libc::SYNC_FILE_RANGE_WRITE
-                            | libc::SYNC_FILE_RANGE_WAIT_AFTER,
-                    )
-                };
                 let mut dst = File::create_new(&target)?;
                 if io::copy(&mut std::io::Read::take(src, meta.len()), &mut dst)? != meta.len()
                     || version(&pin.metadata()?) != stamp
@@ -450,7 +482,7 @@ fn copy_tree(
         dir.set_modified(modified)?;
     }
     flush.finish(dest)?;
-    Ok((totals, versions))
+    Ok((totals, versions, unsealed))
 }
 
 impl Volume {
@@ -464,5 +496,33 @@ impl Volume {
             return Err(err(403, "quota_exceeded", "Volume byte limit exceeded"));
         }
         Ok(())
+    }
+}
+
+#[test]
+fn a_copy_is_reusable_only_if_later_writes_must_change_the_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    fs::write(&path, "x").unwrap();
+    let file = File::open(&path).unwrap();
+    let meta = file.metadata().unwrap();
+    let mut now = clock_gettime(ClockId::RealtimeCoarse);
+    (now.tv_sec, now.tv_nsec) = (meta.ctime(), meta.ctime_nsec());
+    assert!(!settled(&meta, now));
+    now.tv_sec -= 1;
+    assert!(!settled(&meta, now), "the clock was set back");
+    now.tv_sec += 2;
+    assert!(settled(&meta, now));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    // Neither call works on a path descriptor, as on a file system that lacks them.
+    let flags = OFlags::PATH | OFlags::CLOEXEC;
+    let path = File::from(openat(CWD, &path, flags, Mode::empty()).unwrap());
+    for files in [0, FLUSH_EACH] {
+        let seal = || Seal {
+            files,
+            synced: None,
+        };
+        assert!(seal().holds(&file, &meta));
+        assert!(!seal().holds(&path, &meta));
     }
 }
