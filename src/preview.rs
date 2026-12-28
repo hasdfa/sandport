@@ -605,6 +605,8 @@ mod tests {
     #[tokio::test]
     async fn one_sandbox_cannot_hold_unlimited_streams() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Connections pile up before the first accept, and musl builds queue only 128.
+        rustix::net::listen(&listener, 1024).unwrap();
         let address = proxy(listener.local_addr().unwrap()).await;
         let mut clients = Vec::new();
         for _ in 0..=MAX_STREAMS {
