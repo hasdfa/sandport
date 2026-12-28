@@ -1449,6 +1449,28 @@ async fn a_variable_the_cli_cannot_read_takes_no_slot() {
 }
 
 #[tokio::test]
+async fn lost_creates_do_not_use_up_the_sandbox_limit() {
+    let dir = TempDir::new().unwrap();
+    let server = two_slots(&dir).await;
+    let (lost, absent) = (dir.path().join("create-error"), dir.path().join("absent"));
+    fs::write(&lost, "error during connect: EOF\n").unwrap();
+    fs::write(&absent, "").unwrap();
+    for _ in 0..3 {
+        let reply = server.api("POST", "", "{}", 503).await;
+        assert_eq!(reply["code"], "unavailable");
+    }
+    fs::remove_file(lost).unwrap();
+    fs::remove_file(absent).unwrap();
+    let key = format!("Bearer {}", server.key);
+    let request = Request::get(server.base.replace("/sandboxes", "/diagnostics"));
+    let status = server.send(request.header("authorization", key), "").await;
+    assert_eq!(super::decode(&status)["reserved"]["sandboxes"], 0);
+    server.api("POST", "", "{}", 201).await;
+    server.api("POST", "", "{}", 201).await;
+    server.api("POST", "", "{}", 409).await;
+}
+
+#[tokio::test]
 #[ignore = "requires a static binary, Docker and alpine:3.22"]
 async fn docker_reads_or_refuses_a_large_variable() {
     // The Engine API has no line limit. The CLI does.

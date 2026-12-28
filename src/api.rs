@@ -1,4 +1,4 @@
-use crate::{App, IDLE, Result, buffered, equal, err, header, preview, unsupported};
+use crate::{App, IDLE, Result, buffered, equal, err, header, preview, sandbox, unsupported};
 use axum::{
     Json,
     body::{Body, Bytes, HttpBody},
@@ -136,7 +136,7 @@ impl App {
                 let (cpu, ram) = self.reserved(&boxes);
                 Ok(Json(json!({"backend":c.backend,"database":c.store.engine(),"states":states,
                     "warm_pool":{"target":c.warm_pool,"ready":boxes.values().filter(|b| b.standby && b.state=="running").count()},
-                    "reserved":{"sandboxes":boxes.len(),"cpu":cpu,"memory_mb":ram},
+                    "reserved":{"sandboxes":sandbox::occupied(&boxes),"cpu":cpu,"memory_mb":ram},
                     "limits":{"sandboxes":c.limits.max_sandboxes,"cpu":c.limits.max_cpu,"memory_mb":c.limits.max_memory_mb,
                     "disk_gb":c.limits.disk_quota_gb,"volume_bytes":c.volume_quota}})).into_response())
             }

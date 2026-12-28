@@ -303,6 +303,23 @@ async fn retrying_a_lost_spare_does_not_block_creates() {
 }
 
 #[tokio::test]
+async fn a_lost_spare_is_replaced_at_once() {
+    let dir = TempDir::new().unwrap();
+    let engine = Engine::serve(&dir);
+    *engine.hold_next.lock().unwrap() = true;
+    let pool = ["--warm-pool", "1", "--max-sandboxes", "1"];
+    let server = start_with(&dir, &pool).await;
+    engine
+        .wait("spare not sent", 5, |e| !e.held.lock().unwrap().is_empty())
+        .await;
+    drop(server);
+    let _server = start_with(&dir, &pool).await;
+    engine
+        .wait("no new spare", 5, |e| e.requests.lock().unwrap().len() > 1)
+        .await;
+}
+
+#[tokio::test]
 async fn image_health_checks_are_disabled() {
     let dir = TempDir::new().unwrap();
     let engine = Engine::serve(&dir);

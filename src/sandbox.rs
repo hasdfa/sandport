@@ -35,6 +35,8 @@ use tokio_util::sync::CancellationToken;
 
 // How long the engine may still finish a create whose reply was lost.
 const LATE_CREATE_MS: i64 = 120_000;
+// Each lost create costs the engine two lookups per sweep. Past this number, forget the oldest.
+const MAX_LOST: usize = 64;
 // The CLI reads each line of its environment file, with the line break, into a buffer of this size.
 const ENV_LINE: usize = 64 << 10;
 
@@ -189,6 +191,11 @@ impl Drop for Claim {
             active.swap_remove(i);
         }
     }
+}
+
+// Records of lost creates stay out of every limit, or one tenant could use it up for all.
+pub(crate) fn occupied(boxes: &Boxes) -> usize {
+    boxes.values().filter(|b| !b.lost()).count()
 }
 
 fn busy(boxes: &Boxes, name: &str, shared: bool) -> bool {
@@ -358,6 +365,10 @@ impl Sandbox {
         self.state = "stopped".into();
         self.ip.clear();
     }
+    // Only the ID is left, in case the engine still finishes the create.
+    fn lost(&self) -> bool {
+        self.state == "deleting" && self.creating != 0 && self.ram == 0
+    }
     fn ready(&self) -> Result<()> {
         if self.state != "running" {
             return Err(err(409, "sandbox_not_running", "Sandbox not running"));
@@ -455,14 +466,36 @@ impl App {
         let cleaned = b.cleanup_record(&self.config).await;
         if b.creating != 0 && !matches!(cleaned, Ok(true)) {
             self.publish_deletion(b).await;
-            return cleaned.map(drop);
         }
-        cleaned?;
-        self.boxes.lock().await.remove(&b.id);
+        if cleaned? {
+            self.boxes.lock().await.remove(&b.id);
+        } else {
+            self.forget_oldest_lost().await;
+        }
         if self.config.warm_pool > 0 {
             self.pool_changed.notify_one();
         }
         Ok(())
+    }
+
+    async fn forget_oldest_lost(&self) {
+        let mut boxes = self.boxes.lock().await;
+        let mut lost: Vec<_> = boxes.values().filter(|b| b.lost()).collect();
+        if lost.len() <= MAX_LOST {
+            return;
+        }
+        lost.sort_by_key(|b| b.creating);
+        // Skip a record that someone is working on, as they would publish it again.
+        let Some((id, _lease)) = lost
+            .iter()
+            .find_map(|b| Some((b.id.clone(), b.gate.clone().try_lock_owned().ok()?)))
+        else {
+            return;
+        };
+        boxes.remove(&id);
+        drop(boxes);
+        eprintln!("{}", json!({"event":"lost_create_forgotten","id":id}));
+        let _ = self.config.store.delete(&id).await;
     }
 
     pub(crate) fn volume_free(&self, boxes: &Boxes, name: &str, shared: bool) -> Result<()> {
@@ -637,6 +670,16 @@ impl App {
         if serde_json::to_vec(&env)?.len() > 96 << 10 {
             return Err(err(413, "invalid_env", "Environment too large"));
         }
+        if !local
+            && !crate::backend::http::direct()
+            && env.iter().any(|(k, v)| k.len() + v.len() + 2 > ENV_LINE)
+        {
+            return Err(err(
+                413,
+                "invalid_env",
+                "NAME=value can have at most 65535 bytes for each variable on this backend",
+            ));
+        }
         let mut attempts = 0..PLAN_ATTEMPTS;
         let mut planned: Option<(_, Arc<Plan>)> = input.volumes.is_empty().then(Default::default);
         let (admission, tpl, mut mounts) = loop {
@@ -668,16 +711,6 @@ impl App {
                         "Previous attempt is being reconciled",
                     ));
                 }
-        if !local
-            && !crate::backend::http::direct()
-            && env.iter().any(|(k, v)| k.len() + v.len() + 2 > ENV_LINE)
-        {
-            return Err(err(
-                413,
-                "invalid_env",
-                "NAME=value can have at most 65535 bytes for each variable on this backend",
-            ));
-        }
                 let mut view = old.view(c);
                 view["replayed"] = true.into();
                 return Ok(Json(view).into_response());
@@ -701,7 +734,7 @@ impl App {
             {
                 let boxes = self.boxes.lock().await;
                 unique(&boxes, &input.name, "")?;
-                if boxes.len() >= c.limits.max_sandboxes as usize
+                if occupied(&boxes) >= c.limits.max_sandboxes as usize
                     && !boxes.values().any(|b| b.standby)
                 {
                     return Err(err(409, "capacity", "Sandbox limit reached"));
@@ -1124,4 +1157,22 @@ async fn a_full_disk_does_not_keep_the_claims_of_a_lost_create() {
     assert!(unique(&boxes, "mine", "").is_ok());
     assert!(app.volume_free(&boxes, "demo", false).is_ok());
     assert_eq!(app.reserved(&boxes), (0, 0));
+}
+
+#[tokio::test]
+async fn only_the_newest_lost_creates_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::test(Config::test(dir.path().to_owned())).await;
+    for i in 0..70 {
+        let mut b = Sandbox {
+            id: format!("sbx_{i}"),
+            backend: "local".into(),
+            creating: now() - 1000 + i,
+            ..Default::default()
+        };
+        app.remove(&mut b).await.unwrap();
+    }
+    let boxes = app.boxes.lock().await;
+    assert_eq!(boxes.len(), 64);
+    assert!(!boxes.contains_key("sbx_5") && boxes.contains_key("sbx_6"));
 }

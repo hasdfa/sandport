@@ -1,4 +1,4 @@
-use super::{App, Boxes, Sandbox, err, id, now};
+use super::{App, Boxes, Sandbox, err, id, now, occupied};
 use crate::{Config, Result, backend, guest, templates::Reservation};
 use std::{fs, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
@@ -20,7 +20,7 @@ impl App {
     }
 
     fn fits(&self, boxes: &Boxes, cpu: u32, ram: u32) -> bool {
-        boxes.len() < self.config.limits.max_sandboxes as usize
+        occupied(boxes) < self.config.limits.max_sandboxes as usize
             && resources_fit(&self.config, self.reserved(boxes), cpu, ram)
     }
 
@@ -143,7 +143,7 @@ impl App {
         let admission = self.admission.lock().await;
         {
             let boxes = self.boxes.lock().await;
-            if boxes.values().filter(|b| b.standby).count() >= c.warm_pool as usize
+            if boxes.values().filter(|b| b.standby && !b.lost()).count() >= c.warm_pool as usize
                 || !self.fits(&boxes, 2, 4096)
             {
                 return Ok(false);
