@@ -229,7 +229,7 @@ The [source route checklist](docs/compatibility.csv) covers 154 method and path 
 | Processes | WebSocket terminal, background process handles, stdin, signals, resize, logs and SSE. Up to 16 records per sandbox. Handles and logs are temporary. |
 | Observability | Diagnostics and per-sandbox metrics, including live container usage where available. Application log tails on container backends. |
 | Files | Binary read, byte ranges, write, atomic replace, mkdir, list, stat, delete, find, grep, replace and polling watches over SSE. 16 MiB per file transfer. |
-| Previews | Private HTTP, SSE and WebSocket forwarding, expiring tokens, revocation and unexpose. Tokens use `x-pt-preview-token`, `x-pt-token` or `?t=`. Up to 128 open requests and WebSockets per sandbox. Public exposure and raw TCP are disabled. |
+| Previews | Private HTTP, SSE and WebSocket forwarding, expiring tokens, revocation and unexpose. Tokens use `x-pt-preview-token`, `x-pt-token` or `?t=`. Up to 256 open requests and WebSockets per sandbox. Public exposure and raw TCP are disabled. |
 | Templates | Authenticated list and detail. Docker adds signed upload, build, polling, prepare and delete. Build limit is 1 GiB compressed, 4 GiB expanded and 10 minutes. Incremental builds layer up to four uploaded files over an existing ready image. |
 | Storage | Private directory-backed workspaces, shared drives, read-only subfolders, usage, conditional writes, 32 retained revisions, restore, 64 MiB direct uploads and 1 GiB block batches. Guest writes enter history at the next API commit. |
 | Unsupported | VM snapshots, durable RAM restore, forks, network policy APIs, raw block devices, guest SSH, Firecracker, hosted browsers, inference, billing and multi-region operation. |

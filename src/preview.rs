@@ -32,11 +32,12 @@ use tokio::{
 };
 use url::form_urlencoded;
 
-const MAX_STREAMS: usize = 128;
-const SLOT_WAIT: Duration = Duration::from_secs(5);
+// One HTTP/2 connection can open 200 streams, so a large page load must fit or wait.
+const MAX_STREAMS: usize = 256;
+const SLOT_WAIT: Duration = Duration::from_secs(30);
 const LINGER: Duration = Duration::from_secs(5);
 
-/// Open requests and WebSockets of one sandbox, so it cannot use up the server's sockets.
+/// Bounds the open requests and WebSockets of one sandbox, not of the whole server.
 #[derive(Clone)]
 pub struct Streams(Arc<Semaphore>);
 
@@ -580,5 +581,22 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_sandbox_queues_a_request_then_refuses_it() {
+        let streams = Streams::default();
+        let mut held = Vec::new();
+        for _ in 0..MAX_STREAMS {
+            held.push(streams.slot().await.unwrap());
+        }
+        let busy = streams.slot().await.unwrap_err();
+        assert_eq!((busy.status, busy.code), (429, "preview_busy"));
+        let free = async {
+            tokio::time::sleep(Duration::from_secs(29)).await;
+            held.pop();
+        };
+        let ((), slot) = tokio::join!(free, streams.slot());
+        assert!(slot.is_ok());
     }
 }
