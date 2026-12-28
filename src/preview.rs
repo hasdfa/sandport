@@ -25,6 +25,7 @@ use sha2::Sha256;
 use std::{
     io::Cursor,
     net::SocketAddr,
+    os::fd::AsFd,
     pin::{Pin, pin},
     sync::{Arc, LazyLock},
     task::{Context, Poll},
@@ -299,11 +300,15 @@ impl hyper::body::Body for Held {
 
 type TlsClient = <RustlsAcceptor as Accept<TcpStream, ()>>::Stream;
 
+pub fn probe(socket: impl AsFd) -> rustix::io::Result<()> {
+    sockopt::set_socket_keepalive(&socket, true)?;
+    sockopt::set_tcp_keepidle(&socket, PROBE_AFTER)?;
+    sockopt::set_tcp_keepintvl(&socket, PROBE_EVERY)
+}
+
 // A client that vanished sends no close, and would hold its slot until the guest ends.
 fn detect_loss(client: &TcpStream) -> rustix::io::Result<()> {
-    sockopt::set_socket_keepalive(client, true)?;
-    sockopt::set_tcp_keepidle(client, PROBE_AFTER)?;
-    sockopt::set_tcp_keepintvl(client, PROBE_EVERY)?;
+    probe(client)?;
     sockopt::set_tcp_user_timeout(client, PEER_LOST.as_millis() as u32)
 }
 

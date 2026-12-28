@@ -22,7 +22,7 @@ use axum::{
     http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use axum_server::tls_rustls::{RustlsConfig, bind_rustls};
+use axum_server::tls_rustls::{RustlsConfig, from_tcp_rustls};
 use backend::docker;
 use clap::Parser;
 use config::{Args, Config};
@@ -30,7 +30,14 @@ use hyper_util::rt::TokioTimer;
 use sandbox::Sandbox;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
-use std::{collections::HashMap, io, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    net::{SocketAddr, TcpListener},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 use subtle::ConstantTimeEq;
 use templates::Templates;
 use tokio::{
@@ -188,6 +195,14 @@ fn save_json(path: &Path, data: &impl Serialize) -> Result<()> {
     file.persist(path).map_err(|e| e.error)?;
     std::fs::File::open(path.parent().unwrap())?.sync_all()?;
     Ok(())
+}
+
+// Accepted connections inherit the probes, which end a response to a client that vanished.
+fn listen(address: SocketAddr) -> io::Result<TcpListener> {
+    let listener = TcpListener::bind(address)?;
+    listener.set_nonblocking(true)?;
+    preview::probe(&listener)?;
+    Ok(listener)
 }
 
 // Hyper ignores its idle limits without a timer, so silent peers would hold descriptors forever.
@@ -373,11 +388,11 @@ async fn serve(args: Args, key: String, database: String) -> io::Result<()> {
     let serving = async {
         if let (Some(cert), Some(key)) = (args.tls_cert, args.tls_key) {
             let tls = RustlsConfig::from_pem_file(cert, key).await?;
-            let mut server = bind_rustls(args.listen, tls).handle(handle);
+            let mut server = from_tcp_rustls(listen(args.listen)?, tls)?.handle(handle);
             tune(&mut server);
             server.serve(router.into_make_service()).await
         } else {
-            let mut server = axum_server::bind(args.listen).handle(handle);
+            let mut server = axum_server::from_tcp(listen(args.listen)?)?.handle(handle);
             tune(&mut server);
             server.serve(router.into_make_service()).await
         }

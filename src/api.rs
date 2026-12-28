@@ -228,7 +228,7 @@ async fn unfinished_build_requests_reserve_nothing() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, config::Builder, tune};
+    use crate::{Config, config::Builder, listen, tune};
     use axum::{Router, body::to_bytes};
     use futures_util::stream;
     use std::{io, pin::pin};
@@ -332,11 +332,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn accepted_connections_probe_for_vanished_clients() {
+        use rustix::net::sockopt::{socket_keepalive, tcp_keepidle};
+        let listener = listen(([127, 0, 0, 1], 0).into()).unwrap();
+        let address = listener.local_addr().unwrap();
+        let _client = std::net::TcpStream::connect(address).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        assert!(socket_keepalive(&accepted).unwrap());
+        assert_eq!(tcp_keepidle(&accepted).unwrap().as_secs(), 60);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn silent_connections_are_closed() {
         let dir = tempfile::tempdir().unwrap();
         let handle = axum_server::Handle::<std::net::SocketAddr>::new();
-        let mut server = axum_server::bind(([127, 0, 0, 1], 0).into()).handle(handle.clone());
+        let listener = listen(([127, 0, 0, 1], 0).into()).unwrap();
+        let mut server = axum_server::from_tcp(listener)
+            .unwrap()
+            .handle(handle.clone());
         tune(&mut server);
         let router = Router::new()
             .fallback(route)
