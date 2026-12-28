@@ -1,4 +1,4 @@
-use super::{Operation, WIRE_LIMIT, failed, reply, response};
+use super::{Held, Operation, WIRE_LIMIT, failed, reply, response};
 use crate::{Result, backend::http};
 use axum::response::Response;
 use std::{
@@ -56,25 +56,30 @@ impl Sessions {
         target: &str,
         op: &Operation,
         input: &[u8],
-    ) -> Result<Option<Response>> {
+        mut held: Held,
+    ) -> Result<std::result::Result<Response, Held>> {
         // A long-running command must not block other requests for this sandbox.
         let mut slot = self.0.try_lock().ok();
         let mut session = match slot.as_deref_mut().and_then(Option::take) {
             Some(s) => s,
             None if http::direct() => Session::start(target).await?,
-            None => return Ok(None),
+            None => return Ok(Err(held)),
         };
         if !session.ready().await {
-            return Ok(None);
+            return Ok(Err(held));
         }
         // Once delivery starts, never replay a command or return a partial channel to the cache.
-        let data = session.exchange(input).await.map_err(|_| failed())?;
-        let result = response(op, &data)?;
+        let size = session.deliver(input).await.map_err(|_| failed())?;
+        held.reply(op, input.len() + size).await?;
+        let mut data = vec![0; size];
+        session.read(&mut data).await.map_err(|_| failed())?;
+        held.resize(size).await?;
+        let result = response(op, data, held)?;
         session.last_used = Instant::now();
         if let Some(mut slot) = slot {
             *slot = Some(session);
         }
-        Ok(Some(result))
+        Ok(Ok(result))
     }
 }
 
@@ -121,7 +126,8 @@ impl Session {
         )
     }
 
-    async fn exchange(&mut self, data: &[u8]) -> io::Result<Vec<u8>> {
+    // Returns the size of the reply that follows.
+    async fn deliver(&mut self, data: &[u8]) -> io::Result<usize> {
         self.stream.write_u32(data.len() as u32).await?;
         self.stream.write_all(data).await?;
         let mut length = [0; 4];
@@ -130,9 +136,7 @@ impl Session {
         if !(1..WIRE_LIMIT).contains(&size) {
             return Err(io::Error::other("Invalid guest reply length"));
         }
-        let mut data = vec![0; size];
-        self.read(&mut data).await?;
-        Ok(data)
+        Ok(size)
     }
 }
 
@@ -173,9 +177,14 @@ fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Helpers, budget};
     use super::*;
     use serde_json::Value;
     use std::io::Read;
+
+    fn held() -> Held {
+        Helpers::default().hold(&budget(64)).unwrap()
+    }
 
     fn frame(input: &mut Vec<u8>, nonce: u128, op: Operation) {
         let body = serde_json::to_vec(&op).unwrap();
@@ -293,13 +302,17 @@ mod tests {
         });
         let op = Operation::default();
         for _ in 0..2 {
-            let result = sessions.request("", &op, b"test").await.unwrap().unwrap();
+            let result = sessions
+                .request("", &op, b"test", held())
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(result.status(), 200);
         }
         let mut guest = peer.await.unwrap();
         tokio::select! {
             _ = accept_request(&mut guest) => {}
-            _ = sessions.request("", &op, b"test") => panic!("unexpected reply"),
+            _ = sessions.request("", &op, b"test", held()) => panic!("unexpected reply"),
         }
         assert!(sessions.0.lock().await.is_none());
         assert_eq!(guest.read(&mut [0]).await.unwrap(), 0);
@@ -315,8 +328,10 @@ mod tests {
             stdout(&mut guest, &ack).await;
             assert_eq!(guest.read(&mut [0]).await.unwrap(), 0);
         });
-        let result = sessions.request("", &Operation::default(), b"test").await;
-        assert!(result.unwrap().is_none());
+        let result = sessions
+            .request("", &Operation::default(), b"test", held())
+            .await;
+        assert!(result.unwrap().is_err());
         assert!(sessions.0.lock().await.is_none());
         peer.await.unwrap();
     }
@@ -326,7 +341,12 @@ mod tests {
         let op = Operation::default();
         let (old, guest) = cached().await;
         drop(guest);
-        assert!(old.request("", &op, b"test").await.unwrap().is_none());
+        assert!(
+            old.request("", &op, b"test", held())
+                .await
+                .unwrap()
+                .is_err()
+        );
         assert!(old.0.lock().await.is_none());
         for reply in [
             &b""[..],
@@ -340,7 +360,11 @@ mod tests {
                 stdout(&mut guest, reply).await;
             });
             assert_eq!(
-                channel.request("", &op, b"test").await.unwrap_err().status,
+                channel
+                    .request("", &op, b"test", held())
+                    .await
+                    .unwrap_err()
+                    .status,
                 502
             );
             peer.await.unwrap();

@@ -128,6 +128,10 @@ pub struct Args {
     allow_setuid: bool,
     #[command(flatten)]
     limits: Limits,
+    /// Server memory in MiB for the requests and replies of commands and file operations.
+    /// One sandbox can use up to 192 MiB of it.
+    #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u32).range(512..=65536))]
+    pub guest_memory_mb: u32,
     /// Maximum live bytes per volume for API writes (0 disables). Mounts require filesystem quotas.
     #[arg(long, default_value_t = 0)]
     volume_quota: u64,

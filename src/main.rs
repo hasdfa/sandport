@@ -51,6 +51,7 @@ struct App {
     claims: std::sync::Mutex<sandbox::Claims>,
     events: std::sync::atomic::AtomicU64,
     pool_changed: tokio::sync::Notify,
+    guest_memory: Arc<tokio::sync::Semaphore>,
     lifecycle: TaskTracker,
     templates: Templates,
     volumes: Volumes,
@@ -73,6 +74,7 @@ impl App {
             claims: Default::default(),
             events: Default::default(),
             pool_changed: Default::default(),
+            guest_memory: guest::budget(1024),
             lifecycle: TaskTracker::new(),
         })
     }
@@ -335,6 +337,7 @@ async fn serve(args: Args, key: String, database: String) -> io::Result<()> {
         claims: Default::default(),
         events: Default::default(),
         pool_changed: Default::default(),
+        guest_memory: guest::budget(args.guest_memory_mb),
         lifecycle: TaskTracker::new(),
     });
     let events = tokio::spawn(app.clone().watch_events());

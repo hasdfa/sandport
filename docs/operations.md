@@ -108,6 +108,8 @@ sandport doctor &&
 sandport list --limit 200 --offset 0
 ```
 
+`--guest-memory-mb` (default 1024, minimum 512) bounds the server memory that requests and replies of commands and file operations can hold. One sandbox can use up to 192 MiB of it. On backends other than `docker`, each running command also has a CLI process outside this limit.
+
 Health reports the selected backend. Kata checks that the configured image can boot in a guest before the server listens. Use the [workspace check](examples/quickstart.sh) with the default template to verify execution and files. For Kortix, also check the agent's `/kortix/health` for `runtimeReady`.
 
 | Symptom | Check |

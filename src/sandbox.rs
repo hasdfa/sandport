@@ -409,6 +409,11 @@ impl App {
         Ok((lease, b))
     }
 
+    pub(crate) async fn helpers(&self, sid: &str) -> Result<guest::Helpers> {
+        let boxes = self.boxes.lock().await;
+        Ok(boxes.get(sid).ok_or_else(missing)?.helpers.clone())
+    }
+
     pub(crate) async fn publish(&self, b: &Sandbox) -> Result<()> {
         self.config.store.save(b).await?;
         self.boxes.lock().await.insert(b.id.clone(), b.clone());
@@ -875,10 +880,9 @@ impl App {
         }
         if matches!(rest.first(), Some(&"exec") | Some(&"files")) {
             let resume = rest == ["exec"] && query(&req).get("resume").is_some_and(|s| s == "true");
-            let helpers = self.boxes.lock().await.get(sid).map(|b| b.helpers.clone());
             // Admit before reading the body, which can be a 16 MiB file.
-            let permit = helpers.ok_or_else(missing)?.admit().await?;
-            let mut op = guest::operation(req, &rest.join("/")).await?;
+            let mut held = self.helpers(sid).await?.admit(&self.guest_memory).await?;
+            let mut op = guest::operation(req, &rest.join("/"), &mut held).await?;
             let (cmd, token, session) = {
                 let (_lease, mut b) = self.checkout(sid).await?;
                 self.access(&mut b, resume).await?;
@@ -890,7 +894,7 @@ impl App {
                 };
                 (b.command(c)?, b.token.clone(), session)
             };
-            return guest::run(cmd, token, op, session, permit).await;
+            return guest::run(cmd, token, op, session, held).await;
         }
         if let ["volumes", target] = rest
             && matches!(c.backend.as_str(), "docker" | "gvisor" | "kata" | "podman")

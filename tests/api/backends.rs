@@ -1320,3 +1320,36 @@ async fn a_deeply_nested_guest_reply_is_refused() {
         server.api("POST", &exec, r#"{"cmd":"true"}"#, status).await;
     }
 }
+
+#[tokio::test]
+async fn one_sandbox_cannot_reserve_the_memory_of_others() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_dir, server, path) = sandbox().await;
+    let uri = server.base.parse::<axum::http::Uri>().unwrap();
+    let address = uri.authority().unwrap().as_str();
+    // Announce twelve 16 MiB uploads and send none of the data.
+    let uploads = (0..12).map(|_| async {
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        let head = format!(
+            "PUT /v1/sandboxes{path}/files?path=/a HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Length: 16777216\r\n\r\n",
+            server.key
+        );
+        socket.write_all(head.as_bytes()).await.unwrap();
+        let mut reply = vec![0; 1024];
+        let read = timeout(Duration::from_secs(8), socket.read(&mut reply)).await;
+        read.ok().map(|n| String::from_utf8_lossy(&reply[..n.unwrap()]).to_lowercase())
+    });
+    let other = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let row = server.api("POST", "", "{}", 201).await;
+        let exec = format!("/{}/exec", row["id"].as_str().unwrap());
+        server.api("POST", &exec, r#"{"cmd":"true"}"#, 200).await;
+    };
+    let (replies, ()) = tokio::join!(futures_util::future::join_all(uploads), other);
+    let refused: Vec<_> = replies.into_iter().flatten().collect();
+    assert_eq!(refused.len(), 4, "{refused:?}");
+    for reply in refused {
+        assert!(reply.starts_with("http/1.1 429"), "{reply}");
+        assert!(reply.contains("\r\nretry-after: 5\r\n"), "{reply}");
+    }
+}
