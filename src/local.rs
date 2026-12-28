@@ -169,6 +169,7 @@ fn setup_root() -> io::Result<()> {
 // Folders nested deeper than this are moved up, which bounds the stack and the open files.
 const DEPTH: usize = 32;
 const PASSES: usize = 4;
+pub const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 
 // Pin a folder without following links or entering a mount.
 fn pin(parent: impl AsFd, name: &OsStr) -> rustix::io::Result<File> {
@@ -305,7 +306,7 @@ impl Removal {
 /// Delete a private directory holding guest files, without entering mounts. Fails with
 /// `DirectoryNotEmpty` if a guest keeps writing to it. What is left can be removed later.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
-    remove_within(path, Duration::from_secs(10))
+    remove_within(path, PATIENCE)
 }
 
 fn remove_within(path: &Path, patience: Duration) -> io::Result<()> {

@@ -850,7 +850,8 @@ async fn restart_reclaims_work_interrupted_by_a_crash() {
     fs::write(root.join(".tmpUpload"), "leaked").unwrap();
     fs::create_dir(v.root.join(".tmpGuest")).unwrap();
     let store = Volumes::new(&config).unwrap();
-    for _ in 0..100 {
+    // Writers in other tests can hold up the thread that removes this.
+    for _ in 0..1000 {
         if fs::read_dir(v.parent()).unwrap().count() == kept
             && fs::read_dir(&root).unwrap().count() == 1
         {
@@ -1428,7 +1429,7 @@ async fn folders_a_guest_kept_writing_to_are_removed_later() {
     for writer in writers {
         writer.join().unwrap();
     }
-    // One thread does this for all tests, and another writer can hold it up for ten seconds.
+    // One thread does this for all tests, and writers in other tests can hold it up.
     for _ in 0..800 {
         let staging = |e: io::Result<fs::DirEntry>| {
             e.unwrap().file_name().to_string_lossy().starts_with(".tmp")
@@ -1531,7 +1532,7 @@ async fn a_deletion_interrupted_by_a_guest_frees_the_name_after_one_attempt() {
         .collect();
     let started = std::time::Instant::now();
     let deleted = send(&app, "DELETE", "volumes/demo", "").await;
-    let elapsed = started.elapsed().as_secs();
+    let elapsed = started.elapsed();
     // The name and the claim are free while the background removal still works.
     let free = app.volume_free(&*app.boxes.lock().await, "demo", false);
     call(&app.volumes, request("PUT", "", ""), 201).await;
@@ -1543,7 +1544,10 @@ async fn a_deletion_interrupted_by_a_guest_frees_the_name_after_one_attempt() {
     }
     assert_eq!(deleted.status(), 204);
     assert!(free.is_ok());
-    assert!(elapsed < 15, "held the claim for {elapsed} s");
+    assert!(
+        elapsed < 2 * crate::local::PATIENCE,
+        "held the claim for {elapsed:?}"
+    );
     for _ in 0..800 {
         if fs::read_dir(&app.volumes.dir).unwrap().count() == 1 {
             assert_eq!(
