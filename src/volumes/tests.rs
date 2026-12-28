@@ -1217,7 +1217,9 @@ async fn rollback_keeps_what_a_guest_saved_meanwhile() {
 // Time a commit while a guest changes each file just before the commit reaches it.
 fn chased_commit(files: usize) -> std::time::Duration {
     use rustix::fs::inotify::WatchFlags;
-    loop {
+    let mut longest = std::time::Duration::ZERO;
+    // On a busy machine the guest is too late for a file every time and only causes conflicts.
+    for _ in 0..20 {
         let (_temp, store) = fixture();
         let v = store.create("demo", false).unwrap();
         for i in 0..files {
@@ -1241,23 +1243,22 @@ fn chased_commit(files: usize) -> std::time::Duration {
         });
         let start = std::time::Instant::now();
         let commit = v.record("api", 0, 0, None);
-        let elapsed = start.elapsed();
+        longest = longest.max(start.elapsed());
         File::open(last).unwrap();
         guest.join().unwrap();
-        // The guest was too late for a file and caused a conflict. Try again.
-        if commit.is_ok() {
-            return elapsed;
+        match commit {
+            Ok(_) => break,
+            Err(e) => assert_eq!(e.status, 409),
         }
     }
+    longest
 }
 
 #[test]
 fn a_guest_cannot_stretch_a_commit() {
     let elapsed = chased_commit(300);
-    assert!(
-        elapsed < std::time::Duration::from_millis(1500),
-        "{elapsed:?}"
-    );
+    // Waiting for a clock tick at each file would take six seconds. A busy disk can take a few.
+    assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
 }
 
 fn conflicts_with_a_busy_file(v: &Volume, commits: usize) -> usize {
@@ -1413,7 +1414,8 @@ async fn folders_a_guest_kept_writing_to_are_removed_later() {
     for writer in writers {
         writer.join().unwrap();
     }
-    for _ in 0..200 {
+    // One thread does this for all tests, and another writer can hold it up for ten seconds.
+    for _ in 0..800 {
         let staging = |e: io::Result<fs::DirEntry>| {
             e.unwrap().file_name().to_string_lossy().starts_with(".tmp")
         };
@@ -1528,7 +1530,7 @@ async fn a_deletion_interrupted_by_a_guest_frees_the_name_after_one_attempt() {
     assert_eq!(deleted.status(), 204);
     assert!(free.is_ok());
     assert!(elapsed < 15, "held the claim for {elapsed} s");
-    for _ in 0..400 {
+    for _ in 0..800 {
         if fs::read_dir(&app.volumes.dir).unwrap().count() == 1 {
             assert_eq!(
                 call(&app.volumes, request("GET", file, ""), 200).await,

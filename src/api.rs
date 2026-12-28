@@ -231,8 +231,11 @@ mod tests {
     use crate::{Config, config::Builder, listen, tune};
     use axum::{Router, body::to_bytes};
     use futures_util::stream;
-    use std::{io, pin::pin};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::{io, pin::pin, time::Duration};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::{advance, pause, resume, sleep},
+    };
 
     async fn app(dir: &std::path::Path) -> Arc<App> {
         let mut config = Config::test(dir.to_owned());
@@ -343,7 +346,9 @@ mod tests {
         assert_eq!(tcp_keepidle(&accepted).unwrap().as_secs(), 60);
     }
 
-    #[tokio::test(start_paused = true)]
+    // A paused clock jumps ahead while data is still on its way through a socket. Pause it only to
+    // skip the idle time.
+    #[tokio::test]
     async fn silent_connections_are_closed() {
         let dir = tempfile::tempdir().unwrap();
         let handle = axum_server::Handle::<std::net::SocketAddr>::new();
@@ -365,8 +370,13 @@ mod tests {
             let mut reply = [0; 1024];
             assert!(conn.read(&mut reply).await.unwrap() > 0);
             conn.write_all(unfinished.as_bytes()).await.unwrap();
-            // The paused clock can first jump to the previous request's timer, then wait for the new one.
-            let rest = timeout(IDLE * 3, conn.read_to_end(&mut Vec::new())).await;
+            // Let the server read this and start its timer.
+            sleep(Duration::from_millis(500)).await;
+            pause();
+            advance(IDLE).await;
+            resume();
+            let mut rest = Vec::new();
+            let rest = timeout(Duration::from_secs(10), conn.read_to_end(&mut rest)).await;
             assert!(rest.is_ok(), "connection stayed open after {unfinished:?}");
         }
         serving.abort();
