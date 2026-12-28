@@ -397,7 +397,7 @@ pub async fn forward(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::Router;
+    use axum::{Router, extract::State};
     use tokio::net::TcpListener;
 
     #[test]
@@ -618,12 +618,9 @@ mod tests {
             held.push(stream);
         }
         assert_eq!(held.len(), MAX_STREAMS);
-        // A closed client frees its slot for the next one.
+        // The freed slot goes to the request that was already waiting.
         clients.remove(0);
-        let mut client = TcpStream::connect(address).await.unwrap();
-        let request = b"GET /preview/sbx/1/ HTTP/1.1\r\nhost: x\r\n\r\n";
-        client.write_all(request).await.unwrap();
-        timeout(SLOT_WAIT, listener.accept())
+        timeout(Duration::from_secs(5), listener.accept())
             .await
             .unwrap()
             .unwrap();
@@ -720,5 +717,40 @@ mod tests {
         assert!(allowed("t=17&".repeat(50)));
         assert!(allowed(forged.repeat(MAX_QUERY_TOKENS - 1)));
         assert!(!allowed(forged.repeat(MAX_QUERY_TOKENS)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn token_is_checked_again_after_waiting_for_a_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::test(dir.path().to_owned());
+        let mut b = Sandbox::default();
+        b.id = "sbx_demo".into();
+        // Without the second check, this state ends in 409 before any backend call.
+        b.state = "deleting".into();
+        let port = Exposure {
+            port: 8000,
+            ..Default::default()
+        };
+        let exposed = expose(&config, &mut b, &port);
+        let slots = b.previews.0.clone();
+        let held = slots.acquire_many_owned(MAX_STREAMS as u32).await.unwrap();
+        let app = crate::App::test(config).await;
+        app.boxes.lock().await.insert(b.id.clone(), b);
+        let req = Request::get("/preview/sbx_demo/8000/")
+            .header("x-pt-token", exposed["token"].as_str().unwrap())
+            .body(Body::empty())
+            .unwrap();
+        let waiting = tokio::spawn(crate::api::route(State(app.clone()), req));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!waiting.is_finished());
+        app.boxes
+            .lock()
+            .await
+            .get_mut("sbx_demo")
+            .unwrap()
+            .ports
+            .clear();
+        drop(held);
+        assert_eq!(waiting.await.unwrap().status(), 403);
     }
 }
