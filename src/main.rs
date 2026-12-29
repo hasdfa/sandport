@@ -267,6 +267,11 @@ fn main() -> io::Result<()> {
                 return Ok(());
             }
             if flag == "--empty-trash" {
+                // The helper must also stop in time if the server that started it is gone.
+                std::thread::spawn(|| {
+                    std::thread::sleep(local::TURN);
+                    std::process::exit(local::UNFINISHED);
+                });
                 let result = local::empty(Path::new(local::TRASH));
                 if matches!(&result, Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty) {
                     std::process::exit(local::UNFINISHED);

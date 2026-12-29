@@ -312,6 +312,8 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
 // The one folder that a cleanup helper sees, and its exit code while files are left in it.
 pub const TRASH: &str = "/trash";
 pub const UNFINISHED: i32 = 75;
+// Deleted files stay deleted, so a larger tree continues in the next turn of its folder.
+pub const TURN: Duration = Duration::from_secs(300);
 
 /// Delete what a folder holds, but not the folder, which can be a mount point.
 pub fn empty(dir: &Path) -> io::Result<()> {

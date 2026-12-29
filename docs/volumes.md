@@ -208,6 +208,13 @@ After a volume deletion or a restore, Sandport then finishes in the background:
 
 If the helper cannot run, Sandport logs `cleanup_failed` with the folder and the reason, and keeps the files. It tries again after two minutes, then less often, up to about once an hour. A restart tries at once. This includes folders left by v1.5.0 and earlier, which had no helper: they returned 500 for the deletion and kept the files.
 
+If the helper can never run on your host, stop Sandport and delete the leftovers as root. The command matches only Sandport's own staging folders, never files inside a volume or a workspace. Check the list it prints before you run it again with `-exec rm -rf -- {} +` in place of `-print`.
+
+```bash
+sudo find /var/lib/sandport/volumes -mindepth 1 -maxdepth 2 -name '.tmp*' -prune -print
+sudo find /var/lib/sandport/boxes -mindepth 1 -maxdepth 1 -name '.tmp*' -prune -print
+```
+
 Reading and editing such files through the API still has limits. Edits inside those folders return 403, and files that Sandport cannot read stop every API commit on that volume. To avoid this, choose one of these setups before you create volumes:
 
 - Run Sandport as root, with a data directory owned by root.

@@ -117,8 +117,8 @@ async fn collect(path: PathBuf, empty: impl AsyncFn(&Path) -> std::result::Resul
             Err(ErrorKind::PermissionDenied) if path.is_dir() => {
                 let result = match empty(&path).await {
                     Ok(true) => match fs::remove_dir(&path) {
-                        Ok(()) => return,
-                        Err(e) => Err(e.to_string()),
+                        Err(e) if e.kind() != ErrorKind::NotFound => Err(e.to_string()),
+                        _ => return,
                     },
                     result => result.map(drop),
                 };

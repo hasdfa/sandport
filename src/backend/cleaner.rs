@@ -6,8 +6,8 @@ use tokio::time::{sleep, timeout};
 
 const LABEL: &str = "sandport.cleanup";
 const NAME: &str = "sandport-cleanup-";
-// Deleted files stay deleted, so a larger tree continues in its next turn.
-const LIMIT: Duration = Duration::from_secs(300);
+// The helper stops itself after its turn. This also covers an engine that does not answer.
+const LIMIT: Duration = local::TURN.saturating_add(Duration::from_secs(20));
 
 struct Cleaner {
     image: String,

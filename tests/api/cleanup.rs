@@ -36,8 +36,11 @@ pub(super) async fn wait_empty(dir: &Path, prefix: &str) {
 }
 
 async fn write_private_folders(server: &Server, id: &str, dir: &str, host: &Path) {
-    let cmd =
-        format!("mkdir -p {dir}/a/b && echo x > {dir}/a/b/file && chmod 700 {dir}/a/b {dir}/a");
+    // The locked and the sticky folder need the FOWNER capability.
+    let cmd = format!(
+        "cd {dir} && mkdir -p a/b a/locked a/sticky && for d in b locked sticky; do echo x > a/$d/file; done \
+         && chmod 1777 a/sticky && chmod 0 a/locked && chmod 700 a/b a"
+    );
     let path = format!("/{id}/exec");
     let output = server
         .api("POST", &path, &json!({"cmd":cmd}).to_string(), 200)
