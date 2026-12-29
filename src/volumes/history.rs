@@ -319,11 +319,11 @@ impl Volume {
         let dest = self.parent().join(&id);
         fs::rename(temp.path(), &dest)?;
         if let Err(e) = save_json(&self.parent().join("history.json"), &history) {
-            let _ = remove_tree(&dest);
+            let _ = discard(&dest);
             return Err(e);
         }
         if let Some(retired) = retired.and_then(|v| v["id"].as_str().map(str::to_owned)) {
-            let _ = remove_tree(&self.parent().join(retired));
+            let _ = discard(&self.parent().join(retired));
         }
         Ok(commit)
     }

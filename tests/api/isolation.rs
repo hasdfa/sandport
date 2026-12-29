@@ -3,6 +3,7 @@ use super::{
     backends::{
         IMAGE_CAP_MASK, NO_CAPS, PROFILE_STATUS, assert_profile, verify_root_work, with_test_image,
     },
+    cleanup::wait_empty,
     operator::{ready, template, upload},
 };
 use axum::http::Request;
@@ -500,7 +501,7 @@ async fn verify(backend: &str, runtime: &str) {
             successful(
                 &server,
                 &path,
-                json!("cat /workspace/marker; printf subfolder > /sub/marker")
+                json!("cat /workspace/marker; printf subfolder > /sub/marker; for d in /workspace /sub; do mkdir -p $d/own/deep; echo x > $d/own/deep/file; chmod 700 $d/own/deep $d/own; done")
             )
             .await,
             "persistent bytes"
@@ -573,6 +574,8 @@ async fn verify(backend: &str, runtime: &str) {
             .await;
         assert_eq!(response.status(), 204, "{:?}", response.body());
     }
+    // Root owns some of the folders. An ordinary user cannot delete those alone.
+    wait_empty(&dir.path().join("data/volumes"), "").await;
     drop(server);
     let online = Server::start_with(&dir, backend, |c| {
         c.args(["--image", IMAGE, "--internet"]);

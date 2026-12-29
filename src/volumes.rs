@@ -3,8 +3,8 @@ mod upload;
 mod writes;
 
 use crate::{
-    ApiError, Config, Result, body_error, docker, err, id, local::remove_tree, query, read_json,
-    save_json, unsupported,
+    ApiError, Config, Result, backend::cleaner, body_error, docker, err, id, local::remove_tree,
+    query, read_json, save_json, unsupported,
 };
 use axum::{
     Json,
@@ -29,13 +29,16 @@ use std::{
         unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Weak, mpsc},
+    sync::{Arc, LazyLock, Weak},
     time::Duration,
 };
 use tempfile::NamedTempFile;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{Mutex, Semaphore},
+    sync::{
+        Mutex, Semaphore,
+        mpsc::{UnboundedSender, unbounded_channel},
+    },
 };
 use tokio_util::io::ReaderStream;
 
@@ -72,40 +75,97 @@ pub struct Volumes {
     quota: u64,
 }
 
-// Remove what a crash or a guest that kept writing left behind.
-static REAPER: LazyLock<mpsc::Sender<PathBuf>> = LazyLock::new(|| {
-    const RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
-    let (sender, paths) = mpsc::channel();
+// Remove what a crash, a guest that kept writing or a guest with another UID left behind.
+static REAPER: LazyLock<UnboundedSender<PathBuf>> = LazyLock::new(|| {
+    let (sender, mut paths) = unbounded_channel();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     std::thread::spawn(move || {
-        let mut left: Vec<PathBuf> = Vec::new();
-        loop {
-            left.extend(paths.recv_timeout(RETRY));
-            left.extend(paths.try_iter());
-            left.retain(|path| {
-                let removed = if path.is_dir() {
-                    remove_tree(path)
-                } else {
-                    fs::remove_file(path)
-                };
-                match removed.map_err(|e| e.kind()) {
-                    Ok(()) | Err(ErrorKind::NotFound) => false,
-                    Err(ErrorKind::DirectoryNotEmpty) => true,
-                    Err(_) => {
-                        eprintln!("Unable to remove interrupted volume work");
-                        false
-                    }
-                }
-            });
-        }
+        runtime.block_on(async {
+            cleaner::remove_leftovers().await;
+            while let Some(path) = paths.recv().await {
+                tokio::spawn(collect(path, cleaner::empty));
+            }
+        });
     });
     sender
 });
 
+// `empty` deletes the contents of a folder as root. It returns false if some are left.
+async fn collect(path: PathBuf, empty: impl AsyncFn(&Path) -> std::result::Result<bool, String>) {
+    const RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+    // Waiting folders take turns, so that a large one cannot hold up the others.
+    static TURNS: Semaphore = Semaphore::const_new(2);
+    let mut failures = 0;
+    loop {
+        let turn = TURNS.acquire().await;
+        let target = path.clone();
+        let removed = tokio::task::spawn_blocking(move || {
+            if target.is_dir() {
+                remove_tree(&target)
+            } else {
+                fs::remove_file(&target)
+            }
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.into()));
+        match removed.map_err(|e| e.kind()) {
+            Ok(()) | Err(ErrorKind::NotFound) => return,
+            Err(ErrorKind::DirectoryNotEmpty) => failures = 0,
+            Err(ErrorKind::PermissionDenied) if path.is_dir() => {
+                let result = match empty(&path).await {
+                    Ok(true) => match fs::remove_dir(&path) {
+                        Err(e) if e.kind() != ErrorKind::NotFound => Err(e.to_string()),
+                        _ => return,
+                    },
+                    result => result.map(drop),
+                };
+                if let Err(reason) = result {
+                    failures += 1;
+                    let event = json!({"event":"cleanup_failed","path":path,"reason":reason});
+                    eprintln!("{event}");
+                } else {
+                    failures = 0;
+                }
+            }
+            Err(_) => {
+                eprintln!("Unable to remove interrupted volume work");
+                return;
+            }
+        }
+        drop(turn);
+        tokio::time::sleep(RETRY * (1 << failures.min(6))).await;
+    }
+}
+
 fn discard(path: &Path) -> io::Result<()> {
+    let Err(e) = remove_tree(path) else {
+        return Ok(());
+    };
+    let retry = match e.kind() {
+        ErrorKind::DirectoryNotEmpty => true,
+        ErrorKind::PermissionDenied => cleaner::available(),
+        _ => false,
+    };
+    if !retry {
+        return Err(e);
+    }
+    let _ = REAPER.send(path.to_owned());
+    Ok(())
+}
+
+/// Delete a sandbox's folder. Files of another user go to the reaper, under a name that startup
+/// finds, so that they cannot keep the sandbox's record.
+pub(crate) fn remove_folder(path: &Path) -> io::Result<()> {
     match remove_tree(path) {
-        Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => {
-            let _ = REAPER.send(path.to_owned());
-            Ok(())
+        Err(e) if e.kind() == ErrorKind::PermissionDenied && cleaner::available() => {
+            let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
+            let trash = parent.join(format!(".tmp{}", id()));
+            fs::rename(path, &trash)?;
+            let _ = REAPER.send(trash);
+            File::open(parent)?.sync_all()
         }
         result => result,
     }
@@ -240,6 +300,13 @@ impl Volumes {
         LazyLock::force(&REAPER);
         for path in volumes.leftovers()? {
             let _ = REAPER.send(path);
+        }
+        // Folders of deleted sandboxes. The PostgreSQL store creates the parent on demand.
+        for entry in fs::read_dir(c.dir.join("boxes")).into_iter().flatten() {
+            let entry = entry?;
+            if entry.file_name().as_encoded_bytes().starts_with(b".tmp") {
+                let _ = REAPER.send(entry.path());
+            }
         }
         Ok(volumes)
     }
@@ -594,11 +661,12 @@ impl Volumes {
             }
             let dir = self.dir.clone();
             tokio::task::spawn_blocking(move || {
-                let _guard = lock;
                 // Remove the name first. Collecting the files can be interrupted.
                 let trash = Scratch::new(&dir)?;
                 fs::rename(volume.parent(), trash.path().join("deleted"))?;
                 File::open(&dir)?.sync_all()?;
+                // The name is free. Its next volume must not wait for these files.
+                drop(lock);
                 trash.close()
             })
             .await

@@ -58,6 +58,17 @@ impl<T: Read> Read for Checked<T> {
     }
 }
 
+// Staging folders and deleted data that waits for its removal. Guests cannot create names here.
+fn discarded(path: &Path) -> bool {
+    let mut parts = path.iter().map(OsStr::as_bytes);
+    let depth = match parts.next() {
+        Some(b"boxes") => 1,
+        Some(b"volumes") => 2,
+        _ => 0,
+    };
+    parts.take(depth).any(|name| name.starts_with(b".tmp"))
+}
+
 fn append<W: Write>(tar: &mut Builder<W>, parent: &File, path: &Path) -> io::Result<()> {
     if path.as_os_str().len() >= 4096 || path.components().count() > 256 {
         return Err(Error::other(format!(
@@ -80,8 +91,9 @@ fn append<W: Write>(tar: &mut Builder<W>, parent: &File, path: &Path) -> io::Res
         for item in Dir::read_from(&file)? {
             let item = item?;
             let name = item.file_name().to_bytes();
-            if !matches!(name, b"." | b"..") {
-                append(tar, &file, &path.join(OsStr::from_bytes(name)))?;
+            let child = path.join(OsStr::from_bytes(name));
+            if !matches!(name, b"." | b"..") && !discarded(&child) {
+                append(tar, &file, &child)?;
             }
         }
     } else if meta.is_file() {
@@ -339,6 +351,32 @@ mod tests {
         assert!(!dest.join("live").exists() && !dest.join("unrelated").exists());
         let reopened = Sqlite::open(&dest, "local").unwrap();
         assert_eq!(reopened.load().unwrap()[0].id, b.id);
+    }
+
+    #[test]
+    fn deleted_data_that_waits_for_its_removal_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let [src, dest] = ["src", "dest"].map(|name| dir.path().join(name));
+        fs::create_dir(&dest).unwrap();
+        drop(Sqlite::open(&src, "local").unwrap());
+        let gone = ["boxes/.tmpA", "volumes/.tmpB", "volumes/code/.tmpC"];
+        let kept = ["boxes/sbx_1/.tmpD", "volumes/code/vol_1/.tmpE"];
+        for path in gone.iter().chain(&kept) {
+            fs::create_dir_all(src.join(path)).unwrap();
+            fs::write(src.join(path).join("file"), b"data").unwrap();
+        }
+        // Files of another user can be unreadable. They must not stop the backup.
+        for path in gone {
+            fs::set_permissions(src.join(path), Permissions::from_mode(0o0)).unwrap();
+        }
+        let archive = dir.path().join("snapshot.tar");
+        create(&src, &archive).unwrap();
+        restore(&dest, &archive).unwrap();
+        assert!(gone.iter().all(|path| !dest.join(path).exists()));
+        assert!(
+            kept.iter()
+                .all(|path| dest.join(path).join("file").exists())
+        );
     }
 
     #[test]

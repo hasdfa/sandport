@@ -78,7 +78,13 @@ esac
     .await
 }
 
-async fn volume(server: &Server, method: &str, path: &str, body: &str, status: u16) -> Value {
+pub(super) async fn volume(
+    server: &Server,
+    method: &str,
+    path: &str,
+    body: &str,
+    status: u16,
+) -> Value {
     let base = server.base.strip_suffix("sandboxes").unwrap();
     let req = server
         .request(method, "")
