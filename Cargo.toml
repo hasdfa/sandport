@@ -1,6 +1,6 @@
 [package]
 name = "sandport"
-version = "1.5.0"
+version = "1.5.1"
 description = "Single-executable Linux sandbox service for self-hosted Kortix"
 repository = "https://github.com/hasdfa/sandport"
 documentation = "https://hasdfa.github.io/sandport/"

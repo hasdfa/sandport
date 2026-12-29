@@ -1,6 +1,6 @@
 # Sandport
 
-[Download v1.5.0](https://github.com/hasdfa/sandport/releases/tag/v1.5.0) · [Documentation](https://hasdfa.github.io/sandport/) · [Examples](https://hasdfa.github.io/sandport/#examples) · [Kortix setup](https://hasdfa.github.io/sandport/#kortix)
+[Download v1.5.1](https://github.com/hasdfa/sandport/releases/tag/v1.5.1) · [Documentation](https://hasdfa.github.io/sandport/) · [Examples](https://hasdfa.github.io/sandport/#examples) · [Kortix setup](https://hasdfa.github.io/sandport/#kortix)
 
 Sandport runs Linux sandboxes for self-hosted Kortix. A single Rust executable serves a [subset of the Platinum API](https://hasdfa.github.io/sandport/compatibility.csv), runs commands, manages files and proxies private previews. Sandbox records use embedded SQLite by default, with PostgreSQL available by configuration. Workspaces, volumes and template files stay on the host.
 
@@ -20,21 +20,22 @@ Sandport runs Linux sandboxes for self-hosted Kortix. A single Rust executable s
 | v1.2.0 | [Run untrusted code](https://hasdfa.github.io/sandport/isolation/) with Kata or gVisor and a [host egress filter](https://hasdfa.github.io/sandport/networking/). |
 | v1.3.0 | [Build untrusted Dockerfiles](https://hasdfa.github.io/sandport/isolation/#build-untrusted-dockerfiles) inside a disposable Kata or gVisor guest. |
 | v1.4.0 | Read [the log of a failed Kata or gVisor build](https://hasdfa.github.io/sandport/troubleshooting/#a-kata-or-gvisor-template-build-fails). |
-| v1.5.0 | [Check your kernel and proxy](docs/operations.md#upgrade-to-v150), then upgrade for safer volumes and limits that keep one sandbox from blocking the others. |
+| v1.5.0 | [Check your kernel and proxy](docs/operations.md#upgrade-to-v151), then upgrade for safer volumes and limits that keep one sandbox from blocking the others. |
+| v1.5.1 | Delete volumes [that root guests wrote to](docs/volumes.md#guests-that-run-as-another-user) without running Sandport as root. |
 
-**[Upgrading to v1.5.0](docs/operations.md#upgrade-to-v150)** requires a maintenance window. Stop running and paused containers through the API and make a verified offline backup before replacing the executable.
+**[Upgrading to v1.5.1](docs/operations.md#upgrade-to-v151)** requires a maintenance window. Stop running and paused containers through the API and make a verified offline backup before replacing the executable.
 
 ## Quick start
 
-Use Linux on [x86-64](https://github.com/hasdfa/sandport/releases/download/v1.5.0/sandport-v1.5.0-x86_64-unknown-linux-musl.tar.gz) or [ARM64](https://github.com/hasdfa/sandport/releases/download/v1.5.0/sandport-v1.5.0-aarch64-unknown-linux-musl.tar.gz). For the Docker walkthrough, install Docker Engine and its CLI, Bash, curl 7.82+, jq, OpenSSL, tar, gzip and GNU sha256sum. Run these steps from the same Bash session.
+Use Linux on [x86-64](https://github.com/hasdfa/sandport/releases/download/v1.5.1/sandport-v1.5.1-x86_64-unknown-linux-musl.tar.gz) or [ARM64](https://github.com/hasdfa/sandport/releases/download/v1.5.1/sandport-v1.5.1-aarch64-unknown-linux-musl.tar.gz). For the Docker walkthrough, install Docker Engine and its CLI, Bash, curl 7.82+, jq, OpenSSL, tar, gzip and GNU sha256sum. Run these steps from the same Bash session.
 
 ### 1. Download and verify
 
 ```bash
-release=https://github.com/hasdfa/sandport/releases/download/v1.5.0
-archive="sandport-v1.5.0-$(uname -m)-unknown-linux-musl.tar.gz"
-mkdir -m 700 sandport-v1.5.0 &&
-cd sandport-v1.5.0 &&
+release=https://github.com/hasdfa/sandport/releases/download/v1.5.1
+archive="sandport-v1.5.1-$(uname -m)-unknown-linux-musl.tar.gz"
+mkdir -m 700 sandport-v1.5.1 &&
+cd sandport-v1.5.1 &&
 curl -fLO "$release/$archive" &&
 curl -fLO "$release/SHA256SUMS" &&
 sha256sum --check --ignore-missing SHA256SUMS &&
@@ -42,7 +43,7 @@ tar -xzf "$archive" &&
 ./sandport --version
 ```
 
-Continue after the checksum passes and the executable prints `sandport 1.5.0`. The archive includes the executable, a verification script, this guide, the license and third-party notices.
+Continue after the checksum passes and the executable prints `sandport 1.5.1`. The archive includes the executable, a verification script, this guide, the license and third-party notices.
 
 ### 2. Start the server
 
@@ -69,16 +70,16 @@ The script creates a sandbox, executes a command, reads the resulting file and d
 
 ## Run Sandport as a Docker image
 
-The public [GitHub Container Registry package](https://github.com/hasdfa/sandport/pkgs/container/sandport) supports Linux AMD64 and ARM64. Use `1.5.0` or `v1.5.0` to select this release. The `latest` tag follows the newest stable release. Check the version without granting any Docker access.
+The public [GitHub Container Registry package](https://github.com/hasdfa/sandport/pkgs/container/sandport) supports Linux AMD64 and ARM64. Use `1.5.1` or `v1.5.1` to select this release. The `latest` tag follows the newest stable release. Check the version without granting any Docker access.
 
 ```bash
-docker run --rm ghcr.io/hasdfa/sandport:1.5.0 --version
+docker run --rm ghcr.io/hasdfa/sandport:1.5.1 --version
 ```
 
 **Use a dedicated Linux host.** The server creates sibling containers through the host Docker socket. Access to that socket grants control equivalent to root on the host. This example uses a local Docker Engine and host networking for private previews. The API listens on loopback. Keep port 8787 free and run the following once from a private directory on a filesystem that allows execution. Use a path without spaces or commas.
 
 ```bash
-image=ghcr.io/hasdfa/sandport:1.5.0
+image=ghcr.io/hasdfa/sandport:1.5.1
 root="$(pwd -P)/sandport-runtime"
 export SANDPORT_KEY="$(openssl rand -hex 32)"
 export SANDPORT_URL=http://127.0.0.1:8787
@@ -221,7 +222,7 @@ For the first test session, confirm `runtimeReady` on the agent health response,
 
 The client baseline is `@platinum-dev/sdk` 0.13.7. The Kortix integration target is the Linux x86-64 agent and provider request sequence from [CompanyOS revision 38afee6](https://github.com/kortix-ai/CompanyOS/tree/38afee6c84fcf48c0edb2466aa4b27d287a59c30) used with 1.4.4-slim. The [isolated check](tests/kortix/README.md) covers the real agent, private HTTPS previews, streaming, a tool call and workspace recovery. Full CompanyOS UI, desktop, hosted features and other revisions need separate validation.
 
-The [source route checklist](docs/compatibility.csv) covers 154 method and path combinations in the sandbox, template, volume, region and runtime groups of the Platinum OpenAPI snapshot. Sandport v1.5.0 implements part or all of 77 operations on Docker and 39 on local, including a [volume inventory](docs/volumes.md#find-a-volume) for Docker. Check the agent’s `/kortix/health` for `runtimeReady` because the sandbox’s `agent_ready` field reflects only its running state.
+The [source route checklist](docs/compatibility.csv) covers 154 method and path combinations in the sandbox, template, volume, region and runtime groups of the Platinum OpenAPI snapshot. Sandport v1.5.1 implements part or all of 77 operations on Docker and 39 on local, including a [volume inventory](docs/volumes.md#find-a-volume) for Docker. Check the agent’s `/kortix/health` for `runtimeReady` because the sandbox’s `agent_ready` field reflects only its running state.
 
 | Surface | Implemented behavior |
 | --- | --- |
@@ -340,7 +341,7 @@ The `optional_runtime_podman` filter uses `alpine:3.22` and rootless Podman. The
 
 ### SDK and release checks
 
-The server and guest require only the Rust executable. The client test uses Bun 1.5.0 and the pinned official SDK. To include upgrade and rollback checks, set `SANDPORT_PREVIOUS_BIN` to the absolute path of a verified v1.4.0, v1.3.0, v1.2.0, v1.1.0, v1.0.0 or v0.6.0 binary. Use an isolated test host with Alpine cached and namespaces available.
+The server and guest require only the Rust executable. The client test uses Bun 1.5.0 and the pinned official SDK. To include upgrade and rollback checks, set `SANDPORT_PREVIOUS_BIN` to the absolute path of a verified v1.5.0, v1.4.0, v1.3.0, v1.2.0, v1.1.0, v1.0.0 or v0.6.0 binary. Use an isolated test host with Alpine cached and namespaces available.
 
 ```bash
 (cd tests/sdk && bun install --frozen-lockfile --ignore-scripts)
