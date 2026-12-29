@@ -371,6 +371,9 @@ mod tests {
         }
         let archive = dir.path().join("snapshot.tar");
         create(&src, &archive).unwrap();
+        for path in gone {
+            fs::set_permissions(src.join(path), Permissions::from_mode(0o700)).unwrap();
+        }
         restore(&dest, &archive).unwrap();
         assert!(gone.iter().all(|path| !dest.join(path).exists()));
         assert!(
