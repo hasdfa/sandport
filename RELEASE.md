@@ -1,72 +1,38 @@
-Sandport v1.5.0 protects stored volume data and keeps one sandbox from blocking the others. It fixes three data-loss bugs and about 40 ways to crash, stall or fill a shared server. **Upgrade if you run code you do not trust.** Kata and gVisor support is experimental.
+Sandport v1.5.1 deletes files that root guests wrote to a volume, even if Sandport itself does not run as root. Until now that data stayed on the host. **Upgrade if you run Sandport as an ordinary user with named volumes.** Kata and gVisor support is experimental.
 
 ## Before you upgrade
 
-1. **Check your kernel.** Every backend now needs Linux 5.6 or later. Sandport refuses to start on an older one, before it touches any data. Ubuntu 20.04 with its original kernel and RHEL 8 are too old.
-2. **Check your proxy.** Sandport closes connections without a request after 120 seconds, so set the proxy's upstream idle timeout below that. Sandport does not cap connections or tell your users apart. The proxy must limit connections, and your service must limit template upload URLs and parallel transfers per user.
-3. **Prepare clients for new limits.** They must handle `429` with `Retry-After`, `408` for stalled uploads and `502 reply_refused`. Terminal clients must answer WebSocket pings, as browsers do.
-4. **Check the service user.** If guests write to volumes as root and Sandport does not run as root, it [cannot delete their folders](https://hasdfa.github.io/sandport/volumes/#guests-that-run-as-another-user).
+No settings change from v1.5.0. **Keep the `--image` image loaded**, `alpine:3.22` by default, because Sandport now uses it to delete these files.
 
-Stop sandboxes through the API and make a verified offline backup with the old executable. Then follow the [upgrade and rollback guide](https://github.com/hasdfa/sandport/blob/v1.5.0/docs/operations.md#upgrade-to-v150).
+Stop sandboxes through the API and make a verified offline backup with the old executable. Then follow the [upgrade and rollback guide](https://github.com/hasdfa/sandport/blob/v1.5.1/docs/operations.md#upgrade-to-v151). From v1.4.0 or earlier, also read the [v1.5.0 notes](https://github.com/hasdfa/sandport/releases/tag/v1.5.0): they cover the required kernel, proxy settings and new limits.
 
 ## Fixed
 
-**Stored data**
-- A power loss could leave a file empty after its upload had succeeded. Sandport now flushes uploads, snapshots and deletions to disk before it reports success. Writes can be slower.
-- Volume history could keep an older copy of a file that a guest wrote during a commit. The first commit on each volume after the upgrade checks every file.
-- A failed or conditional API write could overwrite a file that a guest had just saved. The guest's file now stays.
-- A guest could make backups that verified but could not be restored.
+- **Volumes.** Deleting a volume with folders of a root guest returned 500 and kept the data. A restore kept the previous files. Sandport now deletes both.
+- **Sandboxes with rootless Podman.** A guest that ran as another user could make its sandbox impossible to delete.
+- **Old leftovers.** At startup, Sandport deletes the `.tmp*` folders that v1.5.0 and earlier could not remove.
+- **Backups.** An archive no longer includes deleted data that still waits for its removal, and unreadable leftovers no longer stop the backup.
 
-**Shared servers**
-- Deeply nested folders in a volume or workspace could crash the server when it deleted them.
-- Guest replies, uploads and long file lists could exhaust server memory.
-- Stalled uploads, unused upload URLs, slow volume work and frozen guests could block other users.
-- Silent connections could stop the server from accepting new ones.
-- A small image layer could fill the host's disk with folders.
+## How deletion works now
 
-**Recovery**
-- One corrupt record, a deleted shared folder or a stuck build no longer stops startup.
-- Sandboxes can be deleted when the disk is full.
-- Containers and networks that Docker finishes creating after a timeout or crash are removed.
-- PostgreSQL releases the lock of a dead server after about a minute instead of up to two hours.
-
-**Previews and terminals**
-- Previews work over HTTP/2, and Vite's hot reload works behind a proxy that sends the token in a header.
-- Large terminal output no longer closes the terminal.
-
-## Changed limits and responses
-
-| What | Limit | Response |
-| --- | --- | --- |
-| Commands and file operations per sandbox | 32 at once | `429 rate_limited` |
-| Server memory for them | 192 MiB per sandbox, `--guest-memory-mb` in total (1024) | `429 rate_limited`, or `502 reply_refused` if a command already ran |
-| Open preview requests per sandbox | 256 | `429 preview_busy` |
-| Request body without data | 120 seconds | `408 request_timeout` |
-| Volume upload | 30 minutes | `408 request_timeout` |
-| Template uploads | 256 pending URLs, 4 started | `429 rate_limited` |
-| One environment variable, except with the local Docker API and local mode | 65,535 bytes | `413 invalid_env` |
-| Volume that is being restored or deleted | | `409 volume_busy` |
-| File that changes during a volume commit | | `409 file_changed` |
-| Path names in one volume | 64 MiB | `413 volume_too_large` |
-
-Image health checks no longer run in new sandboxes. On the Docker backend, a template image with a configuration above 256 KiB is refused. Templates can briefly be `deleting`, and a live mount can be `failed` after a restart.
+If Sandport lacks the rights to delete a folder, it starts a short-lived container that runs only the Sandport executable. The container has no network and sees only that folder. `DELETE` returns 204 once the volume's name is free, and the files can stay on disk for a while. If the container cannot start, Sandport logs `cleanup_failed`, keeps the files and tries again. [Details](https://hasdfa.github.io/sandport/volumes/#guests-that-run-as-another-user)
 
 ## Limits
 
-- Six or more busy sandboxes can use up the shared guest memory. Others then get `429` until it is free.
-- `--disk-quota-gb` does not cover data in image `VOLUME`s. Use file system quotas as well.
-- Pausing a sandbox ends processes started through the API.
+- The API still cannot edit files inside folders of a root guest, and files that Sandport cannot read stop commits on that volume. Run Sandport as root, or guests as Sandport's user, to avoid this.
+- Two folders are cleaned at a time, so many very large deletions can wait for each other.
+- With gVisor and Kata, the helper container uses Docker's `runc`. It runs no guest code.
 - Kata and gVisor are tested in CI on x86-64 with Docker Engine 28. ARM64 is unverified for both.
 - Sandport has not had an external security audit.
 - One service key controls every sandbox. Keep the API private behind a service that authenticates your users.
 
 ## Install
 
-Download the archive for your Linux architecture and verify it against [SHA256SUMS](https://github.com/hasdfa/sandport/releases/download/v1.5.0/SHA256SUMS). Extract each component in its own directory.
+Download the archive for your Linux architecture and verify it against [SHA256SUMS](https://github.com/hasdfa/sandport/releases/download/v1.5.1/SHA256SUMS). Extract each component in its own directory.
 
 | Component | Linux x86-64 | Linux ARM64 |
 | --- | --- | --- |
-| [Server quick start](https://hasdfa.github.io/sandport/quick-start/) | [Server archive](https://github.com/hasdfa/sandport/releases/download/v1.5.0/sandport-v1.5.0-x86_64-unknown-linux-musl.tar.gz) | [Server archive](https://github.com/hasdfa/sandport/releases/download/v1.5.0/sandport-v1.5.0-aarch64-unknown-linux-musl.tar.gz) |
-| [Optional dashboard](https://github.com/hasdfa/sandport/blob/v1.5.0/dashboard/README.md#prebuilt-linux-archive) | [Dashboard archive](https://github.com/hasdfa/sandport/releases/download/v1.5.0/sandport-dashboard-v1.5.0-x86_64-unknown-linux-musl.tar.gz) | [Dashboard archive](https://github.com/hasdfa/sandport/releases/download/v1.5.0/sandport-dashboard-v1.5.0-aarch64-unknown-linux-musl.tar.gz) |
+| [Server quick start](https://hasdfa.github.io/sandport/quick-start/) | [Server archive](https://github.com/hasdfa/sandport/releases/download/v1.5.1/sandport-v1.5.1-x86_64-unknown-linux-musl.tar.gz) | [Server archive](https://github.com/hasdfa/sandport/releases/download/v1.5.1/sandport-v1.5.1-aarch64-unknown-linux-musl.tar.gz) |
+| [Optional dashboard](https://github.com/hasdfa/sandport/blob/v1.5.1/dashboard/README.md#prebuilt-linux-archive) | [Dashboard archive](https://github.com/hasdfa/sandport/releases/download/v1.5.1/sandport-dashboard-v1.5.1-x86_64-unknown-linux-musl.tar.gz) | [Dashboard archive](https://github.com/hasdfa/sandport/releases/download/v1.5.1/sandport-dashboard-v1.5.1-aarch64-unknown-linux-musl.tar.gz) |
 
-The [server image](https://hasdfa.github.io/sandport/container/) is `ghcr.io/hasdfa/sandport:1.5.0`.
+The [server image](https://hasdfa.github.io/sandport/container/) is `ghcr.io/hasdfa/sandport:1.5.1`.
